@@ -80,7 +80,7 @@ class PostgresAssetStore:
         signing_secret: str,
         signed_url_ttl: int = 300,
         embedder: EmbeddingProvider | None = None,
-        embedding_dim: int = 384,
+        embedding_dim: int = 256,
     ) -> None:
         self.database_url = database_url
         self.assets_root = Path(assets_root).resolve()

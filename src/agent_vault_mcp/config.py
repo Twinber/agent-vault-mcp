@@ -26,8 +26,8 @@ class Settings:
     # Storage & vector embedding backend
     database_url: str = ""
     embedding_provider: str = "none"
-    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    embedding_dim: int = 384
+    embedding_model: str = "minishlab/potion-multilingual-128M"
+    embedding_dim: int = 256
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     model_cache_dir: Path | None = None
@@ -89,13 +89,13 @@ class Settings:
         port = int(os.environ.get("AGENT_VAULT_PORT", "8765"))
 
         database_url = os.environ.get("AGENT_VAULT_DATABASE_URL", "").strip()
-        default_provider = "fastembed" if database_url else "none"
+        default_provider = "model2vec" if database_url else "none"
         embedding_provider = os.environ.get("AGENT_VAULT_EMBEDDING_PROVIDER", default_provider).strip().lower()
         embedding_model = os.environ.get(
             "AGENT_VAULT_EMBEDDING_MODEL",
-            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            "minishlab/potion-multilingual-128M",
         ).strip()
-        embedding_dim = int(os.environ.get("AGENT_VAULT_EMBEDDING_DIM", "384"))
+        embedding_dim = int(os.environ.get("AGENT_VAULT_EMBEDDING_DIM", "256"))
         embedding_base_url = os.environ.get("AGENT_VAULT_EMBEDDING_BASE_URL", "").strip()
         embedding_api_key = os.environ.get("AGENT_VAULT_EMBEDDING_API_KEY", "").strip()
         cache_env = os.environ.get("AGENT_VAULT_MODEL_CACHE_DIR", "").strip()

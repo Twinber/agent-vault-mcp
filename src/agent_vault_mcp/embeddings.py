@@ -1,15 +1,24 @@
-"""Pluggable embedding providers (FastEmbed local ONNX or OpenAI-compatible HTTP)."""
+"""Pluggable embedding providers (ultra-low-RAM Model2Vec, optional FastEmbed ONNX, or OpenAI-compatible HTTP)."""
 
 from __future__ import annotations
 
+import gc
 import json
+import os
+import re
+import sqlite3
+import struct
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+import numpy as np
 
 from .config import Settings
+
+_PUNCT_RE = re.compile(r'([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
 
 
 class EmbeddingProvider(Protocol):
@@ -27,8 +36,273 @@ class EmbeddingProvider(Protocol):
         ...
 
 
+class Model2VecProvider:
+    """Thread-safe, ultra-low-RAM (~35 MiB RSS) local static embedding provider for Model2Vec models.
+
+    Uses a compiled read-only SQLite vocabulary table (2 MiB page cache) and direct ``os.pread``
+    row reads into ``model.safetensors`` so only active tokens touch RAM instead of loading a
+    250k-500k word matrix and Rust trie into memory.
+    """
+
+    def __init__(self, model_name: str, cache_dir: Path, dim: int = 256, max_chars: int = 4096) -> None:
+        self.model_name = model_name
+        self.cache_dir = Path(cache_dir)
+        self.dim = int(dim)
+        self.max_chars = int(max_chars)
+        self._lock = threading.Lock()
+        self._con: sqlite3.Connection | None = None
+        self._fd: int | None = None
+        self._unk_id: int = 0
+        self._max_len: int = 24
+        self._rows: int = 0
+        self._base_off: int = 0
+        self._np_dtype: Any = np.float32
+        self._row_bytes: int = self.dim * 4
+        self._word_cache: dict[str, tuple[int, ...]] = {}
+
+    @property
+    def _model_dir(self) -> Path:
+        return self.cache_dir / self.model_name.replace("/", "--")
+
+    def _download_file(self, filename: str, dest: Path) -> None:
+        base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+        url = f"{base}/{self.model_name}/resolve/main/{filename}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        req = urllib.request.Request(url, headers={"User-Agent": "agent-vault-mcp"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            os.replace(tmp, dest)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
+
+    def _ensure_files(self) -> tuple[Path, Path]:
+        mdir = self._model_dir
+        mdir.mkdir(parents=True, exist_ok=True)
+        sf_path = mdir / "model.safetensors"
+        vdb_path = mdir / "vocab.sqlite"
+        tok_path = mdir / "tokenizer.json"
+
+        if not sf_path.is_file():
+            self._download_file("model.safetensors", sf_path)
+
+        if not vdb_path.is_file():
+            if not tok_path.is_file():
+                self._download_file("tokenizer.json", tok_path)
+            raw = json.loads(tok_path.read_text(encoding="utf-8"))
+            vlist = raw["model"]["vocab"]
+            unk_id = int(raw["model"].get("unk_id", 0))
+            max_len = max((len(p) for p, _ in vlist), default=24)
+            tmp_db = vdb_path.with_name("vocab.sqlite.tmp")
+            tmp_db.unlink(missing_ok=True)
+            con = sqlite3.connect(str(tmp_db))
+            try:
+                con.executescript(
+                    "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; "
+                    "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT); "
+                    "CREATE TABLE vocab (piece TEXT PRIMARY KEY, id INTEGER NOT NULL, score REAL NOT NULL) WITHOUT ROWID;"
+                )
+                con.execute("INSERT INTO meta VALUES (?, ?)", ("unk_id", str(unk_id)))
+                con.execute("INSERT INTO meta VALUES (?, ?)", ("max_len", str(max_len)))
+                con.executemany(
+                    "INSERT OR IGNORE INTO vocab VALUES (?, ?, ?)",
+                    ((piece, idx, float(score)) for idx, (piece, score) in enumerate(vlist)),
+                )
+                con.commit()
+            finally:
+                con.close()
+                del raw, vlist
+                gc.collect()
+            os.replace(tmp_db, vdb_path)
+
+        return sf_path, vdb_path
+
+    def _open_handles(self) -> None:
+        if self._con is not None and self._fd is not None:
+            return
+        with self._lock:
+            if self._con is not None and self._fd is not None:
+                return
+            sf_path, vdb_path = self._ensure_files()
+            con = sqlite3.connect(f"file:{vdb_path}?mode=ro", uri=True, check_same_thread=False)
+            con.execute("PRAGMA cache_size = -2000;")
+            unk_row = con.execute("SELECT v FROM meta WHERE k='unk_id'").fetchone()
+            max_row = con.execute("SELECT v FROM meta WHERE k='max_len'").fetchone()
+            self._unk_id = int(unk_row[0]) if unk_row else 0
+            raw_max = int(max_row[0]) if max_row else 24
+            self._max_len = max(1, min(raw_max, 24))
+
+            fd = os.open(str(sf_path), os.O_RDONLY)
+            try:
+                header_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+                header = json.loads(os.pread(fd, header_len, 8).decode("utf-8"))
+                meta = header.get("embeddings")
+                if meta is None:
+                    for key, val in header.items():
+                        if key != "__metadata__":
+                            meta = val
+                            break
+                if meta is None:
+                    raise RuntimeError(f"No embedding tensor found in {sf_path}")
+                rows, dim = meta["shape"]
+                dtype_name = meta.get("dtype", "F32")
+                if dtype_name == "F16":
+                    np_dtype = np.float16
+                    elem_bytes = 2
+                elif dtype_name == "F32":
+                    np_dtype = np.float32
+                    elem_bytes = 4
+                else:
+                    raise RuntimeError(f"Unsupported safetensors dtype '{dtype_name}' in {sf_path}")
+                self._rows = int(rows)
+                self.dim = int(dim)
+                self._np_dtype = np_dtype
+                self._row_bytes = self.dim * elem_bytes
+                self._base_off = 8 + int(header_len) + int(meta["data_offsets"][0])
+            except Exception:
+                os.close(fd)
+                con.close()
+                raise
+
+            self._con = con
+            self._fd = fd
+
+    @staticmethod
+    def _viterbi_word(s: str, hits: dict[str, tuple[int, float]], unk_id: int, max_len: int) -> tuple[int, ...]:
+        n = len(s)
+        best_score = [-1e30] * (n + 1)
+        best_prev = [0] * (n + 1)
+        best_id = [unk_id] * (n + 1)
+        best_score[0] = 0.0
+        for i in range(n):
+            sc_i = best_score[i]
+            if sc_i <= -1e29:
+                continue
+            matched = False
+            end_max = min(n, i + max_len)
+            for j in range(i + 1, end_max + 1):
+                hit = hits.get(s[i:j])
+                if hit is not None:
+                    matched = True
+                    cand = sc_i + hit[1]
+                    if cand > best_score[j]:
+                        best_score[j] = cand
+                        best_prev[j] = i
+                        best_id[j] = hit[0]
+            if not matched:
+                cand = sc_i - 20.0
+                if cand > best_score[i + 1]:
+                    best_score[i + 1] = cand
+                    best_prev[i + 1] = i
+                    best_id[i + 1] = unk_id
+        ids: list[int] = []
+        pos = n
+        while pos > 0:
+            tid = best_id[pos]
+            if tid != unk_id:
+                ids.append(tid)
+            pos = best_prev[pos]
+        ids.reverse()
+        return tuple(ids)
+
+    def _tokenize_batch(self, texts: list[str]) -> list[list[int]]:
+        assert self._con is not None
+        tokenized_words: list[list[str]] = []
+        missing: set[str] = set()
+
+        for text in texts:
+            clipped = text[: self.max_chars] if self.max_chars > 0 else text
+            spaced = _PUNCT_RE.sub(r" \1 ", clipped)
+            words = [w for w in spaced.split() if w]
+            tokenized_words.append(words)
+            for w in words:
+                if w not in self._word_cache:
+                    missing.add(w)
+
+        if missing:
+            cands: set[str] = set()
+            prepared: dict[str, str] = {}
+            for w in missing:
+                s = "\u2581" + w
+                prepared[w] = s
+                n = len(s)
+                for i in range(n):
+                    end_max = min(n, i + self._max_len)
+                    for j in range(i + 1, end_max + 1):
+                        cands.add(s[i:j])
+
+            hits: dict[str, tuple[int, float]] = {}
+            cand_list = list(cands)
+            for off in range(0, len(cand_list), 900):
+                chunk = cand_list[off : off + 900]
+                ph = ",".join("?" * len(chunk))
+                for piece, tid, sc in self._con.execute(
+                    f"SELECT piece, id, score FROM vocab WHERE piece IN ({ph})", chunk
+                ):
+                    hits[piece] = (int(tid), float(sc))
+
+            if len(self._word_cache) > 8192:
+                self._word_cache.clear()
+
+            for w, s in prepared.items():
+                self._word_cache[w] = self._viterbi_word(s, hits, self._unk_id, self._max_len)
+
+        result: list[list[int]] = []
+        for words in tokenized_words:
+            ids: list[int] = []
+            for w in words:
+                ids.extend(self._word_cache[w])
+            result.append(ids)
+        return result
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        self._open_handles()
+        with self._lock:
+            assert self._fd is not None
+            token_lists = self._tokenize_batch(texts)
+            unique_ids: list[int] = sorted({tid for ids in token_lists for tid in ids if 0 <= tid < self._rows})
+            row_map: dict[int, np.ndarray] = {}
+            for tid in unique_ids:
+                raw = os.pread(self._fd, self._row_bytes, self._base_off + tid * self._row_bytes)
+                row_map[tid] = np.frombuffer(raw, dtype=self._np_dtype).astype(np.float32)
+
+        out: list[list[float]] = []
+        for ids in token_lists:
+            valid = [row_map[tid] for tid in ids if tid in row_map]
+            if not valid:
+                out.append([0.0] * self.dim)
+                continue
+            vec = np.mean(valid, axis=0)
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                vec = vec / norm
+            out.append(vec.tolist())
+        return out
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._con is not None:
+                self._con.close()
+                self._con = None
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+
+
 class FastEmbedProvider:
-    """Thread-safe lazy local ONNX embedding provider powered by FastEmbed."""
+    """Thread-safe lazy local ONNX embedding provider powered by optional FastEmbed."""
 
     def __init__(self, model_name: str, cache_dir: Path, dim: int = 384, threads: int = 2) -> None:
         self.model_name = model_name
@@ -43,7 +317,12 @@ class FastEmbedProvider:
             return self._model
         with self._lock:
             if self._model is None:
-                from fastembed import TextEmbedding
+                try:
+                    from fastembed import TextEmbedding
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "FastEmbed provider requires optional dependency: install 'agent-vault-mcp[fastembed]'"
+                    ) from exc
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 self._model = TextEmbedding(
@@ -104,8 +383,14 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider | None:
     provider = settings.embedding_provider.strip().lower()
     if provider in ("", "none", "off", "disabled"):
         return None
+    cache_dir = settings.model_cache_dir or (settings.data_dir / "models")
+    if provider == "model2vec":
+        return Model2VecProvider(
+            model_name=settings.embedding_model,
+            cache_dir=cache_dir,
+            dim=settings.embedding_dim,
+        )
     if provider == "fastembed":
-        cache_dir = settings.model_cache_dir or (settings.data_dir / "models")
         return FastEmbedProvider(
             model_name=settings.embedding_model,
             cache_dir=cache_dir,

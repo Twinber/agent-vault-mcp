@@ -152,11 +152,11 @@ spec:
             - name: AGENT_VAULT_PRIVATE_COLLECTIONS
               value: "private"
             - name: AGENT_VAULT_EMBEDDING_PROVIDER
-              value: "fastembed"
+              value: "model2vec"
             - name: AGENT_VAULT_EMBEDDING_MODEL
-              value: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+              value: "minishlab/potion-multilingual-128M"
             - name: AGENT_VAULT_EMBEDDING_DIM
-              value: "384"
+              value: "256"
             - name: AGENT_VAULT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -178,10 +178,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 128Mi
             limits:
               cpu: 1000m
-              memory: 768Mi
+              memory: 512Mi
           readinessProbe:
             httpGet:
               path: /healthz

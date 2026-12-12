@@ -384,10 +384,10 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         thread.join(timeout=3)
 
 
-def test_rrf_fusion_and_fastembed_spanish(tmp_path: Path) -> None:
+def test_rrf_fusion_and_model2vec_spanish(tmp_path: Path) -> None:
     import math
     import os
-    from agent_vault_mcp.embeddings import FastEmbedProvider
+    from agent_vault_mcp.embeddings import Model2VecProvider
     from agent_vault_mcp.hybrid import fuse_rrf
 
     lex = [
@@ -403,17 +403,17 @@ def test_rrf_fusion_and_fastembed_spanish(tmp_path: Path) -> None:
     assert fused[0]["matched_by"] == ["lexical", "vector"]
 
     cache_dir = Path(os.environ.get("AGENT_VAULT_TEST_MODEL_CACHE", str(tmp_path / "models")))
-    provider = FastEmbedProvider(
-        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    provider = Model2VecProvider(
+        model_name="minishlab/potion-multilingual-128M",
         cache_dir=cache_dir,
-        dim=384,
+        dim=256,
     )
     docs = provider.embed_documents([
         "Derrama extraordinaria de la comunidad para pagar la póliza del seguro del edificio.",
         "Receta tradicional de tortilla de patatas con cebolla.",
     ])
     q = provider.embed_query("gasto extraordinario de vecinos por el seguro")
-    assert len(q) == 384
+    assert len(q) == 256
 
     def _cos(a: list[float], b: list[float]) -> float:
         dot = sum(x * y for x, y in zip(a, b))
@@ -430,7 +430,7 @@ def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.M
     if not db_url:
         pytest.skip("Set AGENT_VAULT_TEST_DATABASE_URL to run live pgvector integration test")
 
-    from agent_vault_mcp.embeddings import FastEmbedProvider
+    from agent_vault_mcp.embeddings import Model2VecProvider
     from agent_vault_mcp.pg_asset_store import PostgresAssetStore
     from agent_vault_mcp.pg_memory_store import PostgresMemoryStore
 
@@ -468,25 +468,27 @@ def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.M
     cache_dir = Path(os.environ.get("AGENT_VAULT_TEST_MODEL_CACHE", str(tmp_path / "models")))
     monkeypatch.setenv("AGENT_VAULT_DATABASE_URL", db_url)
     monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("AGENT_VAULT_EMBEDDING_PROVIDER", "fastembed")
+    monkeypatch.setenv("AGENT_VAULT_EMBEDDING_PROVIDER", "model2vec")
+    monkeypatch.setenv("AGENT_VAULT_EMBEDDING_MODEL", "minishlab/potion-multilingual-128M")
+    monkeypatch.setenv("AGENT_VAULT_EMBEDDING_DIM", "256")
     monkeypatch.setenv("AGENT_VAULT_MODEL_CACHE_DIR", str(cache_dir))
 
     assert cli_main(["migrate-sqlite-to-pg", "--sqlite-dir", str(sqlite_dir)]) == 0
     assert cli_main(["verify"]) == 0
 
-    embedder = FastEmbedProvider(
-        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    embedder = Model2VecProvider(
+        model_name="minishlab/potion-multilingual-128M",
         cache_dir=cache_dir,
-        dim=384,
+        dim=256,
     )
-    pg_mem = PostgresMemoryStore(db_url, embedder=embedder, embedding_dim=384)
+    pg_mem = PostgresMemoryStore(db_url, embedder=embedder, embedding_dim=256)
     pg_ast = PostgresAssetStore(
         db_url,
         assets_root=tmp_path / "assets",
         private_collections={"private"},
         signing_secret="pg-test-secret",
         embedder=embedder,
-        embedding_dim=384,
+        embedding_dim=256,
     )
 
     # Pure semantic memory search (no shared keywords)

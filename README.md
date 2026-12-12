@@ -3,7 +3,7 @@
 A self-hosted, client-agnostic **Streamable HTTP MCP server** giving any AI agent persistent **hybrid episodic memory** and a **privacy-aware multimedia asset vault**.
 
 Supports two storage backends out of the box:
-- **PostgreSQL + `pgvector` (recommended for production):** hybrid search combining PostgreSQL `tsvector` full-text ranking + `pgvector` HNSW cosine similarity fused via **Reciprocal Rank Fusion (RRF)**, powered by **FastEmbed** (`paraphrase-multilingual-MiniLM-L12-v2`, 384d free local ONNX) or any OpenAI-compatible embeddings endpoint.
+- **PostgreSQL + `pgvector` (recommended for production):** hybrid search combining PostgreSQL `tsvector` full-text ranking + `pgvector` HNSW cosine similarity fused via **Reciprocal Rank Fusion (RRF)**, powered by an ultra-lightweight **Model2Vec** provider (`minishlab/potion-multilingual-128M`, 256d, ~35–50 MiB RAM), optional **FastEmbed** (`agent-vault-mcp[fastembed]`), or any OpenAI-compatible embeddings endpoint.
 - **SQLite WAL + FTS5 (zero-dependency fallback):** single-node file storage when `AGENT_VAULT_DATABASE_URL` is unset.
 
 Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) stay native to each client, while all long-term memories and media assets live in one central vault accessible from desktop, mobile, or cloud agents.
@@ -15,7 +15,7 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
 - **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients (Meta Muse custom connectors, desktop IDEs, CLI agents) over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
 - **Hybrid Episodic Memory (`memory`)**:
   - Combines exact keyword matching (`tsvector` GIN) + semantic meaning (`pgvector` HNSW cosine) via RRF (`k = 60`).
-  - Free, fast local multilingual ONNX embeddings (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, 384d) cached in `AGENT_VAULT_MODEL_CACHE_DIR` — zero external API cost.
+  - Free, ultra-fast local multilingual embeddings (`minishlab/potion-multilingual-128M`, 256d via SQLite vocabulary + `pread` safetensors, ~35–50 MiB RSS, <3 ms/text) cached in `AGENT_VAULT_MODEL_CACHE_DIR` — zero external API cost, plus optional `fastembed` (`agent-vault-mcp[fastembed]`) or `openai` providers.
   - Low-token discovery (`memory_index` + `memory_digest`) and idempotent writes (`memory_append` deduplicated by `idempotency_key` and `SHA-256`).
 - **Multimedia Asset Vault (`asset_entry` + `assets/`)**:
   - Organizes images, videos, audio, and documents into named collections (`public`, `private`, `canonical`, etc.) with hybrid search over titles, tags, and descriptions.

@@ -51,7 +51,7 @@ class PostgresMemoryStore:
         self,
         database_url: str,
         embedder: EmbeddingProvider | None = None,
-        embedding_dim: int = 384,
+        embedding_dim: int = 256,
     ) -> None:
         self.database_url = database_url
         self.embedder = embedder
