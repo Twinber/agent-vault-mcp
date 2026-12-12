@@ -135,7 +135,7 @@ spec:
     spec:
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:0.2.0
+          image: ghcr.io/your-org/agent-vault-mcp:0.3.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8765
@@ -253,7 +253,7 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:0.2.0
+              image: ghcr.io/your-org/agent-vault-mcp:0.3.0
               command: ["agent-vault", "backup", "--out", "/data/backups"]
               env:
                 - name: AGENT_VAULT_DATA_DIR

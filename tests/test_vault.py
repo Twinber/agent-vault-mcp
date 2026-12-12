@@ -253,6 +253,7 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "memory_search",
                 "memory_get",
                 "memory_around",
+                "memory_related",
                 "memory_append",
                 "asset_list",
                 "asset_search",
@@ -497,10 +498,71 @@ def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.M
     assert "Cuota extraordinaria" in res_mem["results"][0]["title"]
     assert "vector" in res_mem["results"][0]["matched_by"]
 
+    # Weave & related graph on PostgreSQL
+    pg_mem.append(
+        title="Póliza del seguro comunitario",
+        body="Pago anual aprobado por los vecinos para cubrir el edificio.",
+        scope="diario",
+        ts="2026-12-12",
+        on_duplicate="allow",
+    )
+    woven = pg_mem.weave(top_k=3, min_similarity=0.35)
+    assert woven["links_total"] >= 2
+    first_uid = res_mem["results"][0]["uid"]
+    rel = pg_mem.related(first_uid, limit=3, min_similarity=0.35)
+    assert rel["count"] >= 1
+
+    # Semantic duplicate skip & warn
+    dup_skip = pg_mem.append(
+        title="Póliza del seguro comunitario copia",
+        body="Pago anual aprobado por los vecinos para cubrir el edificio.",
+        scope="diario",
+        dedup_threshold=0.90,
+        on_duplicate="skip",
+    )
+    assert dup_skip["created"] is False
+    assert dup_skip["reason"] == "semantic_duplicate"
+
+    # Private scope exclusion
+    priv_res = pg_mem.append(
+        title="Nota privada del seguro",
+        body="Detalle interno del seguro del edificio.",
+        scope="private",
+        on_duplicate="allow",
+    )
+    assert priv_res["is_private"] is True
+    assert all(r["scope"] != "private" for r in pg_mem.search("seguro", exclude_private=True)["results"])
+
+    # Resilient append + degraded lexical search when embedder fails
+    from agent_vault_mcp.embeddings import EmbeddingError
+
+    class BrokenEmbedder:
+        model_name = "broken-v1"
+        dim = 256
+
+        def embed_documents(self, _t: list[str]) -> list[list[float]]:
+            raise EmbeddingError("down")
+
+        def embed_query(self, _t: str) -> list[float]:
+            raise EmbeddingError("down")
+
+    broken_mem = PostgresMemoryStore(db_url, embedder=BrokenEmbedder(), embedding_dim=256)
+    res_down = broken_mem.append("Registro resiliente", "Se guarda aunque el embedder caiga.", scope="diario")
+    assert res_down["created"] is True
+    assert res_down["embedded"] is False
+    deg = broken_mem.search("resiliente", mode="hybrid")
+    assert deg["count"] == 1
+    assert "degraded" in deg
+
+    # Restore embeddings via reindex
+    assert pg_mem.reindex(batch_size=8)["pending"] == 0
+
     # Pure semantic asset search
     res_ast = pg_ast.search("foto abrazados después de tocar música", limit=2)
     assert res_ast["count"] >= 1
     assert "Trío" in res_ast["results"][0]["title"]
 
-    # PostgreSQL backup
+    # CLI reindex & weave & backup
+    assert cli_main(["reindex", "--batch-size", "8"]) == 0
+    assert cli_main(["weave", "--top-k", "3", "--min-similarity", "0.35"]) == 0
     assert cli_main(["backup", "--out", str(tmp_path / "pg_backups")]) == 0

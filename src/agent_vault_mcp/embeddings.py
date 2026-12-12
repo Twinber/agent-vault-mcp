@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 import os
 import re
 import sqlite3
@@ -11,6 +12,9 @@ import struct
 import threading
 import urllib.error
 import urllib.request
+from array import array
+from collections.abc import Iterable, Sequence
+from operator import mul
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -19,6 +23,35 @@ import numpy as np
 from .config import Settings
 
 _PUNCT_RE = re.compile(r'([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
+
+
+class EmbeddingError(RuntimeError):
+    """Raised when an embedding backend fails to produce vectors."""
+
+
+def normalize_vector(vec: Sequence[float]) -> list[float]:
+    """Return the L2-normalized vector so cosine similarity becomes a dot product."""
+    norm = math.sqrt(math.fsum(x * x for x in vec))
+    if norm == 0.0:
+        raise EmbeddingError("embedding vector has zero norm")
+    return [float(x) / norm for x in vec]
+
+
+def pack_vector(vec: Sequence[float]) -> bytes:
+    """Serialize a float vector into a compact float32 BLOB."""
+    return array("f", vec).tobytes()
+
+
+def unpack_vector(blob: bytes) -> array:
+    """Deserialize a float32 BLOB back into an array('f')."""
+    out = array("f")
+    out.frombytes(blob)
+    return out
+
+
+def dot_product(a: Iterable[float], b: Iterable[float]) -> float:
+    """Compute dot product of two equal-length vectors."""
+    return float(sum(map(mul, a, b)))
 
 
 class EmbeddingProvider(Protocol):
@@ -349,30 +382,55 @@ class FastEmbedProvider:
 class OpenAICompatibleEmbeddingProvider:
     """HTTP /v1/embeddings client using Python stdlib urllib."""
 
-    def __init__(self, base_url: str, api_key: str, model_name: str, dim: int) -> None:
-        if not base_url:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        dim: int = 0,
+        timeout: float = 30.0,
+    ) -> None:
+        if not base_url or not base_url.strip():
             raise ValueError("AGENT_VAULT_EMBEDDING_BASE_URL is required for 'openai' provider")
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.model_name = model_name
+        if not model_name or not model_name.strip():
+            raise ValueError("AGENT_VAULT_EMBEDDING_MODEL is required for 'openai' provider")
+        self.base_url = base_url.strip().rstrip("/")
+        self.api_key = api_key.strip()
+        self.model_name = model_name.strip()
         self.dim = int(dim)
+        self.timeout = float(timeout)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        endpoint = f"{self.base_url}/embeddings" if self.base_url.endswith("/v1") else f"{self.base_url}/v1/embeddings"
-        payload = json.dumps({"model": self.model_name, "input": texts}).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+        if self.base_url.endswith("/embeddings"):
+            endpoint = self.base_url
+        elif self.base_url.endswith("/v1"):
+            endpoint = f"{self.base_url}/embeddings"
+        else:
+            endpoint = f"{self.base_url}/v1/embeddings"
+        payload = json.dumps({"model": self.model_name, "input": list(texts)}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Embedding HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}") from exc
-        data = sorted(body["data"], key=lambda item: item["index"])
-        return [[float(x) for x in item["embedding"]] for item in data]
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise EmbeddingError(f"Embedding HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise EmbeddingError(f"Embeddings request failed: {exc}") from exc
+
+        try:
+            data = sorted(body["data"], key=lambda item: item.get("index", 0))
+            vectors = [[float(x) for x in item["embedding"]] for item in data]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EmbeddingError("Embeddings response is not OpenAI-compatible") from exc
+        if len(vectors) != len(texts):
+            raise EmbeddingError(f"Expected {len(texts)} embeddings, got {len(vectors)}")
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
@@ -402,5 +460,6 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider | None:
             api_key=settings.embedding_api_key,
             model_name=settings.embedding_model,
             dim=settings.embedding_dim,
+            timeout=settings.embedding_timeout,
         )
     raise ValueError(f"Unsupported embedding provider: {settings.embedding_provider}")

@@ -158,6 +158,35 @@ def _cmd_backfill_embeddings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_reindex(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    if getattr(memory, "embedder", None) is None:
+        print(json.dumps({"ok": False, "error": "No embedding provider configured"}, indent=2))
+        return 2
+
+    mem_report = memory.reindex(batch_size=args.batch_size, limit=args.limit, force=args.force)
+    if backend == "postgres":
+        assert isinstance(assets, PostgresAssetStore)
+        ast_report = assets.reindex(batch_size=args.batch_size, limit=args.limit, force=args.force)
+        ok = ("error" not in mem_report) and ("error" not in ast_report)
+        payload = {"backend": backend, "ok": ok, "memory": mem_report, "assets": ast_report}
+    else:
+        ok = "error" not in mem_report
+        payload = {"backend": backend, "ok": ok, "memory": mem_report}
+
+    print(json.dumps(payload, indent=2))
+    return 0 if ok else 1
+
+
+def _cmd_weave(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    report = memory.weave(top_k=args.top_k, min_similarity=args.min_similarity)
+    print(json.dumps({"backend": backend, **report}, indent=2))
+    return 0
+
+
 def _cmd_verify(_args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, assets, backend = build_stores(settings)
@@ -172,10 +201,9 @@ def _cmd_verify(_args: argparse.Namespace) -> int:
         "files": files_report,
         "ok": mem_ok and ast_ok and files_report["ok"],
     }
+    report["memory_stats"] = memory.stats()
     if backend == "postgres":
-        assert isinstance(memory, PostgresMemoryStore)
         assert isinstance(assets, PostgresAssetStore)
-        report["memory_stats"] = memory.stats()
         report["assets_stats"] = assets.stats()
 
     print(json.dumps(report, indent=2))
@@ -205,6 +233,23 @@ def main(argv: list[str] | None = None) -> int:
     p_bf = sub.add_parser("backfill-embeddings", help="Generate vector embeddings for rows missing them")
     p_bf.add_argument("--force", action="store_true", help="Recompute all embeddings")
     p_bf.set_defaults(func=_cmd_backfill_embeddings)
+
+    p_rx = sub.add_parser(
+        "reindex",
+        help="Embed missing rows or re-embed rows generated with a previous embedding model",
+    )
+    p_rx.add_argument("--batch-size", type=int, default=32, help="Rows per embeddings batch")
+    p_rx.add_argument("--limit", type=int, default=None, help="Maximum rows to process per store")
+    p_rx.add_argument("--force", action="store_true", help="Recompute all embeddings regardless of model")
+    p_rx.set_defaults(func=_cmd_reindex)
+
+    p_weave = sub.add_parser(
+        "weave",
+        help="Build kNN semantic links between related memories in memory_link",
+    )
+    p_weave.add_argument("--top-k", type=int, default=5, help="Maximum neighbors per memory")
+    p_weave.add_argument("--min-similarity", type=float, default=0.45, help="Minimum cosine similarity (0..1)")
+    p_weave.set_defaults(func=_cmd_weave)
 
     p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)

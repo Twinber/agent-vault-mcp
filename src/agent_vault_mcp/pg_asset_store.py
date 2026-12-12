@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import mimetypes
 import os
 import time
@@ -17,8 +18,10 @@ from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
 
 from .asset_store import _sanitize_segment, _sha256_file
-from .embeddings import EmbeddingProvider
+from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
+
+logger = logging.getLogger(__name__)
 
 
 def _asset_schema_sql(dim: int) -> str:
@@ -26,21 +29,24 @@ def _asset_schema_sql(dim: int) -> str:
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS asset_entry (
-    id          BIGSERIAL PRIMARY KEY,
-    uid         TEXT UNIQUE NOT NULL,
-    collection  TEXT NOT NULL,
-    title       TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    tags_text   TEXT NOT NULL DEFAULT '',
-    ts          TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
-    tsv         TSVECTOR GENERATED ALWAYS AS (
+    id              BIGSERIAL PRIMARY KEY,
+    uid             TEXT UNIQUE NOT NULL,
+    collection      TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    tags_text       TEXT NOT NULL DEFAULT '',
+    ts              TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    tsv             TSVECTOR GENERATED ALWAYS AS (
         setweight(to_tsvector('simple', coalesce(title, '')), 'A') ||
         setweight(to_tsvector('simple', coalesce(tags_text, '')), 'B') ||
         setweight(to_tsvector('simple', coalesce(description, '')), 'C')
     ) STORED,
-    embedding   vector({int(dim)})
+    embedding       vector({int(dim)}),
+    embedding_model TEXT
 );
+
+ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_pg_asset_collection ON asset_entry(collection);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_ts ON asset_entry(ts DESC, id DESC);
@@ -224,16 +230,15 @@ class PostgresAssetStore:
         created_at = now_utc.isoformat(timespec="seconds")
         seed = f"{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
         uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
-        vec = self._embed_entry(clean_title, clean_desc, tags_text)
 
         with self._connect() as con:
             row = con.execute(
                 """
-                INSERT INTO asset_entry (uid, collection, title, description, tags_text, ts, created_at, embedding)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO asset_entry (uid, collection, title, description, tags_text, ts, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (uid, clean_col, clean_title, clean_desc, tags_text, entry_ts, created_at, vec),
+                (uid, clean_col, clean_title, clean_desc, tags_text, entry_ts, created_at),
             ).fetchone()
             entry_id = row["id"]
             for m in validated_media:
@@ -250,6 +255,23 @@ class PostgresAssetStore:
                     "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                     (entry_id, tag),
                 )
+            con.commit()
+
+        embedded = False
+        if self.embedder is not None:
+            try:
+                raw_vec = self._embed_entry(clean_title, clean_desc, tags_text)
+                if raw_vec is not None:
+                    vec = normalize_vector(raw_vec)
+                    with self._connect() as con:
+                        con.execute(
+                            "UPDATE asset_entry SET embedding = %s, embedding_model = %s WHERE id = %s",
+                            (vec, self.embedder.model_name, entry_id),
+                        )
+                        con.commit()
+                    embedded = True
+            except Exception as exc:
+                logger.warning("Post-commit asset embedding failed for %s: %s", uid, exc)
 
         return {
             "uid": uid,
@@ -257,7 +279,7 @@ class PostgresAssetStore:
             "title": clean_title,
             "ts": entry_ts,
             "media_count": len(validated_media),
-            "embedded": vec is not None,
+            "embedded": embedded,
         }
 
     def list_entries(
@@ -345,37 +367,45 @@ class PostgresAssetStore:
             ]
 
             vec_rows: list[dict[str, Any]] = []
+            degraded: str | None = None
             if self.embedder is not None:
-                q_vec = self.embedder.embed_query(clean_query)
-                raw_vec = con.execute(
-                    f"""
-                    SELECT uid, collection, title, description, ts,
-                           1.0 - (embedding <=> %s::vector) AS similarity
-                    FROM asset_entry
-                    WHERE embedding IS NOT NULL{col_sql}
-                    ORDER BY embedding <=> %s::vector ASC, ts DESC
-                    LIMIT %s
-                    """,
-                    [q_vec, *col_params, q_vec, cand_limit],
-                ).fetchall()
-                vec_rows = [
-                    {
-                        "uid": r["uid"],
-                        "collection": r["collection"],
-                        "title": r["title"],
-                        "description": r["description"],
-                        "ts": r["ts"],
-                        "is_private": r["collection"].lower() in self.private_collections,
-                        "vector_similarity": round(float(r["similarity"]), 4),
-                    }
-                    for r in raw_vec
-                ]
+                try:
+                    q_vec = normalize_vector(self.embedder.embed_query(clean_query))
+                    raw_vec = con.execute(
+                        f"""
+                        SELECT uid, collection, title, description, ts,
+                               1.0 - (embedding <=> %s::vector) AS similarity
+                        FROM asset_entry
+                        WHERE embedding IS NOT NULL{col_sql}
+                        ORDER BY embedding <=> %s::vector ASC, ts DESC
+                        LIMIT %s
+                        """,
+                        [q_vec, *col_params, q_vec, cand_limit],
+                    ).fetchall()
+                    vec_rows = [
+                        {
+                            "uid": r["uid"],
+                            "collection": r["collection"],
+                            "title": r["title"],
+                            "description": r["description"],
+                            "ts": r["ts"],
+                            "is_private": r["collection"].lower() in self.private_collections,
+                            "vector_similarity": round(float(r["similarity"]), 4),
+                        }
+                        for r in raw_vec
+                    ]
+                except Exception as exc:
+                    logger.warning("Asset semantic search unavailable, falling back to lexical: %s", exc)
+                    degraded = f"semantic search unavailable, lexical only: {exc}"
 
-        if self.embedder is not None:
+        if self.embedder is not None and degraded is None:
             results = fuse_rrf(lex_rows, vec_rows, limit=clamped_limit)
         else:
             results = [{**r, "matched_by": ["lexical"]} for r in lex_rows[:clamped_limit]]
-        return {"query": clean_query, "count": len(results), "results": results}
+        response: dict[str, Any] = {"query": clean_query, "count": len(results), "results": results}
+        if degraded is not None:
+            response["degraded"] = degraded
+        return response
 
     def get(self, uid: str) -> dict[str, Any]:
         """Return full metadata, tags, and attached media descriptors for an asset entry."""
@@ -580,32 +610,95 @@ class PostgresAssetStore:
             "inserted_media": inserted_media,
         }
 
+    def pending_embeddings(self) -> int:
+        """Count asset entries lacking an embedding or embedded by a different model."""
+        with self._connect() as con:
+            if self.embedder is None:
+                row = con.execute("SELECT COUNT(*) AS c FROM asset_entry WHERE embedding IS NULL").fetchone()
+            else:
+                row = con.execute(
+                    "SELECT COUNT(*) AS c FROM asset_entry WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM %s",
+                    (self.embedder.model_name,),
+                ).fetchone()
+        return int(row["c"])
+
+    def reindex(
+        self,
+        batch_size: int = 32,
+        limit: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Compute and persist embeddings for asset entries missing them or from another model."""
+        if self.embedder is None:
+            raise ValueError("reindex requires an embeddings provider")
+        clamped_batch = max(1, min(int(batch_size), 256))
+        with self._connect() as con:
+            if force:
+                sql = "SELECT id, title, description, tags_text FROM asset_entry ORDER BY id ASC"
+                params: list[Any] = []
+            else:
+                sql = (
+                    "SELECT id, title, description, tags_text FROM asset_entry "
+                    "WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM %s ORDER BY id ASC"
+                )
+                params = [self.embedder.model_name]
+            if limit is not None:
+                sql += " LIMIT %s"
+                params.append(max(1, int(limit)))
+            todo = con.execute(sql, params).fetchall()
+
+        embedded = 0
+        error: str | None = None
+        for start in range(0, len(todo), clamped_batch):
+            chunk = todo[start : start + clamped_batch]
+            texts = [f"{r['title']}\n{r['tags_text']}\n{r['description']}".strip() for r in chunk]
+            try:
+                vectors = [normalize_vector(v) for v in self.embedder.embed_documents(texts)]
+            except EmbeddingError as exc:
+                error = str(exc)
+                logger.warning("Asset reindex stopped after %d entries: %s", embedded, exc)
+                break
+            except Exception as exc:
+                error = str(exc)
+                logger.warning("Asset reindex stopped after %d entries: %s", embedded, exc)
+                break
+
+            with self._connect() as con:
+                for row, vec in zip(chunk, vectors):
+                    con.execute(
+                        "UPDATE asset_entry SET embedding = %s, embedding_model = %s WHERE id = %s",
+                        (vec, self.embedder.model_name, row["id"]),
+                    )
+                    embedded += 1
+                con.commit()
+
+        report: dict[str, Any] = {
+            "model": self.embedder.model_name,
+            "embedded": embedded,
+            "pending": self.pending_embeddings(),
+        }
+        if error is not None:
+            report["error"] = error
+        return report
+
     def backfill_embeddings(self, force: bool = False, batch_size: int = 32) -> int:
         """Compute and persist embeddings for asset entries missing them."""
         if self.embedder is None:
             return 0
-        with self._connect() as con:
-            where = "" if force else "WHERE embedding IS NULL"
-            rows = con.execute(
-                f"SELECT id, title, description, tags_text FROM asset_entry {where} ORDER BY id ASC"
-            ).fetchall()
-            updated = 0
-            for start in range(0, len(rows), batch_size):
-                chunk = rows[start : start + batch_size]
-                texts = [f"{r['title']}\n{r['tags_text']}\n{r['description']}".strip() for r in chunk]
-                vectors = self.embedder.embed_documents(texts)
-                for row, vec in zip(chunk, vectors):
-                    con.execute("UPDATE asset_entry SET embedding = %s WHERE id = %s", (vec, row["id"]))
-                    updated += 1
-        return updated
+        return int(self.reindex(batch_size=batch_size, force=force)["embedded"])
 
-    def stats(self) -> dict[str, int]:
-        """Return total and embedded asset entry counts."""
+    def stats(self) -> dict[str, Any]:
+        """Return total, embedded, and pending asset entry counts."""
         with self._connect() as con:
             row = con.execute(
                 "SELECT COUNT(*) AS total, COUNT(embedding) AS embedded FROM asset_entry"
             ).fetchone()
-        return {"total": int(row["total"]), "embedded": int(row["embedded"])}
+        return {
+            "total": int(row["total"]),
+            "embedded": int(row["embedded"]),
+            "pending": self.pending_embeddings(),
+            "embedding_model": self.embedder.model_name if self.embedder is not None else None,
+        }
 
     def export_snapshot(self) -> list[dict[str, Any]]:
         """Export all asset entries, media, and tags inside a REPEATABLE READ transaction."""

@@ -30,7 +30,10 @@ class Settings:
     embedding_dim: int = 256
     embedding_base_url: str = ""
     embedding_api_key: str = ""
+    embedding_timeout: float = 30.0
     model_cache_dir: Path | None = None
+    private_memory_scopes: set[str] = field(default_factory=lambda: {"private"})
+    dedup_threshold: float = 0.85
 
     def __post_init__(self) -> None:
         if not self.token:
@@ -89,17 +92,42 @@ class Settings:
         port = int(os.environ.get("AGENT_VAULT_PORT", "8765"))
 
         database_url = os.environ.get("AGENT_VAULT_DATABASE_URL", "").strip()
-        default_provider = "model2vec" if database_url else "none"
-        embedding_provider = os.environ.get("AGENT_VAULT_EMBEDDING_PROVIDER", default_provider).strip().lower()
-        embedding_model = os.environ.get(
-            "AGENT_VAULT_EMBEDDING_MODEL",
-            "minishlab/potion-multilingual-128M",
-        ).strip()
+        embedding_base_url = (
+            os.environ.get("AGENT_VAULT_EMBEDDING_BASE_URL", "").strip()
+            or os.environ.get("AGENT_VAULT_EMBEDDINGS_URL", "").strip()
+        )
+        raw_provider = os.environ.get("AGENT_VAULT_EMBEDDING_PROVIDER", "").strip().lower()
+        if raw_provider:
+            embedding_provider = raw_provider
+        elif database_url:
+            embedding_provider = "model2vec"
+        elif embedding_base_url:
+            embedding_provider = "openai"
+        else:
+            embedding_provider = "none"
+
+        default_model = "" if (embedding_provider == "openai" and not database_url) else "minishlab/potion-multilingual-128M"
+        embedding_model = (
+            os.environ.get("AGENT_VAULT_EMBEDDING_MODEL", "").strip()
+            or os.environ.get("AGENT_VAULT_EMBEDDINGS_MODEL", "").strip()
+            or default_model
+        )
         embedding_dim = int(os.environ.get("AGENT_VAULT_EMBEDDING_DIM", "256"))
-        embedding_base_url = os.environ.get("AGENT_VAULT_EMBEDDING_BASE_URL", "").strip()
-        embedding_api_key = os.environ.get("AGENT_VAULT_EMBEDDING_API_KEY", "").strip()
+        embedding_api_key = (
+            os.environ.get("AGENT_VAULT_EMBEDDING_API_KEY", "").strip()
+            or os.environ.get("AGENT_VAULT_EMBEDDINGS_API_KEY", "").strip()
+        )
+        timeout_raw = (
+            os.environ.get("AGENT_VAULT_EMBEDDING_TIMEOUT", "").strip()
+            or os.environ.get("AGENT_VAULT_EMBEDDINGS_TIMEOUT", "").strip()
+            or "30"
+        )
+        embedding_timeout = float(timeout_raw)
         cache_env = os.environ.get("AGENT_VAULT_MODEL_CACHE_DIR", "").strip()
         model_cache_dir = Path(cache_env) if cache_env else None
+        private_mem_raw = os.environ.get("AGENT_VAULT_PRIVATE_MEMORY_SCOPES", "private")
+        private_memory_scopes = {s.strip().lower() for s in private_mem_raw.split(",") if s.strip()}
+        dedup_threshold = float(os.environ.get("AGENT_VAULT_DEDUP_THRESHOLD", "0.85"))
 
         return cls(
             token=token,
@@ -117,5 +145,8 @@ class Settings:
             embedding_dim=embedding_dim,
             embedding_base_url=embedding_base_url,
             embedding_api_key=embedding_api_key,
+            embedding_timeout=embedding_timeout,
             model_cache_dir=model_cache_dir,
+            private_memory_scopes=private_memory_scopes,
+            dedup_threshold=dedup_threshold,
         )

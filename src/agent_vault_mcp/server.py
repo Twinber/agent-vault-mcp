@@ -62,13 +62,13 @@ def create_mcp_server(
         name="agent-vault",
         title="Agent Vault MCP",
         description=(
-            "Self-hosted MCP server providing episodic FTS5 memory "
-            "and a multimedia asset vault with collection privacy."
+            "Self-hosted MCP server providing hybrid episodic memory (FTS + vector RRF, "
+            "semantic dedup, kNN graph links, private scopes) and a multimedia asset vault."
         ),
         instructions=(
             "Use memory_index (fast compact map of titles/scopes) or memory_digest "
-            "before memory_search and memory_get. "
-            "Use memory_append to record durable events idempotently. "
+            "before memory_search, memory_related, and memory_get. "
+            "Use memory_append to record durable events idempotently (checks semantic duplicates). "
             "Use asset_list or asset_search before asset_get, and asset_signed_url "
             "when a download link is needed."
         ),
@@ -80,14 +80,15 @@ def create_mcp_server(
         limit: int = 30,
         offset: int = 0,
         scope: str | None = None,
+        exclude_private: bool = False,
     ) -> dict[str, Any]:
         """Return a fast, low-token index of memories (total count, scopes breakdown, and uid/ts/scope/title list without bodies)."""
-        return memory.index(limit=limit, offset=offset, scope=scope)
+        return memory.index(limit=limit, offset=offset, scope=scope, exclude_private=exclude_private)
 
     @mcp.tool()
-    def memory_digest(budget: int = 400) -> dict[str, Any]:
+    def memory_digest(budget: int = 400, exclude_private: bool = False) -> dict[str, Any]:
         """Return a compact startup digest (1 random older memory + up to 3 recent memories)."""
-        return memory.digest(budget=budget)
+        return memory.digest(budget=budget, exclude_private=exclude_private)
 
     @mcp.tool()
     def memory_search(
@@ -95,16 +96,24 @@ def create_mcp_server(
         limit: int = 8,
         mode: str = "relevant",
         scope: str | None = None,
+        exclude_private: bool = False,
     ) -> dict[str, Any]:
-        """Search episodic memory (hybrid FTS + vector RRF on PostgreSQL, or FTS5 on SQLite).
+        """Search episodic memory (hybrid FTS + vector RRF on PostgreSQL or SQLite with memory_vec).
 
         Args:
             query: Search terms.
             limit: Maximum number of results (1-25).
-            mode: 'hybrid' / 'relevant' (default), 'semantic', 'lexical', or 'recent'.
+            mode: 'relevant' (default: hybrid if embeddings configured, else lexical), 'hybrid', 'semantic', 'lexical', or 'recent'.
             scope: Optional scope filter (e.g. 'note', 'milestone').
+            exclude_private: Exclude scopes listed in AGENT_VAULT_PRIVATE_MEMORY_SCOPES.
         """
-        return memory.search(query=query, limit=limit, mode=mode, scope=scope)
+        return memory.search(
+            query=query,
+            limit=limit,
+            mode=mode,
+            scope=scope,
+            exclude_private=exclude_private,
+        )
 
     @mcp.tool()
     def memory_get(uid: str) -> dict[str, Any]:
@@ -117,14 +126,31 @@ def create_mcp_server(
         return memory.around(uid=uid, window=window)
 
     @mcp.tool()
+    def memory_related(
+        uid: str,
+        limit: int = 5,
+        min_similarity: float = 0.35,
+        exclude_private: bool = False,
+    ) -> dict[str, Any]:
+        """Retrieve semantically linked memories from the memory graph (or live kNN fallback)."""
+        return memory.related(
+            uid=uid,
+            limit=limit,
+            min_similarity=min_similarity,
+            exclude_private=exclude_private,
+        )
+
+    @mcp.tool()
     def memory_append(
         title: str,
         body: str,
         scope: str = "note",
         ts: str | None = None,
         idempotency_key: str | None = None,
+        on_duplicate: str = "warn",
+        dedup_threshold: float | None = None,
     ) -> dict[str, Any]:
-        """Append a new episodic memory idempotently (deduplicated by idempotency_key and SHA-256)."""
+        """Append a new episodic memory idempotently (with SHA-256, idempotency_key, and semantic duplicate detection)."""
         return memory.append(
             title=title,
             body=body,
@@ -132,6 +158,8 @@ def create_mcp_server(
             ts=ts,
             idempotency_key=idempotency_key,
             src="mcp",
+            dedup_threshold=dedup_threshold,
+            on_duplicate=on_duplicate,
         )
 
     @mcp.tool()
@@ -205,12 +233,14 @@ def create_mcp_server(
 
 def build_stores(settings: Settings) -> tuple[Any, Any, str]:
     """Instantiate configured storage backend ('postgres' or 'sqlite') and embedder."""
+    embedder = build_embedding_provider(settings)
     if settings.database_url:
-        embedder = build_embedding_provider(settings)
         memory = PostgresMemoryStore(
             database_url=settings.database_url,
             embedder=embedder,
             embedding_dim=settings.embedding_dim,
+            private_scopes=settings.private_memory_scopes,
+            dedup_threshold=settings.dedup_threshold,
         )
         assets = PostgresAssetStore(
             database_url=settings.database_url,
@@ -223,7 +253,12 @@ def build_stores(settings: Settings) -> tuple[Any, Any, str]:
         )
         return memory, assets, "postgres"
 
-    memory = MemoryStore(settings.memory_db_path)
+    memory = MemoryStore(
+        settings.memory_db_path,
+        embedder=embedder,
+        private_scopes=settings.private_memory_scopes,
+        dedup_threshold=settings.dedup_threshold,
+    )
     assets = AssetStore(
         db_path=settings.assets_db_path,
         assets_root=settings.assets_root,
@@ -253,12 +288,13 @@ def build_app(settings: Settings) -> Starlette:
         mem_ok = memory.integrity_check()
         ast_ok = assets.integrity_check()
         ok = mem_ok and ast_ok
+        has_embedder = getattr(memory, "embedder", None) is not None
         payload: dict[str, Any] = {
             "status": "ok" if ok else "degraded",
             "version": __version__,
             "storage_backend": backend,
-            "embedding_provider": settings.embedding_provider if backend == "postgres" else "none",
-            "embedding_model": settings.embedding_model if (backend == "postgres" and settings.embedding_provider != "none") else None,
+            "embedding_provider": settings.embedding_provider if has_embedder else "none",
+            "embedding_model": settings.embedding_model if has_embedder else None,
             "memory_db_ok": mem_ok,
             "assets_db_ok": ast_ok,
         }
