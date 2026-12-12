@@ -16,7 +16,10 @@ from starlette.routing import Mount, Route
 from . import __version__
 from .asset_store import AssetStore
 from .config import Settings
+from .embeddings import build_embedding_provider
 from .memory_store import MemoryStore
+from .pg_asset_store import PostgresAssetStore
+from .pg_memory_store import PostgresMemoryStore
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -50,8 +53,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 def create_mcp_server(
-    memory: MemoryStore,
-    assets: AssetStore,
+    memory: Any,
+    assets: Any,
     settings: Settings,
 ) -> MCPServer:
     """Create and configure the MCPServer instance with all memory and asset tools."""
@@ -93,12 +96,12 @@ def create_mcp_server(
         mode: str = "relevant",
         scope: str | None = None,
     ) -> dict[str, Any]:
-        """Search episodic memory using FTS5.
+        """Search episodic memory (hybrid FTS + vector RRF on PostgreSQL, or FTS5 on SQLite).
 
         Args:
             query: Search terms.
             limit: Maximum number of results (1-25).
-            mode: 'relevant' (BM25 ranking) or 'recent' (reverse chronological).
+            mode: 'hybrid' / 'relevant' (default), 'semantic', 'lexical', or 'recent'.
             scope: Optional scope filter (e.g. 'note', 'milestone').
         """
         return memory.search(query=query, limit=limit, mode=mode, scope=scope)
@@ -147,7 +150,7 @@ def create_mcp_server(
         collection: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
-        """Search cataloged multimedia assets using FTS5."""
+        """Search cataloged multimedia assets (hybrid FTS + vector RRF on PostgreSQL, or FTS5 on SQLite)."""
         return assets.search(query=query, collection=collection, limit=limit)
 
     @mcp.tool()
@@ -200,8 +203,26 @@ def create_mcp_server(
     return mcp
 
 
-def build_app(settings: Settings) -> Starlette:
-    """Build the complete Starlette ASGI application."""
+def build_stores(settings: Settings) -> tuple[Any, Any, str]:
+    """Instantiate configured storage backend ('postgres' or 'sqlite') and embedder."""
+    if settings.database_url:
+        embedder = build_embedding_provider(settings)
+        memory = PostgresMemoryStore(
+            database_url=settings.database_url,
+            embedder=embedder,
+            embedding_dim=settings.embedding_dim,
+        )
+        assets = PostgresAssetStore(
+            database_url=settings.database_url,
+            assets_root=settings.assets_root,
+            private_collections=settings.private_collections,
+            signing_secret=settings.signing_secret,
+            signed_url_ttl=settings.signed_url_ttl,
+            embedder=embedder,
+            embedding_dim=settings.embedding_dim,
+        )
+        return memory, assets, "postgres"
+
     memory = MemoryStore(settings.memory_db_path)
     assets = AssetStore(
         db_path=settings.assets_db_path,
@@ -210,6 +231,12 @@ def build_app(settings: Settings) -> Starlette:
         signing_secret=settings.signing_secret,
         signed_url_ttl=settings.signed_url_ttl,
     )
+    return memory, assets, "sqlite"
+
+
+def build_app(settings: Settings) -> Starlette:
+    """Build the complete Starlette ASGI application."""
+    memory, assets, backend = build_stores(settings)
     mcp = create_mcp_server(memory=memory, assets=assets, settings=settings)
 
     transport_security = TransportSecuritySettings(
@@ -226,15 +253,16 @@ def build_app(settings: Settings) -> Starlette:
         mem_ok = memory.integrity_check()
         ast_ok = assets.integrity_check()
         ok = mem_ok and ast_ok
-        return JSONResponse(
-            {
-                "status": "ok" if ok else "degraded",
-                "version": __version__,
-                "memory_db_ok": mem_ok,
-                "assets_db_ok": ast_ok,
-            },
-            status_code=200 if ok else 503,
-        )
+        payload: dict[str, Any] = {
+            "status": "ok" if ok else "degraded",
+            "version": __version__,
+            "storage_backend": backend,
+            "embedding_provider": settings.embedding_provider if backend == "postgres" else "none",
+            "embedding_model": settings.embedding_model if (backend == "postgres" and settings.embedding_provider != "none") else None,
+            "memory_db_ok": mem_ok,
+            "assets_db_ok": ast_ok,
+        }
+        return JSONResponse(payload, status_code=200 if ok else 503)
 
     async def upload_asset(request: Request) -> JSONResponse:
         form = await request.form()

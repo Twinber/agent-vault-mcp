@@ -382,3 +382,123 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     finally:
         server.should_exit = True
         thread.join(timeout=3)
+
+
+def test_rrf_fusion_and_fastembed_spanish(tmp_path: Path) -> None:
+    import math
+    import os
+    from agent_vault_mcp.embeddings import FastEmbedProvider
+    from agent_vault_mcp.hybrid import fuse_rrf
+
+    lex = [
+        {"uid": "a1", "ts": "2026-01-01", "title": "Lex only"},
+        {"uid": "b2", "ts": "2026-01-02", "title": "Both match"},
+    ]
+    vec = [
+        {"uid": "c3", "ts": "2026-01-03", "title": "Vec only", "vector_similarity": 0.91},
+        {"uid": "b2", "ts": "2026-01-02", "title": "Both match", "vector_similarity": 0.88},
+    ]
+    fused = fuse_rrf(lex, vec, limit=3)
+    assert [r["uid"] for r in fused] == ["b2", "c3", "a1"]
+    assert fused[0]["matched_by"] == ["lexical", "vector"]
+
+    cache_dir = Path(os.environ.get("AGENT_VAULT_TEST_MODEL_CACHE", str(tmp_path / "models")))
+    provider = FastEmbedProvider(
+        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        cache_dir=cache_dir,
+        dim=384,
+    )
+    docs = provider.embed_documents([
+        "Derrama extraordinaria de la comunidad para pagar la póliza del seguro del edificio.",
+        "Receta tradicional de tortilla de patatas con cebolla.",
+    ])
+    q = provider.embed_query("gasto extraordinario de vecinos por el seguro")
+    assert len(q) == 384
+
+    def _cos(a: list[float], b: list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return dot / (na * nb)
+
+    assert _cos(q, docs[0]) > _cos(q, docs[1]) + 0.15
+
+
+def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    db_url = os.environ.get("AGENT_VAULT_TEST_DATABASE_URL", "").strip()
+    if not db_url:
+        pytest.skip("Set AGENT_VAULT_TEST_DATABASE_URL to run live pgvector integration test")
+
+    from agent_vault_mcp.embeddings import FastEmbedProvider
+    from agent_vault_mcp.pg_asset_store import PostgresAssetStore
+    from agent_vault_mcp.pg_memory_store import PostgresMemoryStore
+
+    # Seed SQLite first to verify migrate-sqlite-to-pg end-to-end
+    sqlite_dir = tmp_path / "sqlite_src"
+    mem_sq = MemoryStore(sqlite_dir / "memory.db")
+    mem_sq.append(
+        title="Cuota extraordinaria del edificio",
+        body="Pago único de 180 euros para cubrir la póliza del seguro comunitario.",
+        scope="diario",
+        ts="2026-12-12",
+    )
+    mem_sq.append(
+        title="Concierto acústico en la playa",
+        body="Guitarra eléctrica y voces al atardecer junto al mar.",
+        scope="obra",
+        ts="2026-12-11",
+    )
+
+    ast_sq = AssetStore(
+        db_path=sqlite_dir / "assets.db",
+        assets_root=tmp_path / "assets",
+        private_collections={"private"},
+        signing_secret="pg-test-secret",
+    )
+    up = ast_sq.save_upload("public", "stage.png", b"STAGE_PNG_BYTES", "image/png")
+    ast_sq.register(
+        title="Trío abrazado tras el último acorde",
+        collection="public",
+        description="Fotografía sobre el escenario al terminar el concierto con guitarra y piano.",
+        tags=["concierto", "escenario", "trio"],
+        media_items=[{"rel_path": up["rel_path"], "role": "image"}],
+    )
+
+    cache_dir = Path(os.environ.get("AGENT_VAULT_TEST_MODEL_CACHE", str(tmp_path / "models")))
+    monkeypatch.setenv("AGENT_VAULT_DATABASE_URL", db_url)
+    monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_VAULT_EMBEDDING_PROVIDER", "fastembed")
+    monkeypatch.setenv("AGENT_VAULT_MODEL_CACHE_DIR", str(cache_dir))
+
+    assert cli_main(["migrate-sqlite-to-pg", "--sqlite-dir", str(sqlite_dir)]) == 0
+    assert cli_main(["verify"]) == 0
+
+    embedder = FastEmbedProvider(
+        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        cache_dir=cache_dir,
+        dim=384,
+    )
+    pg_mem = PostgresMemoryStore(db_url, embedder=embedder, embedding_dim=384)
+    pg_ast = PostgresAssetStore(
+        db_url,
+        assets_root=tmp_path / "assets",
+        private_collections={"private"},
+        signing_secret="pg-test-secret",
+        embedder=embedder,
+        embedding_dim=384,
+    )
+
+    # Pure semantic memory search (no shared keywords)
+    res_mem = pg_mem.search("gasto de vecinos por la aseguradora", mode="hybrid", limit=2)
+    assert res_mem["count"] >= 1
+    assert "Cuota extraordinaria" in res_mem["results"][0]["title"]
+    assert "vector" in res_mem["results"][0]["matched_by"]
+
+    # Pure semantic asset search
+    res_ast = pg_ast.search("foto abrazados después de tocar música", limit=2)
+    assert res_ast["count"] >= 1
+    assert "Trío" in res_ast["results"][0]["title"]
+
+    # PostgreSQL backup
+    assert cli_main(["backup", "--out", str(tmp_path / "pg_backups")]) == 0

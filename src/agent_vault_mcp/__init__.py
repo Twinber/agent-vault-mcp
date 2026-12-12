@@ -1,3 +1,3 @@
-"""Agent Vault MCP — episodic FTS5 memory and multimedia asset vault."""
+"""Agent Vault MCP — episodic memory and multimedia asset vault."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

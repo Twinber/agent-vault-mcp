@@ -1,12 +1,47 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: agent-vault-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-db-pass}
+      POSTGRES_DB: agent_vault
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=25
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d agent_vault"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   agent-vault-mcp:
     build: .
     container_name: agent-vault-mcp
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       AGENT_VAULT_DATA_DIR: /data
+      AGENT_VAULT_DATABASE_URL: postgresql://vault:${POSTGRES_PASSWORD:-change-me-db-pass}@postgres:5432/agent_vault
+      AGENT_VAULT_EMBEDDING_PROVIDER: ${AGENT_VAULT_EMBEDDING_PROVIDER:-fastembed}
+      AGENT_VAULT_EMBEDDING_MODEL: ${AGENT_VAULT_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      AGENT_VAULT_EMBEDDING_DIM: ${AGENT_VAULT_EMBEDDING_DIM:-384}
       AGENT_VAULT_HOST: 0.0.0.0
       AGENT_VAULT_PORT: 8765
     ports:

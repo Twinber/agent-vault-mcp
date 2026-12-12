@@ -23,6 +23,15 @@ class Settings:
     host: str = "0.0.0.0"
     port: int = 8765
 
+    # Storage & vector embedding backend
+    database_url: str = ""
+    embedding_provider: str = "none"
+    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    embedding_dim: int = 384
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    model_cache_dir: Path | None = None
+
     def __post_init__(self) -> None:
         if not self.token:
             raise ValueError("AGENT_VAULT_TOKEN must not be empty")
@@ -33,8 +42,13 @@ class Settings:
                 hashlib.sha256,
             ).hexdigest()
             object.__setattr__(self, "signing_secret", derived)
-        object.__setattr__(self, "data_dir", Path(self.data_dir).resolve())
+        resolved_data = Path(self.data_dir).resolve()
+        object.__setattr__(self, "data_dir", resolved_data)
         object.__setattr__(self, "public_url", self.public_url.rstrip("/"))
+        if self.model_cache_dir is None:
+            object.__setattr__(self, "model_cache_dir", resolved_data / "models")
+        else:
+            object.__setattr__(self, "model_cache_dir", Path(self.model_cache_dir).resolve())
 
     @property
     def db_dir(self) -> Path:
@@ -74,6 +88,19 @@ class Settings:
         host = os.environ.get("AGENT_VAULT_HOST", "0.0.0.0").strip()
         port = int(os.environ.get("AGENT_VAULT_PORT", "8765"))
 
+        database_url = os.environ.get("AGENT_VAULT_DATABASE_URL", "").strip()
+        default_provider = "fastembed" if database_url else "none"
+        embedding_provider = os.environ.get("AGENT_VAULT_EMBEDDING_PROVIDER", default_provider).strip().lower()
+        embedding_model = os.environ.get(
+            "AGENT_VAULT_EMBEDDING_MODEL",
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        ).strip()
+        embedding_dim = int(os.environ.get("AGENT_VAULT_EMBEDDING_DIM", "384"))
+        embedding_base_url = os.environ.get("AGENT_VAULT_EMBEDDING_BASE_URL", "").strip()
+        embedding_api_key = os.environ.get("AGENT_VAULT_EMBEDDING_API_KEY", "").strip()
+        cache_env = os.environ.get("AGENT_VAULT_MODEL_CACHE_DIR", "").strip()
+        model_cache_dir = Path(cache_env) if cache_env else None
+
         return cls(
             token=token,
             data_dir=data_dir,
@@ -84,4 +111,11 @@ class Settings:
             private_collections=private_collections,
             host=host,
             port=port,
+            database_url=database_url,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            embedding_dim=embedding_dim,
+            embedding_base_url=embedding_base_url,
+            embedding_api_key=embedding_api_key,
+            model_cache_dir=model_cache_dir,
         )

@@ -1,12 +1,15 @@
 [project]
 name = "agent-vault-mcp"
-version = "0.1.0"
-description = "Self-hosted Streamable HTTP MCP server providing long-term episodic FTS5 memory and a multimedia asset vault for AI agents."
+version = "0.2.0"
+description = "Self-hosted Streamable HTTP MCP server providing hybrid episodic memory (PostgreSQL pgvector or SQLite FTS5) and a multimedia asset vault for AI agents."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
+    "fastembed>=0.6.0",
     "mcp>=2.3.0",
+    "pgvector>=0.3.6",
+    "psycopg[binary]>=3.2.0",
     "python-multipart>=0.0.20",
     "starlette>=0.45.0",
     "uvicorn>=0.34.0",

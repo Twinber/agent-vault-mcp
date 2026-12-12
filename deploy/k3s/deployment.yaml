@@ -16,6 +16,18 @@ spec:
       storage: 5Gi
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-vault-pgdata
+  namespace: agent-vault
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
 kind: Secret
 metadata:
   name: agent-vault-secrets
@@ -24,6 +36,85 @@ type: Opaque
 stringData:
   AGENT_VAULT_TOKEN: "replace-with-strong-random-token"
   AGENT_VAULT_SIGNING_SECRET: "replace-with-strong-signing-secret"
+  POSTGRES_PASSWORD: "replace-with-strong-db-password"
+  AGENT_VAULT_DATABASE_URL: "postgresql://vault:replace-with-strong-db-password@agent-vault-postgres:5432/agent_vault"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-vault-postgres
+  namespace: agent-vault
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent-vault-postgres
+  template:
+    metadata:
+      labels:
+        app: agent-vault-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:pg17
+          ports:
+            - containerPort: 5432
+              name: postgres
+          args:
+            - "-c"
+            - "shared_buffers=64MB"
+            - "-c"
+            - "effective_cache_size=192MB"
+            - "-c"
+            - "work_mem=4MB"
+            - "-c"
+            - "maintenance_work_mem=32MB"
+            - "-c"
+            - "max_connections=25"
+          env:
+            - name: POSTGRES_USER
+              value: "vault"
+            - name: POSTGRES_DB
+              value: "agent_vault"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: agent-vault-secrets
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: agent-vault-pgdata
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-vault-postgres
+  namespace: agent-vault
+spec:
+  selector:
+    app: agent-vault-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,7 +135,7 @@ spec:
     spec:
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:0.1.0
+          image: ghcr.io/your-org/agent-vault-mcp:0.2.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8765
@@ -52,12 +143,25 @@ spec:
           env:
             - name: AGENT_VAULT_DATA_DIR
               value: "/data"
+            - name: AGENT_VAULT_MODEL_CACHE_DIR
+              value: "/data/models"
             - name: AGENT_VAULT_PUBLIC_URL
               value: "https://mcp.example.com"
             - name: AGENT_VAULT_ALLOWED_HOSTS
               value: "mcp.example.com,127.0.0.1:*,localhost:*"
             - name: AGENT_VAULT_PRIVATE_COLLECTIONS
               value: "private"
+            - name: AGENT_VAULT_EMBEDDING_PROVIDER
+              value: "fastembed"
+            - name: AGENT_VAULT_EMBEDDING_MODEL
+              value: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+            - name: AGENT_VAULT_EMBEDDING_DIM
+              value: "384"
+            - name: AGENT_VAULT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agent-vault-secrets
+                  key: AGENT_VAULT_DATABASE_URL
             - name: AGENT_VAULT_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -71,17 +175,24 @@ spec:
           volumeMounts:
             - name: vault-data
               mountPath: /data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 768Mi
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8765
-            initialDelaySeconds: 5
+            initialDelaySeconds: 15
             periodSeconds: 15
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8765
-            initialDelaySeconds: 15
+            initialDelaySeconds: 30
             periodSeconds: 30
       volumes:
         - name: vault-data
@@ -142,11 +253,18 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:0.1.0
-              command: ["agent-vault", "backup", "--out", "/data/backups", "--include-assets"]
+              image: ghcr.io/your-org/agent-vault-mcp:0.2.0
+              command: ["agent-vault", "backup", "--out", "/data/backups"]
               env:
                 - name: AGENT_VAULT_DATA_DIR
                   value: "/data"
+                - name: AGENT_VAULT_EMBEDDING_PROVIDER
+                  value: "none"
+                - name: AGENT_VAULT_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: agent-vault-secrets
+                      key: AGENT_VAULT_DATABASE_URL
               volumeMounts:
                 - name: vault-data
                   mountPath: /data

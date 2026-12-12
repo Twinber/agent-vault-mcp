@@ -1,9 +1,10 @@
-"""CLI entrypoint for serving, backing up, and verifying Agent Vault MCP."""
+"""CLI entrypoint for serving, backing up, migrating, backfilling, and verifying Agent Vault MCP."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +14,9 @@ import uvicorn
 from .asset_store import AssetStore
 from .config import Settings
 from .memory_store import MemoryStore
-from .server import build_app
+from .pg_asset_store import PostgresAssetStore
+from .pg_memory_store import PostgresMemoryStore
+from .server import build_app, build_stores
 
 
 def _cmd_serve(_args: argparse.Namespace) -> int:
@@ -29,26 +32,35 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve() / stamp
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    memory = MemoryStore(settings.memory_db_path)
-    assets = AssetStore(
-        db_path=settings.assets_db_path,
-        assets_root=settings.assets_root,
-        private_collections=settings.private_collections,
-        signing_secret=settings.signing_secret,
-        signed_url_ttl=settings.signed_url_ttl,
-    )
-
-    mem_bak = out_dir / "memory.db"
-    ast_bak = out_dir / "assets.db"
-    memory.hot_backup(mem_bak)
-    assets.hot_backup(ast_bak)
-
+    memory, assets, backend = build_stores(settings)
     manifest: dict[str, object] = {
         "timestamp": stamp,
-        "memory_db_backup": str(mem_bak),
-        "assets_db_backup": str(ast_bak),
+        "backend": backend,
         "assets_archive": None,
     }
+
+    if backend == "postgres":
+        assert isinstance(memory, PostgresMemoryStore)
+        assert isinstance(assets, PostgresAssetStore)
+        mem_dump = out_dir / "memory_dump.json"
+        ast_dump = out_dir / "assets_dump.json"
+        mem_rows = memory.export_snapshot()
+        ast_rows = assets.export_snapshot()
+        mem_dump.write_text(json.dumps(mem_rows, indent=2, ensure_ascii=False), encoding="utf-8")
+        ast_dump.write_text(json.dumps(ast_rows, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest["memory_dump"] = str(mem_dump)
+        manifest["memory_count"] = len(mem_rows)
+        manifest["assets_dump"] = str(ast_dump)
+        manifest["assets_count"] = len(ast_rows)
+    else:
+        assert isinstance(memory, MemoryStore)
+        assert isinstance(assets, AssetStore)
+        mem_bak = out_dir / "memory.db"
+        ast_bak = out_dir / "assets.db"
+        memory.hot_backup(mem_bak)
+        assets.hot_backup(ast_bak)
+        manifest["memory_db_backup"] = str(mem_bak)
+        manifest["assets_db_backup"] = str(ast_bak)
 
     if args.include_assets and settings.assets_root.exists():
         archive_path = out_dir / "assets.tar.gz"
@@ -62,25 +74,110 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    if not settings.database_url:
+        raise RuntimeError("AGENT_VAULT_DATABASE_URL must be set to migrate into PostgreSQL")
+
+    sqlite_dir = Path(args.sqlite_dir).resolve()
+    mem_db = sqlite_dir / "memory.db"
+    ast_db = sqlite_dir / "assets.db"
+    if not mem_db.is_file() or not ast_db.is_file():
+        raise FileNotFoundError(f"Expected memory.db and assets.db inside {sqlite_dir}")
+
+    memory, assets, backend = build_stores(settings)
+    if backend != "postgres":
+        raise RuntimeError("Backend did not resolve to postgres")
+    assert isinstance(memory, PostgresMemoryStore)
+    assert isinstance(assets, PostgresAssetStore)
+
+    with sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True) as con:
+        con.row_factory = sqlite3.Row
+        mem_rows = [
+            dict(r)
+            for r in con.execute(
+                "SELECT uid, ts, scope, title, body, sha256, idempotency_key, src, created_at FROM memory ORDER BY ts ASC, id ASC"
+            ).fetchall()
+        ]
+    mem_import = memory.import_rows(mem_rows)
+
+    with sqlite3.connect(f"file:{ast_db}?mode=ro", uri=True) as con:
+        con.row_factory = sqlite3.Row
+        entries = [dict(r) for r in con.execute("SELECT * FROM asset_entry ORDER BY ts ASC, id ASC").fetchall()]
+        for e in entries:
+            eid = e.pop("id")
+            e["media"] = [
+                dict(m)
+                for m in con.execute(
+                    "SELECT role, label, rel_path, mime_type, sha256, size_bytes FROM asset_media WHERE entry_id = ? ORDER BY id ASC",
+                    (eid,),
+                ).fetchall()
+            ]
+            e["tags"] = [
+                t["tag"]
+                for t in con.execute(
+                    "SELECT tag FROM asset_tag WHERE entry_id = ? ORDER BY tag ASC", (eid,)
+                ).fetchall()
+            ]
+    ast_import = assets.import_entries(entries)
+
+    mem_embedded = memory.backfill_embeddings(force=False)
+    ast_embedded = assets.backfill_embeddings(force=False)
+
+    report = {
+        "memory_import": mem_import,
+        "assets_import": ast_import,
+        "backfilled": {"memory": mem_embedded, "assets": ast_embedded},
+        "memory_stats": memory.stats(),
+        "assets_stats": assets.stats(),
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_backfill_embeddings(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    if backend != "postgres":
+        raise RuntimeError("backfill-embeddings requires AGENT_VAULT_DATABASE_URL (PostgreSQL backend)")
+    assert isinstance(memory, PostgresMemoryStore)
+    assert isinstance(assets, PostgresAssetStore)
+
+    mem_updated = memory.backfill_embeddings(force=args.force)
+    ast_updated = assets.backfill_embeddings(force=args.force)
+    print(
+        json.dumps(
+            {
+                "updated": {"memory": mem_updated, "assets": ast_updated},
+                "memory_stats": memory.stats(),
+                "assets_stats": assets.stats(),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_verify(_args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
-    memory = MemoryStore(settings.memory_db_path)
-    assets = AssetStore(
-        db_path=settings.assets_db_path,
-        assets_root=settings.assets_root,
-        private_collections=settings.private_collections,
-        signing_secret=settings.signing_secret,
-        signed_url_ttl=settings.signed_url_ttl,
-    )
+    memory, assets, backend = build_stores(settings)
     mem_ok = memory.integrity_check()
     ast_ok = assets.integrity_check()
     files_report = assets.verify_files()
-    report = {
+
+    report: dict[str, object] = {
+        "backend": backend,
         "memory_db_ok": mem_ok,
         "assets_db_ok": ast_ok,
         "files": files_report,
         "ok": mem_ok and ast_ok and files_report["ok"],
     }
+    if backend == "postgres":
+        assert isinstance(memory, PostgresMemoryStore)
+        assert isinstance(assets, PostgresAssetStore)
+        report["memory_stats"] = memory.stats()
+        report["assets_stats"] = assets.stats()
+
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
@@ -92,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Run the Streamable HTTP MCP server")
     p_serve.set_defaults(func=_cmd_serve)
 
-    p_backup = sub.add_parser("backup", help="Create a WAL-safe hot backup of databases and assets")
+    p_backup = sub.add_parser("backup", help="Create a consistent backup of databases and assets")
     p_backup.add_argument("--out", required=True, help="Output backup base directory")
     p_backup.add_argument(
         "--include-assets",
@@ -101,7 +198,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_backup.set_defaults(func=_cmd_backup)
 
-    p_verify = sub.add_parser("verify", help="Verify SQLite integrity and asset SHA-256 hashes")
+    p_mig = sub.add_parser("migrate-sqlite-to-pg", help="Migrate SQLite memory.db & assets.db into PostgreSQL")
+    p_mig.add_argument("--sqlite-dir", required=True, help="Directory containing memory.db and assets.db")
+    p_mig.set_defaults(func=_cmd_migrate_sqlite_to_pg)
+
+    p_bf = sub.add_parser("backfill-embeddings", help="Generate vector embeddings for rows missing them")
+    p_bf.add_argument("--force", action="store_true", help="Recompute all embeddings")
+    p_bf.set_defaults(func=_cmd_backfill_embeddings)
+
+    p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)
 
     args = parser.parse_args(argv)
