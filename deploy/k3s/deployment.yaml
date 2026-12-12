@@ -1,0 +1,152 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-vault
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-vault-data
+  namespace: agent-vault
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agent-vault-secrets
+  namespace: agent-vault
+type: Opaque
+stringData:
+  AGENT_VAULT_TOKEN: "replace-with-strong-random-token"
+  AGENT_VAULT_SIGNING_SECRET: "replace-with-strong-signing-secret"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-vault-mcp
+  namespace: agent-vault
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent-vault-mcp
+  template:
+    metadata:
+      labels:
+        app: agent-vault-mcp
+    spec:
+      containers:
+        - name: agent-vault-mcp
+          image: ghcr.io/your-org/agent-vault-mcp:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8765
+              name: http
+          env:
+            - name: AGENT_VAULT_DATA_DIR
+              value: "/data"
+            - name: AGENT_VAULT_PUBLIC_URL
+              value: "https://mcp.example.com"
+            - name: AGENT_VAULT_ALLOWED_HOSTS
+              value: "mcp.example.com,127.0.0.1:*,localhost:*"
+            - name: AGENT_VAULT_PRIVATE_COLLECTIONS
+              value: "private"
+            - name: AGENT_VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agent-vault-secrets
+                  key: AGENT_VAULT_TOKEN
+            - name: AGENT_VAULT_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agent-vault-secrets
+                  key: AGENT_VAULT_SIGNING_SECRET
+          volumeMounts:
+            - name: vault-data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8765
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8765
+            initialDelaySeconds: 15
+            periodSeconds: 30
+      volumes:
+        - name: vault-data
+          persistentVolumeClaim:
+            claimName: agent-vault-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-vault-mcp
+  namespace: agent-vault
+spec:
+  selector:
+    app: agent-vault-mcp
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8765
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-vault-mcp
+  namespace: agent-vault
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - mcp.example.com
+      secretName: agent-vault-mcp-tls
+  rules:
+    - host: mcp.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agent-vault-mcp
+                port:
+                  number: 80
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agent-vault-backup
+  namespace: agent-vault
+spec:
+  schedule: "0 4 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: ghcr.io/your-org/agent-vault-mcp:0.1.0
+              command: ["agent-vault", "backup", "--out", "/data/backups", "--include-assets"]
+              env:
+                - name: AGENT_VAULT_DATA_DIR
+                  value: "/data"
+              volumeMounts:
+                - name: vault-data
+                  mountPath: /data
