@@ -94,6 +94,12 @@ def test_memory_store_lifecycle(tmp_path: Path) -> None:
     roles = [item["role"] for item in dig["digest"]]
     assert "recent" in roles
 
+    idx = store.index(limit=10)
+    assert idx["total"] == 4
+    assert idx["scopes"]["milestone"] == 2
+    assert len(idx["entries"]) == 4
+    assert "body" not in idx["entries"][0]
+
     backup_db = tmp_path / "backup" / "memory.db"
     store.hot_backup(backup_db)
     assert MemoryStore(backup_db).integrity_check() is True
@@ -242,6 +248,7 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             tools = _parse_sse_or_json(list_resp)["result"]["tools"]
             tool_names = {t["name"] for t in tools}
             assert tool_names == {
+                "memory_index",
                 "memory_digest",
                 "memory_search",
                 "memory_get",

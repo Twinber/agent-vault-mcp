@@ -53,6 +53,7 @@ docker compose up -d --build
 
 | Tool | Mode | Description |
 |---|---|---|
+| `memory_index(limit=30, offset=0, scope=None)` | Read | Fast low-token index: total count, scope counts, and `uid \| ts \| scope \| title` list without bodies. |
 | `memory_digest(budget=400)` | Read | Compact startup pulse: 1 random older entry + up to 3 recent entries. |
 | `memory_search(query, limit=8, mode="relevant", scope=None)` | Read | FTS5 lexical search (`relevant` via BM25 or `recent` chronological). |
 | `memory_get(uid)` | Read | Retrieve full entry content by `uid` or unique prefix. |

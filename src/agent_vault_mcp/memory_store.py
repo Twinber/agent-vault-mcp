@@ -241,6 +241,42 @@ class MemoryStore:
             "created_at": row["created_at"],
         }
 
+    def index(
+        self,
+        limit: int = 30,
+        offset: int = 0,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a compact low-token overview (total, scopes breakdown, and titles only)."""
+        clamped_limit = max(1, min(int(limit), 100))
+        clamped_offset = max(0, int(offset))
+
+        with self._connect() as con:
+            total = int(con.execute("SELECT COUNT(*) FROM memory").fetchone()[0])
+            scope_rows = con.execute(
+                "SELECT scope, COUNT(*) AS cnt FROM memory GROUP BY scope ORDER BY cnt DESC, scope ASC"
+            ).fetchall()
+            scopes_dict = {r["scope"]: int(r["cnt"]) for r in scope_rows}
+
+            if scope and scope.strip():
+                rows = con.execute(
+                    "SELECT uid, ts, scope, title FROM memory WHERE scope = ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+                    (scope.strip(), clamped_limit, clamped_offset),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT uid, ts, scope, title FROM memory ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+                    (clamped_limit, clamped_offset),
+                ).fetchall()
+
+        return {
+            "total": total,
+            "scopes": scopes_dict,
+            "count": len(rows),
+            "offset": clamped_offset,
+            "entries": [dict(r) for r in rows],
+        }
+
     def around(self, uid: str, window: int = 2) -> dict[str, Any]:
         """Return chronological context entries before and after a target memory."""
         clamped_window = max(1, min(int(window), 10))

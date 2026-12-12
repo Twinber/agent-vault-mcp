@@ -63,13 +63,23 @@ def create_mcp_server(
             "and a multimedia asset vault with collection privacy."
         ),
         instructions=(
-            "Use memory_digest or memory_search before memory_get. "
+            "Use memory_index (fast compact map of titles/scopes) or memory_digest "
+            "before memory_search and memory_get. "
             "Use memory_append to record durable events idempotently. "
             "Use asset_list or asset_search before asset_get, and asset_signed_url "
             "when a download link is needed."
         ),
         version=__version__,
     )
+
+    @mcp.tool()
+    def memory_index(
+        limit: int = 30,
+        offset: int = 0,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a fast, low-token index of memories (total count, scopes breakdown, and uid/ts/scope/title list without bodies)."""
+        return memory.index(limit=limit, offset=offset, scope=scope)
 
     @mcp.tool()
     def memory_digest(budget: int = 400) -> dict[str, Any]:
