@@ -85,6 +85,19 @@ def _cmd_verify(_args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _cmd_reindex(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    embedder = settings.build_embedder()
+    if embedder is None:
+        print(json.dumps({"ok": False, "error": "AGENT_VAULT_EMBEDDINGS_URL is not set"}, indent=2))
+        return 2
+    memory = MemoryStore(settings.memory_db_path, embedder=embedder)
+    report = memory.reindex(batch_size=args.batch_size, limit=args.limit)
+    report["ok"] = "error" not in report
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-vault", description="Agent Vault MCP CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -103,6 +116,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_verify = sub.add_parser("verify", help="Verify SQLite integrity and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_reindex = sub.add_parser(
+        "reindex",
+        help="Embed memories missing a vector (or embedded with another model) for semantic search",
+    )
+    p_reindex.add_argument("--batch-size", type=int, default=32, help="Memories per embeddings request")
+    p_reindex.add_argument("--limit", type=int, default=None, help="Maximum memories to embed in this run")
+    p_reindex.set_defaults(func=_cmd_reindex)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .embeddings import Embedder, HttpEmbedder
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -22,6 +24,10 @@ class Settings:
     private_collections: set[str] = field(default_factory=lambda: {"private"})
     host: str = "0.0.0.0"
     port: int = 8765
+    embeddings_url: str = ""
+    embeddings_model: str = ""
+    embeddings_api_key: str = ""
+    embeddings_timeout: float = 30.0
 
     def __post_init__(self) -> None:
         if not self.token:
@@ -35,6 +41,23 @@ class Settings:
             object.__setattr__(self, "signing_secret", derived)
         object.__setattr__(self, "data_dir", Path(self.data_dir).resolve())
         object.__setattr__(self, "public_url", self.public_url.rstrip("/"))
+        if self.embeddings_url and not self.embeddings_model:
+            raise ValueError("AGENT_VAULT_EMBEDDINGS_MODEL is required when AGENT_VAULT_EMBEDDINGS_URL is set")
+
+    @property
+    def embeddings_enabled(self) -> bool:
+        return bool(self.embeddings_url)
+
+    def build_embedder(self) -> Embedder | None:
+        """Return the configured embeddings client, or None when semantic search is disabled."""
+        if not self.embeddings_enabled:
+            return None
+        return HttpEmbedder(
+            url=self.embeddings_url,
+            model=self.embeddings_model,
+            api_key=self.embeddings_api_key,
+            timeout=self.embeddings_timeout,
+        )
 
     @property
     def db_dir(self) -> Path:
@@ -74,6 +97,11 @@ class Settings:
         host = os.environ.get("AGENT_VAULT_HOST", "0.0.0.0").strip()
         port = int(os.environ.get("AGENT_VAULT_PORT", "8765"))
 
+        embeddings_url = os.environ.get("AGENT_VAULT_EMBEDDINGS_URL", "").strip()
+        embeddings_model = os.environ.get("AGENT_VAULT_EMBEDDINGS_MODEL", "").strip()
+        embeddings_api_key = os.environ.get("AGENT_VAULT_EMBEDDINGS_API_KEY", "").strip()
+        embeddings_timeout = float(os.environ.get("AGENT_VAULT_EMBEDDINGS_TIMEOUT", "30"))
+
         return cls(
             token=token,
             data_dir=data_dir,
@@ -84,4 +112,8 @@ class Settings:
             private_collections=private_collections,
             host=host,
             port=port,
+            embeddings_url=embeddings_url,
+            embeddings_model=embeddings_model,
+            embeddings_api_key=embeddings_api_key,
+            embeddings_timeout=embeddings_timeout,
         )

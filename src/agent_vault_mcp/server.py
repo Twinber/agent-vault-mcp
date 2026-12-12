@@ -65,6 +65,7 @@ def create_mcp_server(
         instructions=(
             "Use memory_index (fast compact map of titles/scopes) or memory_digest "
             "before memory_search and memory_get. "
+            "memory_search also matches by meaning when semantic search is enabled. "
             "Use memory_append to record durable events idempotently. "
             "Use asset_list or asset_search before asset_get, and asset_signed_url "
             "when a download link is needed."
@@ -93,12 +94,14 @@ def create_mcp_server(
         mode: str = "relevant",
         scope: str | None = None,
     ) -> dict[str, Any]:
-        """Search episodic memory using FTS5.
+        """Search episodic memory (FTS5 BM25, plus meaning-based search when embeddings are enabled).
 
         Args:
-            query: Search terms.
+            query: Search terms or a natural-language description.
             limit: Maximum number of results (1-25).
-            mode: 'relevant' (BM25 ranking) or 'recent' (reverse chronological).
+            mode: 'relevant' (default: hybrid if embeddings are enabled, else BM25),
+                'recent' (reverse chronological), 'lexical' (BM25 only),
+                'semantic' (meaning only) or 'hybrid' (BM25 + meaning, fused with RRF).
             scope: Optional scope filter (e.g. 'note', 'milestone').
         """
         return memory.search(query=query, limit=limit, mode=mode, scope=scope)
@@ -202,7 +205,7 @@ def create_mcp_server(
 
 def build_app(settings: Settings) -> Starlette:
     """Build the complete Starlette ASGI application."""
-    memory = MemoryStore(settings.memory_db_path)
+    memory = MemoryStore(settings.memory_db_path, embedder=settings.build_embedder())
     assets = AssetStore(
         db_path=settings.assets_db_path,
         assets_root=settings.assets_root,

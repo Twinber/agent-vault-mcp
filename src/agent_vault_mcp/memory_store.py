@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .embeddings import (
+    Embedder,
+    EmbeddingError,
+    dot,
+    normalize,
+    pack_vector,
+    rrf_fuse,
+    unpack_vector,
+)
+
+logger = logging.getLogger(__name__)
+
+SEARCH_MODES = ("relevant", "recent", "lexical", "semantic", "hybrid")
 
 MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory (
@@ -47,6 +63,18 @@ CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE ON memory BEGIN
     INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
     INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
 END;
+
+-- Optional semantic index: one L2-normalized float32 vector per memory, tagged with its model.
+-- Stays empty unless an embeddings endpoint is configured.
+CREATE TABLE IF NOT EXISTS memory_vec (
+    memory_id   INTEGER PRIMARY KEY REFERENCES memory(id) ON DELETE CASCADE,
+    model       TEXT NOT NULL,
+    dim         INTEGER NOT NULL,
+    vec         BLOB NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_vec_model ON memory_vec(model);
 """
 
 
@@ -84,11 +112,26 @@ def _snippet(text: str, max_words: int = 28) -> str:
     return " ".join(words[:max_words]) + "..."
 
 
+def _embedding_text(title: str, body: str) -> str:
+    return f"{title}\n{body}"
+
+
+def _result_item(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "uid": row["uid"],
+        "ts": row["ts"],
+        "scope": row["scope"],
+        "title": row["title"],
+        "snippet": _snippet(row["body"]),
+    }
+
+
 class MemoryStore:
     """Episodic memory repository backed by SQLite FTS5."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, embedder: Embedder | None = None) -> None:
         self.db_path = Path(db_path)
+        self.embedder = embedder
         with self._connect() as con:
             con.executescript(MEMORY_SCHEMA)
 
@@ -166,21 +209,109 @@ class MemoryStore:
                 uid_len += 2
                 uid = digest_hex[:uid_len] if uid_len <= len(digest_hex) else f"{digest_hex[:10]}{uid_len}"
 
-            con.execute(
+            cur = con.execute(
                 """
                 INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (uid, entry_ts, clean_scope, clean_title, clean_body, digest_hex, clean_idem, src, created_at),
             )
-            return {
-                "created": True,
-                "uid": uid,
-                "ts": entry_ts,
-                "scope": clean_scope,
-                "title": clean_title,
-                "sha256": digest_hex,
-            }
+            memory_id = int(cur.lastrowid)
+
+        result: dict[str, Any] = {
+            "created": True,
+            "uid": uid,
+            "ts": entry_ts,
+            "scope": clean_scope,
+            "title": clean_title,
+            "sha256": digest_hex,
+        }
+        if self.embedder is not None:
+            # Embedding happens after the commit: a slow or failing endpoint never blocks
+            # or loses the write. Missing vectors are filled later by reindex().
+            try:
+                self._store_vectors([(memory_id, _embedding_text(clean_title, clean_body))])
+                result["embedded"] = True
+            except Exception as exc:  # the memory is already safely stored; never fail the write
+                logger.warning("Embedding failed for memory %s, left pending: %s", uid, exc)
+                result["embedded"] = False
+        return result
+
+    def _store_vectors(self, items: list[tuple[int, str]]) -> int:
+        """Embed (memory_id, text) pairs and upsert their vectors. Raises EmbeddingError."""
+        if self.embedder is None or not items:
+            return 0
+        vectors = self.embedder.embed([text for _, text in items])
+        if len(vectors) != len(items):
+            raise EmbeddingError(f"expected {len(items)} embeddings, got {len(vectors)}")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        rows = []
+        for (memory_id, _), vec in zip(items, vectors):
+            unit = normalize(vec)
+            rows.append((memory_id, self.embedder.model, len(unit), pack_vector(unit), now))
+        with self._connect() as con:
+            con.executemany(
+                """
+                INSERT OR REPLACE INTO memory_vec (memory_id, model, dim, vec, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def pending_embeddings(self) -> int:
+        """Count memories without a vector for the configured model (all of them if none is set)."""
+        model = self.embedder.model if self.embedder is not None else ""
+        with self._connect() as con:
+            row = con.execute(
+                """
+                SELECT COUNT(*) FROM memory m
+                LEFT JOIN memory_vec v ON v.memory_id = m.id AND v.model = ?
+                WHERE v.memory_id IS NULL
+                """,
+                (model,),
+            ).fetchone()
+        return int(row[0])
+
+    def reindex(self, batch_size: int = 32, limit: int | None = None) -> dict[str, Any]:
+        """Embed memories that have no vector yet or whose vector comes from another model.
+
+        Stops at the first failing batch so a down endpoint is not hammered; run it again later.
+        """
+        if self.embedder is None:
+            raise ValueError("reindex requires an embeddings endpoint (AGENT_VAULT_EMBEDDINGS_URL)")
+        clamped_batch = max(1, min(int(batch_size), 256))
+        sql = """
+            SELECT m.id, m.title, m.body FROM memory m
+            LEFT JOIN memory_vec v ON v.memory_id = m.id AND v.model = ?
+            WHERE v.memory_id IS NULL
+            ORDER BY m.id ASC
+        """
+        params: list[Any] = [self.embedder.model]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, int(limit)))
+        with self._connect() as con:
+            todo = [(int(r["id"]), _embedding_text(r["title"], r["body"])) for r in con.execute(sql, params)]
+
+        embedded = 0
+        error: str | None = None
+        for start in range(0, len(todo), clamped_batch):
+            try:
+                embedded += self._store_vectors(todo[start : start + clamped_batch])
+            except EmbeddingError as exc:
+                error = str(exc)
+                logger.warning("Reindex stopped after %d memories: %s", embedded, exc)
+                break
+
+        report: dict[str, Any] = {
+            "model": self.embedder.model,
+            "embedded": embedded,
+            "pending": self.pending_embeddings(),
+        }
+        if error is not None:
+            report["error"] = error
+        return report
 
     def search(
         self,
@@ -189,22 +320,89 @@ class MemoryStore:
         mode: str = "relevant",
         scope: str | None = None,
     ) -> dict[str, Any]:
-        """Search memories via FTS5 BM25 ranking or reverse chronological order."""
-        fts_expr = _sanitize_fts_query(query)
-        if not fts_expr:
-            raise ValueError("query must contain searchable terms")
-        clamped_limit = max(1, min(int(limit), 25))
+        """Search memories.
 
-        order_clause = "m.ts DESC, m.id DESC" if mode == "recent" else "bm25(memory_fts) ASC, m.ts DESC"
+        Modes: 'relevant' (hybrid when embeddings are configured, else BM25), 'recent'
+        (lexical matches, reverse chronological), 'lexical' (BM25), 'semantic' (cosine
+        over stored vectors) and 'hybrid' (BM25 + cosine fused with Reciprocal Rank Fusion).
+        """
+        clean_mode = (mode or "relevant").strip().lower()
+        if clean_mode not in SEARCH_MODES:
+            raise ValueError(f"mode must be one of: {', '.join(SEARCH_MODES)}")
+        clamped_limit = max(1, min(int(limit), 25))
+        clean_scope = scope.strip() if scope and scope.strip() else None
+
+        strategy = clean_mode
+        if clean_mode == "relevant":
+            strategy = "hybrid" if self.embedder is not None else "lexical"
+
+        if strategy in ("lexical", "recent"):
+            fts_expr = _sanitize_fts_query(query)
+            if not fts_expr:
+                raise ValueError("query must contain searchable terms")
+            rows = self._lexical_rows(fts_expr, clamped_limit, strategy == "recent", clean_scope)
+            results = [_result_item(r) for r in rows]
+            return {"query": query.strip(), "mode": mode, "count": len(results), "results": results}
+
+        if self.embedder is None:
+            raise ValueError(
+                f"mode '{clean_mode}' requires an embeddings endpoint (AGENT_VAULT_EMBEDDINGS_URL)"
+            )
+        if not query.strip():
+            raise ValueError("query must not be empty")
+
+        # Each branch contributes a wider candidate pool than the final limit so RRF has room to work.
+        pool = max(clamped_limit * 5, 50)
+        response: dict[str, Any] = {"query": query.strip(), "mode": mode, "strategy": strategy}
+
+        try:
+            semantic = self._semantic_rank(query, pool, clean_scope)
+        except EmbeddingError as exc:
+            if strategy == "semantic":
+                raise
+            logger.warning("Semantic branch unavailable, falling back to lexical: %s", exc)
+            semantic = []
+            response["degraded"] = f"semantic search unavailable, lexical only: {exc}"
+
+        if strategy == "semantic":
+            ranked = semantic[:clamped_limit]
+        else:
+            fts_expr = _sanitize_fts_query(query)
+            lexical_ids = (
+                [int(r["id"]) for r in self._lexical_rows(fts_expr, pool, False, clean_scope)]
+                if fts_expr
+                else []
+            )
+            fused = rrf_fuse([[str(i) for i in lexical_ids], [str(i) for i, _ in semantic]])
+            ranked = [(int(i), score) for i, score in fused[:clamped_limit]]
+
+        rows_by_id = self._rows_by_id([i for i, _ in ranked])
+        results = []
+        for memory_id, score in ranked:
+            row = rows_by_id.get(memory_id)
+            if row is not None:
+                results.append({**_result_item(row), "score": round(score, 6)})
+        response["count"] = len(results)
+        response["results"] = results
+        return response
+
+    def _lexical_rows(
+        self,
+        fts_expr: str,
+        limit: int,
+        recent: bool,
+        scope: str | None,
+    ) -> list[sqlite3.Row]:
+        order_clause = "m.ts DESC, m.id DESC" if recent else "bm25(memory_fts) ASC, m.ts DESC"
         params: list[Any] = [fts_expr]
         scope_filter = ""
-        if scope and scope.strip():
+        if scope:
             scope_filter = "AND m.scope = ?"
-            params.append(scope.strip())
-        params.append(clamped_limit)
+            params.append(scope)
+        params.append(limit)
 
         sql = f"""
-            SELECT m.uid, m.ts, m.scope, m.title, m.body
+            SELECT m.id, m.uid, m.ts, m.scope, m.title, m.body
             FROM memory_fts
             JOIN memory m ON m.id = memory_fts.rowid
             WHERE memory_fts MATCH ? {scope_filter}
@@ -212,19 +410,44 @@ class MemoryStore:
             LIMIT ?
         """
         with self._connect() as con:
-            rows = con.execute(sql, params).fetchall()
+            return con.execute(sql, params).fetchall()
 
-        results = [
-            {
-                "uid": r["uid"],
-                "ts": r["ts"],
-                "scope": r["scope"],
-                "title": r["title"],
-                "snippet": _snippet(r["body"]),
-            }
-            for r in rows
-        ]
-        return {"query": query.strip(), "mode": mode, "count": len(results), "results": results}
+    def _semantic_rank(self, query: str, limit: int, scope: str | None) -> list[tuple[int, float]]:
+        """Brute-force cosine similarity in Python over vectors of the configured model.
+
+        No vector extension needed; fine up to tens of thousands of memories.
+        """
+        assert self.embedder is not None
+        vectors = self.embedder.embed([query])
+        if len(vectors) != 1:
+            raise EmbeddingError(f"expected 1 embedding, got {len(vectors)}")
+        qvec = normalize(vectors[0])
+
+        params: list[Any] = [self.embedder.model, len(qvec)]
+        scope_filter = ""
+        if scope:
+            scope_filter = "AND m.scope = ?"
+            params.append(scope)
+        sql = f"""
+            SELECT v.memory_id, v.vec
+            FROM memory_vec v
+            JOIN memory m ON m.id = v.memory_id
+            WHERE v.model = ? AND v.dim = ? {scope_filter}
+        """
+        with self._connect() as con:
+            scored = [(dot(qvec, unpack_vector(r["vec"])), int(r["memory_id"])) for r in con.execute(sql, params)]
+        return [(memory_id, score) for score, memory_id in heapq.nlargest(limit, scored)]
+
+    def _rows_by_id(self, ids: list[int]) -> dict[int, sqlite3.Row]:
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as con:
+            rows = con.execute(
+                f"SELECT id, uid, ts, scope, title, body FROM memory WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return {int(r["id"]): r for r in rows}
 
     def get(self, uid: str) -> dict[str, Any]:
         """Return the complete memory entry for a uid or unique prefix."""
