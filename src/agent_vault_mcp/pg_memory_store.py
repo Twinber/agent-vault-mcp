@@ -2102,6 +2102,44 @@ class PostgresMemoryStore:
             con.commit()
         return {"memory_asset": memory_asset, "tag_vocab": tag_vocab}
 
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign memories from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT id, uid, sha256 FROM memory WHERE owner_id = %s ORDER BY id ASC",
+                (src,),
+            ).fetchall()
+            matched = len(rows)
+            if src == dst or matched == 0:
+                return {"matched": matched, "updated": 0, "skipped_conflicts": 0}
+            conflicts = 0
+            to_update: list[int] = []
+            for r in rows:
+                dup = con.execute(
+                    "SELECT 1 FROM memory WHERE owner_id = %s AND sha256 = %s LIMIT 1",
+                    (dst, r["sha256"]),
+                ).fetchone()
+                if dup is not None:
+                    conflicts += 1
+                else:
+                    to_update.append(int(r["id"]))
+            if dry_run:
+                return {"matched": matched, "updated": 0, "skipped_conflicts": conflicts}
+            for mid in to_update:
+                con.execute("UPDATE memory SET owner_id = %s WHERE id = %s", (dst, mid))
+            con.commit()
+            return {"matched": matched, "updated": len(to_update), "skipped_conflicts": conflicts}
+
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity and pgvector extension presence."""
         try:

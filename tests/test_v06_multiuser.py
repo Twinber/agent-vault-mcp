@@ -704,3 +704,498 @@ def test_e2e_http_multiuser_and_remote_cli(
         if schema is not None:
             with psycopg.connect(TEST_DB_URL, autocommit=True) as con:
                 con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+@pytest.mark.parametrize("backend_kind", ["sqlite", "postgres"])
+def test_v04_to_v06_zero_data_loss_and_migrate_owner(
+    backend_kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Seed an authentic v0.4.0 schema, upgrade to v0.6.0, verify zero data loss, dry-run & live migrate-owner."""
+    d1 = hashlib.sha256(b"note\nOrigin Memory\nOriginal episodic record").hexdigest()
+    d2 = hashlib.sha256(b"note\nSuperseded Memory\nEarlier version text").hexdigest()
+    d3 = hashlib.sha256(b"note\nRevised Memory\nCurrent version text").hexdigest()
+    asset_bytes = b"preserved binary asset payload v040"
+    asset_sha = hashlib.sha256(asset_bytes).hexdigest()
+
+    assets_root = tmp_path / "assets"
+    rel_path = "private/preserved_v040.bin"
+    asset_file = assets_root / rel_path
+    asset_file.parent.mkdir(parents=True, exist_ok=True)
+    asset_file.write_bytes(asset_bytes)
+
+    schema: str | None = None
+    db_url = ""
+    if backend_kind == "sqlite":
+        db_dir = tmp_path / "db"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        mem_db = db_dir / "memory.db"
+        ast_db = db_dir / "assets.db"
+        with sqlite3.connect(str(mem_db)) as con:
+            con.executescript(
+                """
+                CREATE TABLE memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    uid TEXT UNIQUE NOT NULL,
+                    ts TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    sha256 TEXT UNIQUE NOT NULL,
+                    idempotency_key TEXT UNIQUE,
+                    src TEXT NOT NULL DEFAULT 'mcp',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    supersedes_uid TEXT,
+                    superseded_by_uid TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE memory_fts USING fts5(title, body, content='memory', content_rowid='id', tokenize='unicode61');
+                CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+                    INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+                END;
+                CREATE TABLE memory_vec (
+                    memory_id INTEGER PRIMARY KEY REFERENCES memory(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE memory_link (
+                    src_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+                    dst_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+                    similarity REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'semantic', created_at TEXT NOT NULL,
+                    PRIMARY KEY (src_id, dst_id)
+                );
+                CREATE TABLE memory_asset (
+                    memory_uid TEXT NOT NULL, asset_uid TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'attachment', created_at TEXT NOT NULL,
+                    PRIMARY KEY (memory_uid, asset_uid)
+                );
+                CREATE TABLE tag_vocab (
+                    tag TEXT PRIMARY KEY, canonical_tag TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed', description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE memory_tag (
+                    memory_uid TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (memory_uid, tag)
+                );
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, status, created_at)
+                VALUES ('v04mem0001', '2026-01-01', 'note', 'Origin Memory', 'Original episodic record', ?, NULL, 'mcp', 'active', '2026-01-01T00:00:00Z')
+                """,
+                (d1,),
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, status, superseded_by_uid, created_at)
+                VALUES ('v04mem0002', '2026-01-02', 'note', 'Superseded Memory', 'Earlier version text', ?, NULL, 'mcp', 'superseded', 'v04mem0003', '2026-01-02T00:00:00Z')
+                """,
+                (d2,),
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, status, supersedes_uid, created_at)
+                VALUES ('v04mem0003', '2026-01-03', 'note', 'Revised Memory', 'Current version text', ?, NULL, 'mcp', 'active', 'v04mem0002', '2026-01-03T00:00:00Z')
+                """,
+                (d3,),
+            )
+            con.execute(
+                "INSERT INTO memory_vec (memory_id, model, dim, vec, created_at) VALUES (1, 'test-emb', 1, X'0000803F', '2026-01-01T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (1, 3, 0.91, 'semantic', '2026-01-03T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at) VALUES ('v04mem0001', 'v04ast0001', 'origin', '2026-01-01T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO memory_tag (memory_uid, tag) VALUES ('v04mem0001', 'milestone')"
+            )
+        with sqlite3.connect(str(ast_db)) as con:
+            con.executescript(
+                """
+                CREATE TABLE asset_entry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    uid TEXT UNIQUE NOT NULL,
+                    collection TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'other',
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    ts TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE asset_media (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id INTEGER NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL DEFAULT 'file',
+                    label TEXT NOT NULL DEFAULT '',
+                    rel_path TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE asset_tag (
+                    entry_id INTEGER NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
+                    tag TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, tag)
+                );
+                CREATE VIRTUAL TABLE asset_fts USING fts5(title, description, collection, content='asset_entry', content_rowid='id', tokenize='unicode61');
+                CREATE TRIGGER asset_ai AFTER INSERT ON asset_entry BEGIN
+                    INSERT INTO asset_fts(rowid, title, description, collection) VALUES (new.id, new.title, new.description, new.collection);
+                END;
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO asset_entry (uid, collection, kind, title, description, ts, created_at)
+                VALUES ('v04ast0001', 'private', 'other', 'Preserved Asset', 'v040 binary asset', '2026-01-01', '2026-01-01T00:00:00Z')
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
+                VALUES (1, 'file', 'primary', ?, 'application/octet-stream', ?, ?)
+                """,
+                (rel_path, asset_sha, len(asset_bytes)),
+            )
+            con.execute("INSERT INTO asset_tag (entry_id, tag) VALUES (1, 'archive')")
+
+        monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("AGENT_VAULT_DATABASE_URL", raising=False)
+        monkeypatch.setenv("AGENT_VAULT_EMBEDDING_PROVIDER", "none")
+        monkeypatch.setenv("AGENT_VAULT_SIGNING_SECRET", "test-mig-secret")
+        mem = MemoryStore(mem_db)
+        ast = AssetStore(
+            db_path=ast_db,
+            assets_root=assets_root,
+            private_collections={"private"},
+            signing_secret="test-mig-secret",
+        )
+        auth = AuthStore(db_dir / "auth.db")
+    else:
+        if not TEST_DB_URL:
+            pytest.skip("AGENT_VAULT_TEST_DATABASE_URL is not set")
+        schema = f"avm_v04_mig_{uuid.uuid4().hex[:12]}"
+        with psycopg.connect(TEST_DB_URL, autocommit=True) as con:
+            con.execute(f'CREATE SCHEMA "{schema}"')
+        db_url = _schema_url(TEST_DB_URL, schema)
+        with psycopg.connect(db_url, autocommit=True) as con:
+            con.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            con.execute(
+                """
+                CREATE TABLE memory (
+                    id BIGSERIAL PRIMARY KEY,
+                    uid TEXT UNIQUE NOT NULL,
+                    ts TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    sha256 TEXT UNIQUE NOT NULL,
+                    idempotency_key TEXT UNIQUE,
+                    src TEXT NOT NULL DEFAULT 'mcp',
+                    created_at TEXT NOT NULL,
+                    tsv TSVECTOR GENERATED ALWAYS AS (
+                        setweight(to_tsvector('simple', coalesce(title, '')), 'A') ||
+                        setweight(to_tsvector('simple', coalesce(body, '')), 'B')
+                    ) STORED,
+                    embedding vector(8),
+                    embedding_model TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    supersedes_uid TEXT,
+                    superseded_by_uid TEXT
+                );
+                CREATE TABLE memory_link (
+                    src_id BIGINT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+                    dst_id BIGINT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+                    similarity REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'semantic', created_at TEXT NOT NULL,
+                    PRIMARY KEY (src_id, dst_id)
+                );
+                CREATE TABLE memory_asset (
+                    memory_uid TEXT NOT NULL, asset_uid TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'attachment', created_at TEXT NOT NULL,
+                    PRIMARY KEY (memory_uid, asset_uid)
+                );
+                CREATE TABLE tag_vocab (
+                    tag TEXT PRIMARY KEY, canonical_tag TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed', description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE memory_tag (
+                    memory_uid TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (memory_uid, tag)
+                );
+                CREATE TABLE asset_entry (
+                    id BIGSERIAL PRIMARY KEY,
+                    uid TEXT UNIQUE NOT NULL,
+                    collection TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'other',
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    tags_text TEXT NOT NULL DEFAULT '',
+                    ts TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    tsv TSVECTOR GENERATED ALWAYS AS (
+                        setweight(to_tsvector('simple', coalesce(title, '')), 'A') ||
+                        setweight(to_tsvector('simple', coalesce(tags_text, '')), 'B') ||
+                        setweight(to_tsvector('simple', coalesce(description, '')), 'C')
+                    ) STORED,
+                    embedding vector(8),
+                    embedding_model TEXT
+                );
+                CREATE TABLE asset_media (
+                    id BIGSERIAL PRIMARY KEY,
+                    entry_id BIGINT NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL DEFAULT 'file',
+                    label TEXT NOT NULL DEFAULT '',
+                    rel_path TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes BIGINT NOT NULL DEFAULT 0,
+                    UNIQUE(entry_id, rel_path)
+                );
+                CREATE TABLE asset_tag (
+                    entry_id BIGINT NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
+                    tag TEXT NOT NULL,
+                    PRIMARY KEY (entry_id, tag)
+                );
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, src, created_at, embedding, embedding_model, status)
+                VALUES ('v04mem0001', '2026-01-01', 'note', 'Origin Memory', 'Original episodic record', %s, 'mcp', '2026-01-01T00:00:00Z', '[1,0,0,0,0,0,0,0]', 'test-emb', 'active')
+                """,
+                (d1,),
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, src, created_at, status, superseded_by_uid)
+                VALUES ('v04mem0002', '2026-01-02', 'note', 'Superseded Memory', 'Earlier version text', %s, 'mcp', '2026-01-02T00:00:00Z', 'superseded', 'v04mem0003')
+                """,
+                (d2,),
+            )
+            con.execute(
+                """
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, src, created_at, status, supersedes_uid)
+                VALUES ('v04mem0003', '2026-01-03', 'note', 'Revised Memory', 'Current version text', %s, 'mcp', '2026-01-03T00:00:00Z', 'active', 'v04mem0002')
+                """,
+                (d3,),
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (1, 3, 0.91, 'semantic', '2026-01-03T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at) VALUES ('v04mem0001', 'v04ast0001', 'origin', '2026-01-01T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO memory_tag (memory_uid, tag) VALUES ('v04mem0001', 'milestone')"
+            )
+            con.execute(
+                """
+                INSERT INTO asset_entry (uid, collection, kind, title, description, tags_text, ts, created_at)
+                VALUES ('v04ast0001', 'private', 'other', 'Preserved Asset', 'v040 binary asset', 'archive', '2026-01-01', '2026-01-01T00:00:00Z')
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
+                VALUES (1, 'file', 'primary', %s, 'application/octet-stream', %s, %s)
+                """,
+                (rel_path, asset_sha, len(asset_bytes)),
+            )
+            con.execute("INSERT INTO asset_tag (entry_id, tag) VALUES (1, 'archive')")
+
+        monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(tmp_path))
+        monkeypatch.setenv("AGENT_VAULT_DATABASE_URL", db_url)
+        monkeypatch.setenv("AGENT_VAULT_EMBEDDING_PROVIDER", "none")
+        monkeypatch.setenv("AGENT_VAULT_EMBEDDING_DIM", "8")
+        monkeypatch.setenv("AGENT_VAULT_SIGNING_SECRET", "test-mig-secret")
+        mem = PostgresMemoryStore(database_url=db_url, embedding_dim=8)
+        ast = PostgresAssetStore(
+            database_url=db_url,
+            assets_root=assets_root,
+            private_collections={"private"},
+            signing_secret="test-mig-secret",
+            embedding_dim=8,
+        )
+        auth = PostgresAuthStore(database_url=db_url)
+
+    try:
+        owner = auth.create_principal("primary", display_name="Primary Owner", role="agent")
+        other = auth.create_principal("guest", display_name="Guest User", role="agent")
+
+        # 1. Immediately after v0.6.0 migration, all rows exist under owner_id='legacy' with links/tags/assets intact.
+        admin_idx = mem.index(is_admin=True)
+        assert {e["uid"] for e in admin_idx["entries"]} == {"v04mem0001", "v04mem0003"}
+        m1 = mem.get("v04mem0001", is_admin=True)
+        assert m1["owner_id"] == "legacy"
+        assert m1["tags"] == ["milestone"]
+        assert any(a["asset_uid"] == "v04ast0001" for a in m1.get("asset_links", []))
+        m3 = mem.get("v04mem0003", is_admin=True)
+        assert m3["supersedes_uid"] == "v04mem0002"
+        m2 = mem.get("v04mem0002", is_admin=True)
+        assert m2["superseded_by_uid"] == "v04mem0003"
+        rel = mem.related("v04mem0001", is_admin=True)
+        assert any(r["uid"] == "v04mem0003" for r in rel["related"])
+        a1 = ast.get("v04ast0001", is_admin=True)
+        assert a1["owner_id"] == "legacy"
+        assert a1["tags"] == ["archive"]
+        assert a1["media"][0]["sha256"] == asset_sha
+
+        # Non-admin principals cannot read legacy private rows prior to migration.
+        assert mem.index(principal_id=owner["id"])["total"] == 0
+        assert ast.list_entries(principal_id=owner["id"])["total"] == 0
+
+        # 2. Dry-run migrate-owner reports exact counts without mutating any row.
+        assert cli_mod.main(["migrate-owner", "--to", "primary", "--dry-run"]) == 0
+        dry_out = json.loads(capsys.readouterr().out)
+        assert dry_out["dry_run"] is True
+        assert dry_out["from_owner_id"] == "legacy"
+        assert dry_out["to_principal_id"] == owner["id"]
+        assert dry_out["memory"] == {"matched": 3, "updated": 0, "skipped_conflicts": 0}
+        assert dry_out["assets"] == {"matched": 1, "updated": 0}
+        assert mem.get("v04mem0001", is_admin=True)["owner_id"] == "legacy"
+        assert ast.get("v04ast0001", is_admin=True)["owner_id"] == "legacy"
+
+        # 3. Live migrate-owner transfers all 3 memories (including superseded) and 1 asset with zero data loss.
+        assert cli_mod.main(["migrate-owner", "--to", "primary"]) == 0
+        live_out = json.loads(capsys.readouterr().out)
+        assert live_out["dry_run"] is False
+        assert live_out["memory"] == {"matched": 3, "updated": 3, "skipped_conflicts": 0}
+        assert live_out["assets"] == {"matched": 1, "updated": 1}
+
+        # Owner sees all migrated memories, vectors/links/tags, superseded chain, and asset SHA-256.
+        owner_idx = mem.index(principal_id=owner["id"])
+        assert {e["uid"] for e in owner_idx["entries"]} == {"v04mem0001", "v04mem0003"}
+        owner_m1 = mem.get("v04mem0001", principal_id=owner["id"])
+        assert owner_m1["owner_id"] == owner["id"]
+        assert owner_m1["tags"] == ["milestone"]
+        assert any(a["asset_uid"] == "v04ast0001" for a in owner_m1.get("asset_links", []))
+        assert mem.get("v04mem0002", principal_id=owner["id"])["superseded_by_uid"] == "v04mem0003"
+        assert any(r["uid"] == "v04mem0003" for r in mem.related("v04mem0001", principal_id=owner["id"])["related"])
+        owner_a1 = ast.get("v04ast0001", principal_id=owner["id"])
+        assert owner_a1["owner_id"] == owner["id"]
+        assert owner_a1["media"][0]["sha256"] == asset_sha
+
+        # Second principal stays strictly isolated from migrated private data.
+        assert mem.index(principal_id=other["id"])["total"] == 0
+        assert ast.list_entries(principal_id=other["id"])["total"] == 0
+        with pytest.raises(PermissionError):
+            mem.get("v04mem0001", principal_id=other["id"])
+        with pytest.raises(PermissionError):
+            ast.get("v04ast0001", principal_id=other["id"])
+
+        # Confirm embedding vector row itself survived intact.
+        if backend_kind == "sqlite":
+            with sqlite3.connect(str(tmp_path / "db" / "memory.db")) as con:
+                row = con.execute("SELECT dim, model FROM memory_vec WHERE memory_id = 1").fetchone()
+                assert row == (1, "test-emb")
+        else:
+            with psycopg.connect(db_url) as con:
+                row = con.execute("SELECT embedding_model FROM memory WHERE uid = 'v04mem0001'").fetchone()
+                assert row == ("test-emb",)
+    finally:
+        if schema is not None:
+            with psycopg.connect(TEST_DB_URL, autocommit=True) as con:
+                con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_remote_cli_device_login_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise `agent-vault remote login` end-to-end against loopback RFC 8628 Device Flow."""
+    import re as _re
+
+    legacy_token = "legacy-device-login-master"
+    base_url, app, server, thread = _start_server(tmp_path / "srv", legacy_token=legacy_token)
+    try:
+        from agent_vault_mcp.oauth import hash_password as _hash_pw
+
+        auth = app.state.auth_store
+        auth.create_principal("devuser", display_name="Device User", role="agent")
+        auth.set_principal_password("devuser", _hash_pw("correct-horse-battery-staple"))
+        auth_mem = app.state.memory_store
+        created = auth_mem.append(
+            title="Device Flow Memory",
+            body="Accessible via OAuth device login profile",
+            scope="note",
+            owner_id=auth.get_principal_by_slug("devuser")["id"],
+            visibility="private",
+        )
+
+        profiles_file = tmp_path / "cfg" / "profiles.json"
+        monkeypatch.setenv("AGENT_VAULT_PROFILES_FILE", str(profiles_file))
+        monkeypatch.delenv("AGENT_VAULT_URL", raising=False)
+        monkeypatch.delenv("AGENT_VAULT_TOKEN", raising=False)
+
+        import sys as _sys
+
+        captured_code: list[str] = []
+        code_ready = threading.Event()
+        real_stderr = _sys.stderr
+
+        class _StderrTap:
+            def write(self, s: str) -> int:
+                m_code = _re.search(r"user_code=([A-Z0-9-]+)", s)
+                if m_code and not captured_code:
+                    captured_code.append(m_code.group(1))
+                    code_ready.set()
+                return real_stderr.write(s)
+
+            def flush(self) -> None:
+                real_stderr.flush()
+
+        monkeypatch.setattr(_sys, "stderr", _StderrTap())
+
+        def _approve_in_browser() -> None:
+            assert code_ready.wait(timeout=10.0), "Device code was never printed to stderr"
+            user_code = captured_code[0]
+            with httpx.Client(base_url=base_url, timeout=10.0, follow_redirects=False) as client:
+                login_post = client.post(
+                    "/login",
+                    data={
+                        "username": "devuser",
+                        "password": "correct-horse-battery-staple",
+                        "next": "/device",
+                    },
+                )
+                assert login_post.status_code in (302, 303), login_post.text
+
+                dev_get = client.get(f"/device?user_code={user_code}")
+                assert dev_get.status_code == 200
+                m2 = _re.search(r"name='csrf'\s+value='([^']+)'", dev_get.text)
+                assert m2
+                dev_post = client.post(
+                    "/device",
+                    data={"user_code": user_code, "decision": "approve", "csrf": m2.group(1)},
+                )
+                assert dev_post.status_code == 200, dev_post.text
+
+        approver = threading.Thread(target=_approve_in_browser, daemon=True)
+        approver.start()
+
+        rc = cli_mod.main([
+            "remote", "login",
+            "--url", base_url,
+            "--profile", "dev-oauth",
+            "--poll-interval", "0.1",
+            "--timeout", "15",
+        ])
+        approver.join(timeout=10.0)
+        assert rc == 0
+        login_out = json.loads(capsys.readouterr().out)
+        assert login_out["logged_in"] is True
+        assert login_out["profile"] == "dev-oauth"
+
+        saved = json.loads(profiles_file.read_text(encoding="utf-8"))
+        assert saved["profiles"]["dev-oauth"]["token"].startswith("avm_")
+        assert saved["profiles"]["dev-oauth"]["refresh_token"]
+
+        assert cli_mod.main(["remote", "memory", "index"]) == 0
+        idx_out = json.loads(capsys.readouterr().out)
+        assert any(e["uid"] == created["uid"] for e in idx_out["entries"])
+    finally:
+        _stop_server(server, thread)

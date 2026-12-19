@@ -7,7 +7,9 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -325,6 +327,101 @@ def _cmd_health(args: argparse.Namespace) -> int:
     return _print_result(payload, is_error=status >= 400)
 
 
+def _cmd_login(args: argparse.Namespace) -> int:
+    """Authenticate a CLI/headless profile using OAuth 2.0 Device Flow (RFC 8628)."""
+    url = (getattr(args, "url", None) or os.environ.get("AGENT_VAULT_URL", "")).strip().rstrip("/")
+    if not url:
+        raise ValueError("--url (or AGENT_VAULT_URL) is required for login")
+    client_id = (args.client_id or "agent-vault-remote-cli").strip()
+    client_name = (args.client_name or "Agent Vault Remote CLI").strip()
+    scope = (args.scope or "read write").strip()
+
+    form = urllib.parse.urlencode(
+        {"client_id": client_id, "client_name": client_name, "scope": scope}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url}/oauth/device/code",
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            dev_data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return _print_result({"error": "device_code_failed", "http_status": exc.code, "detail": detail}, is_error=True)
+
+    user_code = str(dev_data["user_code"])
+    device_code = str(dev_data["device_code"])
+    ver_uri = str(dev_data.get("verification_uri_complete") or dev_data.get("verification_uri") or f"{url}/device")
+    interval = float(args.poll_interval if args.poll_interval is not None else dev_data.get("interval", 5))
+    timeout_s = float(args.timeout if args.timeout is not None else dev_data.get("expires_in", 600))
+    deadline = time.monotonic() + max(5.0, timeout_s)
+
+    print(
+        f"Open {ver_uri} in your browser and approve code: {user_code}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    while time.monotonic() < deadline:
+        time.sleep(max(0.05, interval))
+        poll_body = urllib.parse.urlencode(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "device_code": device_code,
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        poll_req = urllib.request.Request(
+            f"{url}/oauth/token",
+            data=poll_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(poll_req, timeout=20.0) as resp:
+                tok_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_obj = json.loads(err_raw)
+            except ValueError:
+                return _print_result({"error": "invalid_response", "http_status": exc.code, "detail": err_raw}, is_error=True)
+            err_code = str(err_obj.get("error") or "")
+            if err_code in ("authorization_pending", "slow_down"):
+                if err_code == "slow_down":
+                    interval += 1.0
+                continue
+            return _print_result(err_obj, is_error=True)
+
+        access_token = str(tok_data["access_token"])
+        profile_name = (getattr(args, "profile", None) or "default").strip() or "default"
+        data = _load_profiles()
+        data["profiles"][profile_name] = {
+            "url": url,
+            "token": access_token,
+            "refresh_token": str(tok_data.get("refresh_token") or ""),
+        }
+        if not data.get("default_profile") or getattr(args, "profile", None):
+            data["default_profile"] = profile_name
+        path = _save_profiles(data)
+        return _print_result(
+            {
+                "logged_in": True,
+                "profile": profile_name,
+                "profiles_file": str(path),
+                "url": url,
+                "scope": tok_data.get("scope"),
+                "expires_in": tok_data.get("expires_in"),
+                "token_preview": _mask_token(access_token),
+            }
+        )
+
+    return _print_result({"error": "expired_token", "detail": "Timed out waiting for device approval"}, is_error=True)
+
+
 def _cmd_pair(args: argparse.Namespace) -> int:
     url = (getattr(args, "url", None) or os.environ.get("AGENT_VAULT_URL", "")).strip().rstrip("/")
     if not url:
@@ -562,6 +659,19 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     # health
     p_health = remote_sub.add_parser("health", help="Check remote /healthz status", parents=[conn_opts])
     p_health.set_defaults(func=_cmd_health)
+
+    # login (RFC 8628 Device Flow)
+    p_login = remote_sub.add_parser(
+        "login",
+        help="Authenticate via OAuth 2.0 Device Flow (RFC 8628) in your browser and save to a profile",
+        parents=[conn_opts],
+    )
+    p_login.add_argument("--client-id", default="agent-vault-remote-cli")
+    p_login.add_argument("--client-name", default="Agent Vault Remote CLI")
+    p_login.add_argument("--scope", default="read write")
+    p_login.add_argument("--poll-interval", type=float, default=None)
+    p_login.add_argument("--timeout", type=float, default=None)
+    p_login.set_defaults(func=_cmd_login)
 
     # pair
     p_pair = remote_sub.add_parser(

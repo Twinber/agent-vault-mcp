@@ -1215,6 +1215,33 @@ class PostgresAssetStore:
             out.append(e)
         return out
 
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign asset entries from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT COUNT(*) AS c FROM asset_entry WHERE owner_id = %s",
+                (src,),
+            ).fetchone()
+            matched = int(row["c"])
+            if dry_run or src == dst or matched == 0:
+                return {"matched": matched, "updated": 0}
+            cur = con.execute(
+                "UPDATE asset_entry SET owner_id = %s WHERE owner_id = %s",
+                (dst, src),
+            )
+            con.commit()
+            return {"matched": matched, "updated": int(cur.rowcount)}
+
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity."""
         try:

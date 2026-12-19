@@ -967,6 +967,30 @@ class AssetStore:
             "ok": not missing and not mismatched,
         }
 
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign asset entries from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            matched = int(
+                con.execute("SELECT COUNT(*) FROM asset_entry WHERE owner_id = ?", (src,)).fetchone()[0]
+            )
+            if dry_run or src == dst or matched == 0:
+                return {"matched": matched, "updated": 0}
+            cur = con.execute(
+                "UPDATE asset_entry SET owner_id = ? WHERE owner_id = ?",
+                (dst, src),
+            )
+            return {"matched": matched, "updated": int(cur.rowcount)}
+
     def hot_backup(self, dest_path: Path) -> None:
         """Create a consistent WAL-safe hot backup using sqlite3.Connection.backup."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)

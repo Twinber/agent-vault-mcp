@@ -270,7 +270,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             tags=["core"],
         )
         mem_store.link_asset(m1_v2["uid"], a1["uid"], role="origin")
-        cli_principal = auth_seed.create_principal("cli-agent", display_name="CLI Agent")
+        cli_principal = auth_seed.create_principal("cli-agent", display_name="CLI Agent", role="admin")
         cli_token = auth_seed.create_token(cli_principal["slug"], "seed-cli", scopes=["read", "write"])["token"]
 
         settings = Settings(

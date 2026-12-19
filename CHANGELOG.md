@@ -22,7 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added optional `visibility` parameter to `memory_append`, `memory_supersede`, `asset_register`, and `asset_upload`, automatically recording `owner_id` from the authenticated caller (or `'legacy'`).
   - Added owner/admin-only MCP tools: `resource_grant`, `resource_revoke`, and `resource_grants`.
 - **Agnostic stdlib-only remote CLI (`src/agent_vault_mcp/remote_cli.py`, wired into `src/agent_vault_mcp/cli.py`):**
-  - Added `agent-vault remote` supporting `--profile` (`~/.config/agent-vault/profiles.json` or `AGENT_VAULT_PROFILES_FILE`), `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` overrides, and subcommands `profile set|list|use`, `health`, `pair`, `tags`, `memory index|digest|search|get|append|supersede`, and `asset list|search|get|upload`.
+  - Added `agent-vault remote` supporting `--profile` (`~/.config/agent-vault/profiles.json` or `AGENT_VAULT_PROFILES_FILE`), `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` overrides, and subcommands `profile set|list|use`, `health`, `login` (RFC 8628 Device Flow), `pair`, `tags`, `memory index|digest|search|get|append|supersede`, and `asset list|search|get|upload`.
+- **Safe ownership migration (`memory_store.py`, `asset_store.py`, `pg_memory_store.py`, `pg_asset_store.py`, `cli.py`):**
+  - Added `reassign_owner(from_owner_id, to_owner_id, dry_run=...)` across SQLite and PostgreSQL preserving UIDs, content, embeddings, semantic links, asset links, and tags (reporting and skipping `(owner_id, sha256)` collisions).
+  - Added `agent-vault migrate-owner --to <principal-slug> [--from legacy] [--dry-run]`.
 
 ### Changed
 - Bumped package version to `0.6.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
