@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Vault — Episodic Memory &amp; Assets</title>
+  <style>
+/*__INLINE_CSS__*/
+  </style>
+</head>
+<body>
+  <div id="app" class="vault-shell">
+    <!-- Header & Tabs -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-orb" aria-hidden="true"></span>
+        <div class="brand-copy">
+          <span class="brand-title">AGENT VAULT</span>
+          <span class="brand-sub">Episodic Memory &amp; Media</span>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="memory" role="tab">
+          <span>🧠 Memory</span>
+          <span id="badge-memory" class="tab-badge">0</span>
+        </button>
+        <button class="tab-btn" data-tab="assets" role="tab">
+          <span>🖼️ Assets</span>
+          <span id="badge-assets" class="tab-badge">0</span>
+        </button>
+      </nav>
+
+      <button id="btn-refresh" class="icon-btn" title="Reload vault data">↻</button>
+    </header>
+
+    <!-- Filter bar (dynamic per active tab) -->
+    <section class="filterbar">
+      <div class="search-wrap">
+        <span class="search-icon">⌕</span>
+        <input id="search-input" type="search" placeholder="Search memories (hybrid vector + FTS)…" autocomplete="off" />
+      </div>
+
+      <!-- Memory controls -->
+      <div id="filters-memory" class="filter-group">
+        <select id="mem-scope" class="select-ui" title="Scope">
+          <option value="all">All scopes</option>
+        </select>
+        <button id="btn-mem-hide-private" class="toggle-btn" title="Hide private memories">🔒 Discreet</button>
+        <button id="btn-mem-constellation" class="toggle-btn" title="View 3D semantic constellation graph">🌌 Constellation</button>
+      </div>
+
+      <!-- Assets controls -->
+      <div id="filters-assets" class="filter-group hidden">
+        <div class="segmented" id="asset-col-seg">
+          <button class="seg-btn active" data-col="all">All</button>
+        </div>
+        <button id="btn-blur-private" class="toggle-btn" title="Blur private asset thumbnails">👁️ Discreet</button>
+      </div>
+    </section>
+
+    <!-- Split Content: List + Reader (Memory) -->
+    <main class="split-view" id="split-view">
+      <aside class="list-pane" id="list-pane">
+        <div id="list-meta" class="list-meta">Loading…</div>
+        <div id="items-list" class="items-list"></div>
+      </aside>
+
+      <section class="reader-pane" id="reader-pane">
+        <button id="btn-mobile-back" class="mobile-back hidden" type="button">← Back to list</button>
+        <div id="reader-content" class="reader-content">
+          <div class="reader-empty">
+            <div class="empty-glyph">🧠</div>
+            <p>Select a memory to inspect it here.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Assets Content (Grid + Detail) -->
+    <main class="gallery-view hidden" id="gallery-view">
+      <div id="gallery-grid-panel" class="gallery-grid-panel">
+        <div id="gallery-meta" class="list-meta">Loading assets…</div>
+        <div id="gallery-grid" class="gallery-grid"></div>
+      </div>
+
+      <section id="gallery-detail-panel" class="gallery-detail-panel hidden">
+        <div class="gallery-detail-top">
+          <button id="btn-gallery-back" class="action-btn" type="button">← Back to gallery</button>
+          <div id="gallery-detail-nav" class="gallery-nav-btns"></div>
+        </div>
+        <div id="gallery-detail-body" class="gallery-detail-body"></div>
+      </section>
+    </main>
+
+    <!-- 3D Semantic Constellation Graph -->
+    <main class="constellation-view hidden" id="constellation-view">
+      <div class="constellation-toolbar">
+        <div class="constellation-toolbar-left">
+          <button id="btn-constellation-back" class="action-btn" type="button">← Back to list</button>
+          <span id="constellation-meta" class="list-meta-inline">Loading constellation…</span>
+        </div>
+        <div id="constellation-legend" class="constellation-legend"></div>
+        <div class="constellation-zoom-btns">
+          <button id="btn-const-auto" class="toggle-btn active" title="Gentle orbital rotation">🪐 Orbit</button>
+          <button id="btn-const-zoom-in" class="icon-btn" title="Zoom in">+</button>
+          <button id="btn-const-zoom-out" class="icon-btn" title="Zoom out">−</button>
+          <button id="btn-const-reset" class="icon-btn" title="Reset view">⟲</button>
+        </div>
+      </div>
+      <div class="constellation-stage" id="constellation-stage">
+        <canvas id="constellation-canvas"></canvas>
+        <div class="constellation-hint">Drag to rotate 3D · Shift+drag to pan · Scroll to zoom</div>
+        <div id="constellation-tooltip" class="constellation-tooltip hidden"></div>
+        <aside id="constellation-card" class="constellation-card hidden"></aside>
+      </div>
+    </main>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script>
+/*__INLINE_JS__*/
+  </script>
+</body>
+</html>

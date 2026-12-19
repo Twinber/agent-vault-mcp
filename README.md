@@ -105,6 +105,14 @@ uv run agent-vault verify
 uv run pytest -v
 ```
 
+## Addons
+
+- **Antigravity MCP App (`addons/antigravity/agent-vault/`):** client-agnostic interactive IDE viewer (episodic memory, 3D semantic constellation graph, and multimedia asset gallery), packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and configuration.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes and unreleased changes.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

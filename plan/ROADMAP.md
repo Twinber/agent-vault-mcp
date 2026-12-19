@@ -1,0 +1,189 @@
+# Agent Vault MCP — Product & Engineering Roadmap
+
+This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
+
+> **Status:** Planning (no `v0.4.0+` server code implemented yet).  
+> **Rule:** Never break existing `v0.3.0` contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
+
+---
+
+## Core Architectural Principles
+
+1. **Client-agnostic & open-source first:** Zero hardcoded agent names, personal personas, or host-specific paths anywhere in the server, CLI, or addons.
+2. **Unified `assets` model:** Images, video, audio, documents, source code, Markdown, JSON, archives, and agent packages all live in `assets`. No duplicate parallel attachment table.
+3. **Every asset has a reason to exist:** Assets remain a first-class entity (independently listable, searchable, and deliverable), linked N:M to episodic memories so every memory can expose N assets and every asset traces back to at least one `origin` memory.
+4. **No cross-entity `is_private` coupling:** Keep memory scopes and asset collections independent; operators decide how they classify their own data. Multi-tenant privacy belongs to real ownership & access control (`v0.6.0`), not implicit cross-table inheritance.
+5. **Dual-backend parity:** Features must work identically on **PostgreSQL + `pgvector`** and **SQLite WAL + FTS5 + `memory_vec`**.
+6. **Non-blocking & resilient:** Writes commit before embedding generation; search degrades gracefully to lexical mode if embeddings are unavailable.
+7. **Controlled taxonomy over free-form drift:** Keep `scope` as a small closed enum per instance and govern `tags` with a shared normalized vocabulary (`memory` and `assets`) plus hygiene tooling.
+
+---
+
+## Phased Roadmap
+
+### `v0.4.0` — Living Memories, Unified Assets & Memory↔Asset Links
+
+**Goal:** Eliminate the two biggest daily friction points — append-only stale memories and unattached/text-only file payloads — while keeping the architecture clean and general-purpose.
+
+#### 1. Memory Versioning (`memory_update` / `memory_supersede`)
+- Add lifecycle columns to `memory` (SQLite & PostgreSQL):
+  - `status` (`'active'` | `'superseded'`, default `'active'`)
+  - `supersedes_uid` (`TEXT`, nullable)
+  - `superseded_by_uid` (`TEXT`, nullable)
+- New MCP tool `memory_supersede(target_uid, title?, body?, scope?, ts?, attach_asset_uids?, detach_asset_uids?, replace_assets?)`:
+  - Inserts a new `active` memory pointing to `supersedes_uid = target_uid`.
+  - Marks the previous memory `status = 'superseded'` and sets `superseded_by_uid = new_uid`.
+  - **Asset inheritance:** by default inherits all `memory_asset` links from the superseded memory, optionally adding/removing or replacing them in the same operation.
+  - Preserves audit history while keeping `memory_index`, `memory_digest`, `memory_search`, and semantic graph weaving focused on `active` entries by default (`include_superseded: bool = False` opt-in for history views).
+  - Non-blocking embedding & auto-weaving for the new version.
+- Optionally alias or expose `memory_update` backed by the same immutable supersede chain so history is never silently overwritten.
+
+#### 2. Unified `assets` (Multimedia + Documents + Code + Archives)
+- Classify every cataloged file with a normalized `kind` field derived from `mime_type` / extension:
+  - `image`, `video`, `audio`, `document`, `code`, `archive`, `other`
+- Keep `collection`, `tags`, `asset_media`, and expiring HMAC signed URLs unchanged.
+- Allow filtering `asset_list` and `asset_search` by `kind`.
+- **Fix `asset_list` pagination & metadata consistency:**
+  - Return `total` alongside `count`, `limit`, `offset`, and `entries` (matching `memory_index` conventions).
+  - Raise or clearly document the page cap and avoid silent truncation.
+
+#### 3. N:M Memory ↔ Asset Linking (`memory_asset`)
+- Cross-backend relation table keyed by stable UIDs (avoids cross-DB FK issues in SQLite where `memory.db` and `assets.db` are separate files):
+  ```sql
+  CREATE TABLE IF NOT EXISTS memory_asset (
+      memory_uid  TEXT NOT NULL,
+      asset_uid   TEXT NOT NULL,
+      role        TEXT NOT NULL DEFAULT 'attachment', -- 'origin' | 'attachment' | 'reference'
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (memory_uid, asset_uid)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_asset_asset ON memory_asset(asset_uid);
+  ```
+- **Origin-memory guarantee:**
+  - An asset may be uploaded/registered standalone (without `memory_uid`). When omitted, the server **automatically creates a lightweight origin memory** (`scope = "asset"`, built from the asset's `title` and `description`) and links it with `role = 'origin'`.
+  - When `memory_uid` is provided, links the asset directly to that memory (with `role = 'origin'` or `'attachment'`).
+- New/updated MCP tools:
+  - `memory_get` returns `assets: [{uid, collection, title, kind, role, media_count, ...}]` plus `supersedes_uid` / `superseded_by_uid` / `status`.
+  - `asset_get` returns `memories: [{uid, scope, title, ts, role, status}]`.
+  - `memory_link_asset(memory_uid, asset_uid, role='attachment')`
+  - `memory_unlink_asset(memory_uid, asset_uid)`
+- **Backfill migration CLI (`agent-vault backfill-asset-origins`):**
+  - Idempotently scans all existing assets lacking any `memory_asset` link.
+  - Creates a lightweight origin memory (`scope = "asset"`) from each orphan asset's title and description (preserving its `ts`).
+  - Supports `--dry-run` before writing.
+
+#### 4. Pure-MCP Upload (`asset_upload`)
+- Add MCP tool `asset_upload(filename, collection, title?, description?, tags?, kind?, memory_uid?, content_text?, content_base64?, mime_type?, ts?)` for MCP-only clients (e.g., mobile agents) that cannot send HTTP `multipart/form-data`.
+- Supports:
+  - `content_text` (UTF-8 source code, Markdown, JSON, configs, logs)
+  - `content_base64` (small binaries/archives up to a configurable limit, default e.g. `10 MiB`)
+- Atomically saves under `assets/<collection>/`, registers metadata, links/auto-creates the origin memory, and triggers non-blocking embedding.
+- Retains `POST /assets/upload` (HTTP multipart) for large videos and bulk media.
+
+#### 5. Controlled Taxonomy: Closed `scope` & Shared Guided `tags`
+- **Closed `scope` taxonomy (1 per memory):**
+  - Configurable allowlist via `AGENT_VAULT_ALLOWED_SCOPES` (small agnostic defaults such as `note`, `decision`, `milestone`, `project`, `technical`, `journal`, `identity`, `asset`).
+  - Expose valid scopes directly as a JSON Schema `enum` on `memory_append` and `memory_supersede` so LLM callers pick the right scope on the first try with zero extra tool calls.
+  - Normalize `scope` (`trim`, `lowercase`) and support optional aliases. Under `strict` policy (`AGENT_VAULT_SCOPE_POLICY`), reject unknown scopes and return the allowed list in the error message.
+- **Shared guided `tags` vocabulary (0..N, shared across `memory` and `assets`):**
+  - Enforce server-side normalization: `lowercase`, strip leading `#`, kebab-case, deduplicate, and cap tags per entry (e.g. `max 6–8`).
+  - Relation and vocabulary tables (same design across SQLite and PostgreSQL):
+    - `tag_vocab (tag, canonical_tag, status, description, created_at)` where `status` is `'canonical' | 'alias' | 'proposed'`.
+    - `memory_tag (memory_uid, tag)` alongside existing `asset_tag` so memories and assets speak the exact same tag vocabulary.
+  - Policy via `AGENT_VAULT_TAG_POLICY`:
+    - `guided` *(default)*: automatically rewrites known aliases to `canonical_tag`; warns with similar existing tags (`suggested_tags`) when a new tag looks close to an existing one; stores genuinely new tags as `proposed` for periodic review.
+    - `strict`: accepts only canonical tags (and known aliases mapped to canonical), returning close suggestions on rejection.
+- **Low-token discovery & hygiene tooling:**
+  - Expose compact top canonical tags (with counts) in `memory_index` and/or a lightweight `vault_tags` tool so agents reuse existing tags before inventing new ones.
+  - Add CLI commands:
+    - `agent-vault tags audit` (lists `count = 1` / `proposed` tags and likely synonym pairs)
+    - `agent-vault tags merge <old> <new>` (rewrites references across `memory_tag` and `asset_tag`)
+    - `agent-vault tags alias <old> <canonical>` (keeps future writes automatically mapped)
+
+#### 6. Antigravity MCP App Addon (`addons/antigravity/agent-vault/` → `v0.2.0`)
+- **Memory view:**
+  - Show linked **Assets** section (thumbnails for image/video, audio player, text/code preview or download link for non-media files, role badge `origin`/`attachment`/`reference`, click to jump to Assets tab).
+  - Show `Superseded` / version chain banner and navigation between previous/next versions, plus an opt-in **Include history** toggle.
+  - Show canonical tag chips with cross-filtering between memories and assets.
+- **Assets view:**
+  - Add **`kind` filter** (`all`, `image`, `video`, `audio`, `document`, `code`, `archive`) alongside dynamic `collection` filters and shared tag filtering.
+  - Show clickable **Linked Memories** section (click to jump directly to the Memory tab).
+  - Add safe preview/download handling for text/code/document/archive assets.
+- Keep the **Token-Zero** pattern (`agent_vault_open` public; all browsing/media tools `app`-only).
+
+#### 7. Agnostic CI/CD (GitHub Actions, Variable-Driven)
+- **CI workflow (`.github/workflows/ci.yml` — PRs & pushes to `main`):**
+  - Run `pytest` against both SQLite and a `pgvector/pgvector:pg17` service container.
+  - Verify addon compliance: validate `plugin.json` / `mcp_config.json`, syntax-check `mcp_server/*.py`, and run a JSON-RPC stdio smoke test.
+  - Run an agnosticism/hygiene check (no hardcoded home paths, tokens, or secrets).
+  - Verify `Dockerfile` builds cleanly (no push on PRs).
+- **Release & image publishing (`.github/workflows/release.yml` — `v*` tags & `workflow_dispatch`):**
+  - Build and push `ghcr.io/${{ github.repository }}` using `GITHUB_TOKEN` (zero hardcoded org/repo names), tagged with SemVer (`vX.Y.Z`, `X.Y`, `latest`, and short SHA).
+  - Optionally publish a GitHub Release with notes extracted from `CHANGELOG.md`.
+- **Opt-in CD workflow (`.github/workflows/deploy.yml` — GitHub Environment `production`):**
+  - **Disabled by default** unless repository/environment variable `DEPLOY_ENABLED == "true"` (so forks stay green out of the box).
+  - Driven entirely by GitHub **Variables** and **Secrets** — zero hardcoded hosts, IPs, domains, or namespaces.
+  - Selectable strategy via `DEPLOY_TARGET`:
+    - `k3s` — `KUBECONFIG_DATA` (secret), `K8S_NAMESPACE` (var), `K8S_DEPLOYMENT` (var), `K8S_CONTAINER` (var) → `kubectl set image` + `rollout status`.
+    - `compose` — `DEPLOY_SSH_HOST`, `DEPLOY_SSH_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_SSH_PORT` (optional), `DEPLOY_PATH` → pull new image & `docker compose up -d`.
+    - `webhook` — `DEPLOY_WEBHOOK_URL` (secret) for PaaS / GitOps triggers (Dokploy, Coolify, Portainer, etc.).
+  - Optional post-deploy health check against `DEPLOY_HEALTH_URL` (`/healthz`) with timeout and failure surfacing.
+  - **Pre-deploy backup hook:** controlled by `DEPLOY_BACKUP_BEFORE_ROLLOUT` (default `true` for `k3s` and `compose`) — runs `agent-vault backup` before rolling out a new image so schema migrations always have a clean rollback snapshot.
+  - Recommend configuring GitHub Environment protection rules (*required reviewers*) so production deploys always remain gated by explicit approval.
+
+#### 8. Security & Contributor Hygiene
+- **Safe signed asset delivery:** send `X-Content-Type-Options: nosniff` on `GET /assets/signed/{token}` and force `Content-Disposition: attachment` for active content types (`.html`, `.htm`, `.svg`, `.js`, `.xml`) so unified code/document uploads cannot trigger same-origin XSS.
+- **Upload size limits:** enforce configurable max payload sizes on both `POST /assets/upload` and MCP `asset_upload` (prevent runaway agent loops from exhausting disk).
+- **Secret scanning in CI:** add secret scanning (e.g. `gitleaks`) to `.github/workflows/ci.yml` to block accidental commits of tokens, `.env` files, or private hosts.
+- **`.dockerignore`:** exclude `.env`, `data/`, `.git/`, `addons/`, `plan/`, and caches from the Docker build context (note: `Dockerfile` already runs as non-root `USER vault`, UID `10001`).
+- **PR template (`.github/pull_request_template.md`):** concise checklist matching `AGENTS.md` (`CHANGELOG.md` updated, SQLite/PG parity, tests passing, zero personal references, addon bundle rebuilt if changed).
+- **`SECURITY.md`:** brief private vulnerability reporting policy.
+
+#### 9. Packaging & Deployment Plan (no remote deployment yet)
+- Detailed deployment strategy and target comparison (`k3s` on VPS vs. `GKE` vs. `Docker Compose` vs. `PaaS/webhook`) documented in [plan/DEPLOYMENT.md](DEPLOYMENT.md).
+- Review and bump recommended Kubernetes container memory limits (`deploy/k3s/deployment.yaml`, currently `512Mi` → `1Gi` recommended for `model2vec` headroom).
+- Keep `CHANGELOG.md` updated under `[Unreleased]` until release tagging.
+
+---
+
+### `v0.5.0` — Device-Scoped Auth & Token Management
+
+**Goal:** Replace the single static Bearer token with revocable, auditable per-device credentials while keeping backward compatibility.
+
+- Schema tables:
+  - `principals` (`id`, `slug`, `display_name`, `role`, `created_at`, `disabled_at`)
+  - `api_tokens` (`id`, `principal_id`, `label` e.g. `laptop-main` / `mobile-client`, `token_hash`, `scopes` JSON/array, `expires_at`, `revoked_at`, `last_used_at`, `created_at`)
+- CLI token lifecycle commands (`agent-vault token create|list|revoke`) and optional short-lived **Device Pairing Code** flow so users never paste master tokens into clients.
+- Hash-only storage (never persist plaintext tokens after issuance).
+- Preserve optional fallback to legacy `AGENT_VAULT_TOKEN` during transition (explicitly flagged in logs and docs).
+- Scope enforcement (`read`, `write`, `admin`) across MCP tools and HTTP endpoints.
+
+---
+
+### `v0.6.0` — Multi-User Isolation & Agnostic Remote CLI
+
+**Goal:** Support multiple independent agents/users on one single Agent Vault server without duplicate instances or wrapper scripts.
+
+- Add `owner_id` (FK to `principals`) and visibility (`private` | `shared` | `public`) on memories and assets, plus explicit sharing grants (`resource_grant`).
+- Change hash uniqueness constraints to `(owner_id, sha256)`.
+- Apply strict query scoping (and evaluate PostgreSQL Row-Level Security where beneficial).
+- Ship an **agnostic remote CLI** (e.g. `agent-vault remote ...` or `vault-remote`) supporting profile/env selection (`--profile`, `AGENT_VAULT_URL`, `AGENT_VAULT_TOKEN`) so multi-agent setups need zero custom wrapper scripts.
+- Update the Antigravity addon to reflect active principal / shared visibility indicators.
+
+---
+
+## Explicitly Out of Scope
+
+- **Agent-to-agent (A2A) messaging / mailboxes:** Belongs in a dedicated project/protocol rather than inside `agent-vault-mcp`, keeping the vault focused on durable memory and asset storage.
+- **Host-specific personal integrations** (custom private diaries, local legacy SQLite viewers, etc.): Stay outside this repository so `agent-vault-mcp` remains clean, reusable, and open-source.
+
+---
+
+## Open Decisions to Revisit Before Starting Each Milestone
+
+- Exact default size limit for `asset_upload` (`content_base64` / `content_text`, proposed: `10 MiB`).
+- Exact default allowlist for `AGENT_VAULT_ALLOWED_SCOPES` and max tags per entry (proposed: `8`).
+- Whether `memory_update` should be a separate tool name or just documentation/alias pointing to `memory_supersede`.
+- Whether `backfill-asset-origins` should run only via explicit CLI command (safer, recommended) rather than automatically on server startup.
+- In `v0.6.0`, exact sharing model for teams (per-principal grants vs. workspace/group namespaces).
+- Preferred default `DEPLOY_TARGET` order (`k3s` / `compose` / `webhook`) and exact `DEPLOY_BACKUP_BEFORE_ROLLOUT` target path/retention policy.

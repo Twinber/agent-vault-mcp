@@ -1,0 +1,51 @@
+# AGENTS.md — Repository Rules for Agent Vault MCP
+
+These rules apply to every AI or human contributor working inside `agent-vault-mcp`.
+
+## 1. Language & Style
+
+- Write all code, comments, commit messages, docs, changelogs, and `plan/` documents in clear, idiomatic **English**.
+- Keep changes minimal, focused, and well-factored. Match existing repository conventions (Python 3.11+, type annotations, dataclasses, `pytest`).
+
+## 2. Planning & Change Control
+
+- **Plan before implementing:** Do not modify production source code for a new feature or milestone until its scope is documented in `plan/` and explicitly approved by the maintainer.
+- **Track every change in `CHANGELOG.md`:** Update `[Unreleased]` using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`) in the same turn/PR as any notable change.
+- **Do not touch remote infrastructure or deploy without approval:** Validate everything locally first. Never run remote VPS/Kubernetes commands or release tags unless explicitly asked.
+
+## 3. Agnostic Open-Source Standard
+
+- **Zero personal references:** Never commit personal agent names, user nicknames, private emails, private server hostnames, local home paths (e.g. `/home/<user>/...`), or hardcoded tokens anywhere in code, tests, docs, or addons.
+- Every addon must be standalone and configurable through standard environment variables or plugin setup fields (`AGENT_VAULT_URL`, `AGENT_VAULT_TOKEN`, etc.).
+
+## 4. Architecture & Data Model Invariants
+
+- **Dual-backend parity:** Any schema or behavioral change affecting memories, assets, search, or relations must be implemented consistently in both:
+  - SQLite (`src/agent_vault_mcp/memory_store.py`, `asset_store.py`)
+  - PostgreSQL + `pgvector` (`src/agent_vault_mcp/pg_memory_store.py`, `pg_asset_store.py`)
+- **Unified `assets` model:** Images, video, audio, documents, source code, Markdown, JSON, and archives belong in `assets`. Do not introduce parallel attachment subsystems.
+- **Cross-backend relation keys:** Link memories and assets by stable `uid` (`memory_uid`, `asset_uid`), never by integer row IDs across separate SQLite databases.
+- **No implicit cross-entity `is_private` coupling:** Keep memory scope classification and asset collection classification decoupled; real tenant isolation belongs in `owner_id` / grants (`v0.6.0`).
+- **Non-blocking writes & graceful degradation:** Commit memory/asset rows before calling embedding providers. Search must fall back cleanly to lexical mode with a `"degraded"` notice if embeddings fail.
+- **No silent overwrites of memory history:** Use immutable supersede chains (`status`, `supersedes_uid`, `superseded_by_uid`) rather than destructive updates.
+- **Controlled taxonomy:** Keep `scope` as a small closed enum (`AGENT_VAULT_ALLOWED_SCOPES`), normalize `tags` server-side (kebab-case, deduplicated, capped), and share one governed tag vocabulary (`tag_vocab` with `canonical` / `alias` / `proposed`) across `memory` and `assets`.
+- **No hardcoded deployment targets:** CI/CD workflows (`.github/workflows/*.yml`) must be fully variable- and secret-driven (GitHub Variables/Secrets), use `${{ github.repository }}` for container images, run pre-deploy backups when `DEPLOY_BACKUP_BEFORE_ROLLOUT` is enabled, and stay disabled by default unless `DEPLOY_ENABLED == "true"` so forks never fail.
+- **Safe asset serving & upload bounds:** Always enforce configurable upload size caps on `POST /assets/upload` and `asset_upload`. Serve signed downloads with `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` for active types (`.html`, `.htm`, `.svg`, `.js`, `.xml`).
+- **Keep scope tight:** Agent-to-agent messaging / mailboxes do not belong in this repository.
+
+## 5. Addons & Antigravity Marketplace Compliance
+
+- Antigravity addons live under `addons/antigravity/<plugin-name>/` with their own `README.md`.
+- `plugin.json` must only contain loader-recognized top-level fields (`name`, `displayName`, `version`, `description`, `logo`, `suggestedPrompts`, `author`, `homepage`, `repository`, `disabled`).
+- `mcp_config.json` sits at the plugin root and must declare user-configurable placeholders inside `variables` (do not assume OS environment variable expansion for `${VAR}`).
+- Maintain the **Token-Zero** pattern for MCP Apps: expose only the launcher tool (`agent_vault_open`) to the model; mark all browsing, search, graph, and media tools with `_meta.ui.visibility = ["app"]`.
+- Commit the prebuilt single-file UI bundle (`ui/dist/*.html`) while ignoring `node_modules/`.
+- Always rebuild `ui/dist/` and run JSON-RPC stdio smoke tests after editing any addon UI or server file.
+
+## 6. Verification Checklist (Before Finishing Work)
+
+- Run the Python test suite: `uv run pytest -v` (or document clearly if PostgreSQL-gated tests were skipped).
+- Compile-check modified Python modules (`python3 -m py_compile ...`).
+- For addon changes: run `npm run build` in `addons/antigravity/agent-vault/ui`, validate `plugin.json` and `mcp_config.json`, verify zero personal references, and run a stdio JSON-RPC smoke test.
+- Confirm `CHANGELOG.md` `[Unreleased]` reflects the changes made.
+- Never commit secrets, `.env` files, local `.db` files, or `node_modules/`.

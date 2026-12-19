@@ -1,0 +1,18 @@
+{
+  "name": "agent-vault",
+  "displayName": "Agent Vault",
+  "version": "0.1.0",
+  "description": "Interactive MCP App for Agent Vault: browse hybrid episodic memory, explore the 3D semantic constellation graph, and inspect privacy-aware multimedia assets from any self-hosted Agent Vault MCP server.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Twinber",
+    "url": "https://github.com/Twinber"
+  },
+  "homepage": "https://github.com/Twinber/agent-vault-mcp",
+  "repository": "https://github.com/Twinber/agent-vault-mcp",
+  "suggestedPrompts": [
+    "Open Agent Vault to browse my episodic memories",
+    "Open the 3D semantic constellation graph in Agent Vault",
+    "Open the multimedia assets gallery in Agent Vault"
+  ]
+}

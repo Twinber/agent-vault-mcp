@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "viewer": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/mcp_server/server.py",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "AGENT_VAULT_URL": "${AGENT_VAULT_URL}",
+        "AGENT_VAULT_TOKEN": "${AGENT_VAULT_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "AGENT_VAULT_URL",
+          "title": "Agent Vault Server URL",
+          "description": "Base URL of your self-hosted Agent Vault MCP server (for example: https://mcp.example.com or http://127.0.0.1:8765)."
+        },
+        {
+          "name": "AGENT_VAULT_TOKEN",
+          "title": "Agent Vault Bearer Token",
+          "description": "Bearer API token configured on your Agent Vault MCP server (AGENT_VAULT_TOKEN)."
+        }
+      ]
+    }
+  }
+}
