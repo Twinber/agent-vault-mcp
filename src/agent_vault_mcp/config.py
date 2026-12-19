@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .taxonomy import DEFAULT_ALLOWED_SCOPES, SCOPE_POLICIES, TAG_POLICIES
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -35,6 +37,14 @@ class Settings:
     private_memory_scopes: set[str] = field(default_factory=lambda: {"private"})
     dedup_threshold: float = 0.85
 
+    # Controlled taxonomy & upload limits (v0.4.0)
+    allowed_scopes: set[str] = field(default_factory=lambda: set(DEFAULT_ALLOWED_SCOPES))
+    scope_policy: str = "guided"
+    tag_policy: str = "guided"
+    max_tags: int = 8
+    max_upload_bytes: int = 50 * 1024 * 1024
+    max_mcp_upload_bytes: int = 10 * 1024 * 1024
+
     def __post_init__(self) -> None:
         if not self.token:
             raise ValueError("AGENT_VAULT_TOKEN must not be empty")
@@ -52,6 +62,15 @@ class Settings:
             object.__setattr__(self, "model_cache_dir", resolved_data / "models")
         else:
             object.__setattr__(self, "model_cache_dir", Path(self.model_cache_dir).resolve())
+        norm_scopes = {s.strip().lower() for s in self.allowed_scopes if s and s.strip()}
+        object.__setattr__(self, "allowed_scopes", norm_scopes or set(DEFAULT_ALLOWED_SCOPES))
+        sp = (self.scope_policy or "guided").strip().lower()
+        object.__setattr__(self, "scope_policy", sp if sp in SCOPE_POLICIES else "guided")
+        tp = (self.tag_policy or "guided").strip().lower()
+        object.__setattr__(self, "tag_policy", tp if tp in TAG_POLICIES else "guided")
+        object.__setattr__(self, "max_tags", max(1, min(int(self.max_tags), 32)))
+        object.__setattr__(self, "max_upload_bytes", max(1024, int(self.max_upload_bytes)))
+        object.__setattr__(self, "max_mcp_upload_bytes", max(1024, int(self.max_mcp_upload_bytes)))
 
     @property
     def db_dir(self) -> Path:
@@ -129,6 +148,19 @@ class Settings:
         private_memory_scopes = {s.strip().lower() for s in private_mem_raw.split(",") if s.strip()}
         dedup_threshold = float(os.environ.get("AGENT_VAULT_DEDUP_THRESHOLD", "0.85"))
 
+        scopes_raw = os.environ.get("AGENT_VAULT_ALLOWED_SCOPES", "")
+        if scopes_raw.strip():
+            allowed_scopes = {s.strip().lower() for s in scopes_raw.split(",") if s.strip()}
+        else:
+            allowed_scopes = set(DEFAULT_ALLOWED_SCOPES)
+        scope_policy = os.environ.get("AGENT_VAULT_SCOPE_POLICY", "guided").strip().lower()
+        tag_policy = os.environ.get("AGENT_VAULT_TAG_POLICY", "guided").strip().lower()
+        max_tags = int(os.environ.get("AGENT_VAULT_MAX_TAGS", "8"))
+        max_upload_bytes = int(os.environ.get("AGENT_VAULT_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+        max_mcp_upload_bytes = int(
+            os.environ.get("AGENT_VAULT_MAX_MCP_UPLOAD_BYTES", str(10 * 1024 * 1024))
+        )
+
         return cls(
             token=token,
             data_dir=data_dir,
@@ -149,4 +181,10 @@ class Settings:
             model_cache_dir=model_cache_dir,
             private_memory_scopes=private_memory_scopes,
             dedup_threshold=dedup_threshold,
+            allowed_scopes=allowed_scopes,
+            scope_policy=scope_policy,
+            tag_policy=tag_policy,
+            max_tags=max_tags,
+            max_upload_bytes=max_upload_bytes,
+            max_mcp_upload_bytes=max_mcp_upload_bytes,
         )
