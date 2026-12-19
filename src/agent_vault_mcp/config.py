@@ -45,6 +45,9 @@ class Settings:
     max_upload_bytes: int = 50 * 1024 * 1024
     max_mcp_upload_bytes: int = 10 * 1024 * 1024
 
+    # Device-scoped auth & legacy token transition (v0.5.0)
+    allow_legacy_token: bool = True
+
     def __post_init__(self) -> None:
         if not self.token:
             raise ValueError("AGENT_VAULT_TOKEN must not be empty")
@@ -83,6 +86,10 @@ class Settings:
     @property
     def assets_db_path(self) -> Path:
         return self.db_dir / "assets.db"
+
+    @property
+    def auth_db_path(self) -> Path:
+        return self.db_dir / "auth.db"
 
     @property
     def assets_root(self) -> Path:
@@ -160,6 +167,8 @@ class Settings:
         max_mcp_upload_bytes = int(
             os.environ.get("AGENT_VAULT_MAX_MCP_UPLOAD_BYTES", str(10 * 1024 * 1024))
         )
+        legacy_raw = os.environ.get("AGENT_VAULT_ALLOW_LEGACY_TOKEN", "true").strip().lower()
+        allow_legacy_token = legacy_raw not in ("0", "false", "no", "off")
 
         return cls(
             token=token,
@@ -187,4 +196,5 @@ class Settings:
             max_tags=max_tags,
             max_upload_bytes=max_upload_bytes,
             max_mcp_upload_bytes=max_mcp_upload_bytes,
+            allow_legacy_token=allow_legacy_token,
         )

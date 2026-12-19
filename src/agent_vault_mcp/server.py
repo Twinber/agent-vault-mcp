@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
+import logging
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -17,6 +19,8 @@ from starlette.routing import Mount, Route
 
 from . import __version__
 from .asset_store import AssetStore
+from .auth import AuthContext, legacy_auth_context, required_scope_for_tool
+from .auth_store import AuthStore, PostgresAuthStore
 from .config import Settings
 from .embeddings import build_embedding_provider
 from .memory_store import MemoryStore
@@ -24,17 +28,28 @@ from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
 from .taxonomy import is_active_download
 
+logger = logging.getLogger(__name__)
+
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Enforce Authorization: Bearer <token> or X-API-Key: <token> on protected paths."""
 
-    def __init__(self, app: Any, token: str) -> None:
+    def __init__(
+        self,
+        app: Any,
+        token: str,
+        auth_store: Any | None = None,
+        allow_legacy_token: bool = True,
+    ) -> None:
         super().__init__(app)
         self._token = token
+        self._auth_store = auth_store
+        self._allow_legacy_token = allow_legacy_token
+        self._legacy_warning_logged = False
 
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         path = request.url.path
-        if path == "/healthz" or path.startswith("/assets/signed/"):
+        if path == "/healthz" or path == "/auth/pair" or path.startswith("/assets/signed/"):
             return await call_next(request)
 
         auth_header = request.headers.get("authorization", "")
@@ -46,13 +61,77 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         elif api_key:
             provided = api_key.strip()
 
-        if not provided or not hmac.compare_digest(provided, self._token):
+        if not provided:
             return JSONResponse(
                 {"error": "unauthorized", "detail": "Valid Bearer token or X-API-Key required"},
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+        auth_ctx: AuthContext | None = None
+        if self._auth_store is not None:
+            auth_ctx = self._auth_store.authenticate_token(provided)
+
+        if (
+            auth_ctx is None
+            and self._allow_legacy_token
+            and self._token
+            and hmac.compare_digest(provided, self._token)
+        ):
+            if not self._legacy_warning_logged:
+                self._legacy_warning_logged = True
+                logger.warning(
+                    "Authenticated with legacy static AGENT_VAULT_TOKEN fallback. "
+                    "Migrate clients to device-scoped tokens ('agent-vault token create') "
+                    "and set AGENT_VAULT_ALLOW_LEGACY_TOKEN=false once complete."
+                )
+            auth_ctx = legacy_auth_context()
+
+        if auth_ctx is None:
+            return JSONResponse(
+                {"error": "unauthorized", "detail": "Valid Bearer token or X-API-Key required"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        request.state.auth = auth_ctx
         return await call_next(request)
+
+
+class _ScopeEnforcementMiddleware:
+    """MCP server middleware enforcing per-tool required scopes from request.state.auth."""
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        if ctx.method == "tools/call":
+            req = getattr(ctx, "request", None)
+            state = getattr(req, "state", None) if req is not None else None
+            auth_ctx: AuthContext | None = getattr(state, "auth", None) if state is not None else None
+            if auth_ctx is not None:
+                params = ctx.params if isinstance(ctx.params, dict) else {}
+                tool_name = str(params.get("name") or "")
+                needed = required_scope_for_tool(tool_name)
+                if not auth_ctx.has_scope(needed):
+                    logger.warning(
+                        "Denied MCP tool '%s' for principal '%s' (token '%s'): requires '%s' scope",
+                        tool_name,
+                        auth_ctx.principal_slug,
+                        auth_ctx.token_label,
+                        needed,
+                    )
+                    scopes_csv = ", ".join(sorted(auth_ctx.scopes))
+                    return CallToolResult(
+                        content=[
+                            TextContent(
+                                type="text",
+                                text=(
+                                    f"Forbidden: tool '{tool_name}' requires '{needed}' scope "
+                                    f"(token scopes: {scopes_csv})."
+                                ),
+                            )
+                        ],
+                        is_error=True,
+                    )
+        return await call_next(ctx)
 
 
 def _create_origin_memory(
@@ -151,6 +230,7 @@ def create_mcp_server(
             "and asset_signed_url when a download link is needed."
         ),
         version=__version__,
+        middleware=[_ScopeEnforcementMiddleware()],
     )
 
     @mcp.tool()
@@ -556,9 +636,17 @@ def build_stores(settings: Settings) -> tuple[Any, Any, str]:
     return memory, assets, "sqlite"
 
 
+def build_auth_store(settings: Settings) -> AuthStore | PostgresAuthStore:
+    """Instantiate the configured auth store backend ('postgres' or 'sqlite')."""
+    if settings.database_url:
+        return PostgresAuthStore(settings.database_url)
+    return AuthStore(settings.auth_db_path)
+
+
 def build_app(settings: Settings) -> Starlette:
     """Build the complete Starlette ASGI application."""
     memory, assets, backend = build_stores(settings)
+    auth_store = build_auth_store(settings)
     mcp = create_mcp_server(memory=memory, assets=assets, settings=settings)
 
     transport_security = TransportSecuritySettings(
@@ -587,10 +675,43 @@ def build_app(settings: Settings) -> Starlette:
             "scope_policy": settings.scope_policy,
             "tag_policy": settings.tag_policy,
             "allowed_scopes": sorted(settings.allowed_scopes),
+            "legacy_token_fallback": settings.allow_legacy_token,
         }
         return JSONResponse(payload, status_code=200 if ok else 503)
 
+    async def pair_device(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid_request", "detail": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid_request", "detail": "JSON object required"}, status_code=400)
+        code = body.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return JSONResponse({"error": "invalid_request", "detail": "Field 'code' is required"}, status_code=400)
+        raw_label = body.get("label")
+        label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+        try:
+            issued = auth_store.redeem_pairing_code(code, label=label)
+        except ValueError as exc:
+            return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+        return JSONResponse(
+            issued,
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def upload_asset(request: Request) -> JSONResponse:
+        auth_ctx: AuthContext | None = getattr(request.state, "auth", None)
+        if auth_ctx is not None and not auth_ctx.has_scope("write"):
+            return JSONResponse(
+                {
+                    "error": "forbidden",
+                    "required_scope": "write",
+                    "detail": "Token lacks required 'write' scope",
+                },
+                status_code=403,
+            )
         content_length = request.headers.get("content-length")
         if content_length:
             try:
@@ -645,6 +766,7 @@ def build_app(settings: Settings) -> Starlette:
     app = Starlette(
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
+            Route("/auth/pair", pair_device, methods=["POST"]),
             Route("/assets/upload", upload_asset, methods=["POST"]),
             Route("/assets/signed/{token}", download_signed, methods=["GET"]),
             Mount("/", app=mcp_app),
@@ -653,6 +775,12 @@ def build_app(settings: Settings) -> Starlette:
     )
     app.state.memory_store = memory
     app.state.asset_store = assets
+    app.state.auth_store = auth_store
     app.state.settings = settings
-    app.add_middleware(BearerAuthMiddleware, token=settings.token)
+    app.add_middleware(
+        BearerAuthMiddleware,
+        token=settings.token,
+        auth_store=auth_store,
+        allow_legacy_token=settings.allow_legacy_token,
+    )
     return app

@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - Unreleased
+
+### Added
+- **Device-scoped auth primitives (`src/agent_vault_mcp/auth.py`):**
+  - Added `TOKEN_SCOPES` (`read`, `write`, `admin`), SHA-256 `hash_token`, `generate_token` (`avm_` prefix), human-friendly `generate_pairing_code`, `AuthContext`, and fail-closed MCP tool/endpoint required-scope mappings.
+- **Dual-backend auth storage (`src/agent_vault_mcp/auth_store.py`):**
+  - Added `AuthStore` (SQLite `data/db/auth.db`) and `PostgresAuthStore` (PostgreSQL) with identical `principals`, `api_tokens`, and `pairing_codes` schemas.
+  - Hash-only persistence (plaintext tokens and pairing codes are returned once on issuance and never stored).
+  - Supports principal create/list/disable, token create/list/revoke/expiry/last-used tracking, and atomic single-use pairing code creation and redemption.
+- **Device auth middleware, pairing endpoint & scope enforcement (`src/agent_vault_mcp/server.py`):**
+  - Updated `BearerAuthMiddleware` to accept `Authorization: Bearer <token>` or `X-API-Key: <token>`, verify hashed device tokens first, fall back to static `AGENT_VAULT_TOKEN` when `AGENT_VAULT_ALLOW_LEGACY_TOKEN=true` (default) with a one-time deprecation warning, and attach `AuthContext` to `request.state.auth`.
+  - Added MCP `ServerMiddleware` enforcing `read`/`write`/`admin` scopes on `tools/call` requests, plus `write` scope enforcement on `POST /assets/upload`.
+  - Added unauthenticated `POST /auth/pair` endpoint for single-use pairing code redemption.
+- **Auth & token CLI commands (`src/agent_vault_mcp/cli.py`):**
+  - Added `agent-vault principal create|list` and `agent-vault token create|list|revoke|pair`.
+  - Extended `agent-vault backup` (SQLite) to include `auth.db` when present.
+
+### Changed
+- Added `allow_legacy_token` (`AGENT_VAULT_ALLOW_LEGACY_TOKEN`, default `true`) and `auth_db_path` (`<data_dir>/db/auth.db`) to `Settings`.
+- Extended `/healthz` with `legacy_token_fallback`.
+- Bumped package version to `0.5.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`).
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
