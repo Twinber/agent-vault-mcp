@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-vault-postgres
+  namespace: agent-vault
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent-vault-postgres
+  template:
+    metadata:
+      labels:
+        app: agent-vault-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:pg17
+          ports:
+            - containerPort: 5432
+              name: postgres
+          args:
+            - "-c"
+            - "shared_buffers=64MB"
+            - "-c"
+            - "effective_cache_size=192MB"
+            - "-c"
+            - "work_mem=4MB"
+            - "-c"
+            - "maintenance_work_mem=32MB"
+            - "-c"
+            - "max_connections=25"
+          env:
+            - name: POSTGRES_USER
+              value: "vault"
+            - name: POSTGRES_DB
+              value: "agent_vault"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: agent-vault-secrets
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: agent-vault-pgdata
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-vault-postgres
+  namespace: agent-vault
+spec:
+  selector:
+    app: agent-vault-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432

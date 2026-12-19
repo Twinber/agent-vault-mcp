@@ -135,7 +135,7 @@ spec:
     spec:
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:0.3.0
+          image: ghcr.io/your-org/agent-vault-mcp:0.4.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8765
@@ -178,10 +178,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 256Mi
             limits:
               cpu: 1000m
-              memory: 512Mi
+              memory: 1Gi
           readinessProbe:
             httpGet:
               path: /healthz
@@ -253,8 +253,13 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:0.3.0
-              command: ["agent-vault", "backup", "--out", "/data/backups"]
+              image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+              command:
+                - /bin/sh
+                - -c
+                - >-
+                  agent-vault backup --out /data/backups &&
+                  find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +
               env:
                 - name: AGENT_VAULT_DATA_DIR
                   value: "/data"
@@ -268,3 +273,7 @@ spec:
               volumeMounts:
                 - name: vault-data
                   mountPath: /data
+          volumes:
+            - name: vault-data
+              persistentVolumeClaim:
+                claimName: agent-vault-data

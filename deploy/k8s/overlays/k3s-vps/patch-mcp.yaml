@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-vault-mcp
+  namespace: agent-vault
+spec:
+  template:
+    spec:
+      containers:
+        - name: agent-vault-mcp
+          image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          env:
+            - name: AGENT_VAULT_PUBLIC_URL
+              value: "https://mcp.example.com"
+            - name: AGENT_VAULT_ALLOWED_HOSTS
+              value: "mcp.example.com,127.0.0.1:*,localhost:*"

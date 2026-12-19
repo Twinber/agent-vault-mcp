@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: agent-vault
+
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - postgres.yaml
+  - mcp.yaml
+  - ingress.yaml
+  - backup-cronjob.yaml
+
+# Secrets are intentionally NOT committed to Git.
+# Create `agent-vault-secrets` out-of-band before applying:
+#   kubectl -n agent-vault create secret generic agent-vault-secrets \
+#     --from-literal=AGENT_VAULT_TOKEN="$(openssl rand -hex 32)" \
+#     --from-literal=AGENT_VAULT_SIGNING_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=POSTGRES_PASSWORD="$DB_PASSWORD" \
+#     --from-literal=AGENT_VAULT_DATABASE_URL="postgresql://vault:${DB_PASSWORD}@agent-vault-postgres:5432/agent_vault"
