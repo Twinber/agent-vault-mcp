@@ -1307,3 +1307,404 @@ html, body {
   backdrop-filter: blur(4px);
   z-index: 15;
 }
+
+/* ============================================================================
+ * v0.2.0 — History Chains, Canonical Tags, Asset Kinds & Cross-Links
+ * ============================================================================ */
+
+.facet-chip.cross-btn {
+  border-style: dashed;
+  color: var(--violet);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.facet-chip.cross-btn:hover {
+  background: var(--violet-soft);
+  border-color: var(--violet);
+  color: var(--fg-0);
+}
+
+.ribbon-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fg-2);
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+.mini-tag.clickable {
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.mini-tag.clickable:hover,
+.mini-tag.clickable.active {
+  color: var(--accent);
+  border-color: rgba(0, 229, 255, 0.45);
+  background: var(--accent-soft);
+}
+
+/* Superseded state & version chain banner */
+.item-card.status-superseded {
+  opacity: 0.72;
+  border-left-color: var(--amber);
+}
+
+.item-card.status-superseded:hover,
+.item-card.status-superseded.active {
+  opacity: 1;
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.status-badge.superseded {
+  color: var(--amber);
+  background: rgba(245, 185, 66, 0.16);
+  border: 1px solid rgba(245, 185, 66, 0.45);
+}
+
+.version-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  border: 1px solid rgba(245, 185, 66, 0.45);
+  background: rgba(245, 185, 66, 0.1);
+  color: #fde68a;
+}
+
+.version-banner.lineage {
+  border-color: rgba(0, 229, 255, 0.35);
+  background: rgba(0, 229, 255, 0.08);
+  color: #bae6fd;
+}
+
+.version-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.version-jump-btn {
+  background: rgba(11, 14, 22, 0.7);
+  color: var(--fg-0);
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.version-jump-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Role badges for memory ↔ asset links */
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-1);
+}
+
+.role-badge.role-origin {
+  color: var(--accent);
+  border-color: rgba(0, 229, 255, 0.45);
+  background: rgba(0, 229, 255, 0.12);
+}
+
+.role-badge.role-attachment {
+  color: var(--green);
+  border-color: rgba(61, 220, 132, 0.45);
+  background: rgba(61, 220, 132, 0.12);
+}
+
+.role-badge.role-reference {
+  color: var(--violet);
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(167, 139, 250, 0.14);
+}
+
+.kind-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--fg-1);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+}
+
+.kind-badge.kind-code { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.4); background: rgba(125, 211, 252, 0.1); }
+.kind-badge.kind-document { color: #fde68a; border-color: rgba(253, 230, 138, 0.4); background: rgba(253, 230, 138, 0.09); }
+.kind-badge.kind-archive { color: #fdba74; border-color: rgba(253, 186, 116, 0.4); background: rgba(253, 186, 116, 0.1); }
+.kind-badge.kind-audio { color: var(--green); border-color: rgba(61, 220, 132, 0.4); background: rgba(61, 220, 132, 0.1); }
+.kind-badge.kind-video { color: #f472b6; border-color: rgba(244, 114, 182, 0.4); background: rgba(244, 114, 182, 0.1); }
+
+/* Linked Assets Grid (inside Memory Detail) */
+.linked-assets-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 9px;
+}
+
+.linked-asset-card {
+  text-align: left;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  cursor: pointer;
+  color: var(--fg-0);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+
+.linked-asset-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.linked-asset-thumb {
+  width: 100%;
+  height: 92px;
+  background: linear-gradient(135deg, #0c1220, #161f33);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.linked-asset-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.linked-asset-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.linked-asset-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-0);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Kind placeholder inside Asset gallery cards */
+.kind-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  color: var(--fg-1);
+}
+
+.kind-placeholder-icon {
+  font-size: 30px;
+  line-height: 1;
+}
+
+.kind-placeholder-ext {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--fg-2);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+
+/* Safe code / text preview panel in Asset Detail */
+.stage-media-box.is-preview {
+  display: block;
+  max-height: none;
+  min-height: 0;
+  background: #080c14;
+}
+
+.code-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--fg-1);
+}
+
+.code-preview-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.code-preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.code-preview-body {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 52vh;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #dbeafe;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.code-preview-footer {
+  padding: 6px 12px;
+  font-size: 10.5px;
+  color: var(--amber);
+  background: rgba(245, 185, 66, 0.08);
+  border-top: 1px solid rgba(245, 185, 66, 0.25);
+}
+
+/* Safe binary / archive metadata card */
+.file-meta-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 22px 24px;
+  width: 100%;
+  background: linear-gradient(135deg, rgba(18, 23, 36, 0.95), rgba(11, 14, 22, 0.95));
+}
+
+.file-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.file-meta-icon {
+  font-size: 38px;
+  line-height: 1;
+}
+
+.file-meta-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.file-meta-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg-0);
+  word-break: break-all;
+}
+
+.file-meta-sub {
+  font-size: 11px;
+  color: var(--fg-2);
+}
+
+.active-type-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--amber);
+  background: rgba(245, 185, 66, 0.14);
+  border: 1px solid rgba(245, 185, 66, 0.4);
+}
+
+.safe-download-link {
+  text-decoration: none;
+}
+
+/* Linked Memories section inside Asset Detail */
+.linked-memories-section {
+  border-color: rgba(167, 139, 250, 0.28);
+}
+
+.linked-memories-section .related-header {
+  color: var(--violet);
+}
+
+.linked-memory-card {
+  text-align: left;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+  cursor: pointer;
+  color: var(--fg-0);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+
+.linked-memory-card:hover {
+  border-color: var(--violet);
+  transform: translateY(-1px);
+}
+
+.linked-memory-card.is-superseded {
+  opacity: 0.78;
+}

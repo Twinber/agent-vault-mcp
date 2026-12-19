@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Agent Vault', version: '0.1.0' }, {});
+const app = new App({ name: 'Agent Vault', version: '0.2.0' }, {});
 
 let hostCaps = {};
 let activeTab = 'memory'; // 'memory' | 'assets'
@@ -16,27 +16,47 @@ let mediaToken = '';
 let blurPrivate = false;
 const thumbCache = new Map();
 const fullMediaCache = new Map();
+const textPreviewCache = new Map();
 let thumbLoadGen = 0;
+
+const KIND_META = {
+  image: { icon: '🖼️', label: 'Image' },
+  video: { icon: '🎬', label: 'Video' },
+  audio: { icon: '🎵', label: 'Audio' },
+  document: { icon: '📄', label: 'Document' },
+  code: { icon: '💻', label: 'Code' },
+  archive: { icon: '📦', label: 'Archive' },
+  other: { icon: '📁', label: 'Other' },
+};
+const KIND_ORDER = ['image', 'video', 'audio', 'document', 'code', 'archive', 'other'];
 
 const state = {
   memory: {
     scope: 'all',
+    tag: '',
     query: '',
     hidePrivate: false,
+    includeHistory: false,
     viewMode: 'list', // 'list' | 'constellation'
     degraded: null,
     graph: null,
     items: [],
+    totalAvailable: 0,
     scopes: [],
+    topTags: [],
     selectedUid: null,
     detail: null,
   },
   assets: {
     collection: 'all',
+    kind: 'all',
+    tag: '',
     query: '',
     degraded: null,
     items: [],
+    totalAvailable: 0,
     collections: [],
+    kinds: [],
     selectedUid: null,
     detail: null,
     activeMediaIdx: 0,
@@ -55,10 +75,14 @@ const el = {
   filtersMemory: document.getElementById('filters-memory'),
   filtersAssets: document.getElementById('filters-assets'),
   memScope: document.getElementById('mem-scope'),
+  btnMemIncludeHistory: document.getElementById('btn-mem-include-history'),
   btnMemHidePrivate: document.getElementById('btn-mem-hide-private'),
   btnMemConstellation: document.getElementById('btn-mem-constellation'),
+  memoryTagsRibbon: document.getElementById('memory-tags-ribbon'),
   assetColSeg: document.getElementById('asset-col-seg'),
   btnBlurPrivate: document.getElementById('btn-blur-private'),
+  assetKindRibbon: document.getElementById('asset-kind-ribbon'),
+  assetTagRibbon: document.getElementById('asset-tag-ribbon'),
   splitView: document.getElementById('split-view'),
   listMeta: document.getElementById('list-meta'),
   itemsList: document.getElementById('items-list'),
@@ -111,6 +135,61 @@ function formatDate(iso) {
   } catch {
     return String(iso).slice(0, 10);
   }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function kindIcon(kind) {
+  return (KIND_META[kind] || KIND_META.other).icon;
+}
+
+function kindLabel(kind) {
+  return (KIND_META[kind] || KIND_META.other).label;
+}
+
+function extFromPath(relPath) {
+  const name = String(relPath || '').split('/').pop() || '';
+  const idx = name.lastIndexOf('.');
+  if (idx > 0 && idx < name.length - 1) return name.slice(idx).toUpperCase().slice(0, 8);
+  return '';
+}
+
+function roleBadgeHtml(role) {
+  const clean = String(role || 'attachment').toLowerCase();
+  const safeCls = ['origin', 'attachment', 'reference'].includes(clean) ? clean : 'attachment';
+  return `<span class="role-badge role-${safeCls}">${escapeHtml(clean)}</span>`;
+}
+
+function kindBadgeHtml(kind) {
+  const clean = String(kind || 'other').toLowerCase();
+  const meta = KIND_META[clean] || KIND_META.other;
+  return `<span class="kind-badge kind-${escapeHtml(clean)}">${meta.icon} ${escapeHtml(clean)}</span>`;
+}
+
+function copyTextFallback(text) {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast('Copied to clipboard')).catch(() => showToast('Copy unavailable'));
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    showToast('Copied to clipboard');
+  } catch {
+    showToast('Copy unavailable');
+  }
+  ta.remove();
 }
 
 function renderMarkdown(md) {
@@ -205,6 +284,7 @@ function syncFilterVisibility() {
   el.filtersMemory.classList.toggle('hidden', activeTab !== 'memory');
   el.filtersAssets.classList.toggle('hidden', activeTab !== 'assets');
   const isConst = activeTab === 'memory' && state.memory.viewMode === 'constellation';
+  el.btnMemIncludeHistory?.classList.toggle('active', state.memory.includeHistory);
   el.btnMemHidePrivate?.classList.toggle('active', state.memory.hidePrivate);
   el.btnMemConstellation?.classList.toggle('active', isConst);
 
@@ -213,11 +293,15 @@ function syncFilterVisibility() {
   el.galleryView.classList.toggle('hidden', !isAssets);
   el.constellationView?.classList.toggle('hidden', !isConst);
 
+  renderMemoryTagsRibbon();
+  renderAssetKindRibbon();
+  renderAssetTagRibbon();
+
   if (activeTab === 'memory') {
     el.searchInput.placeholder = 'Search memories (hybrid vector + FTS)…';
     el.searchInput.value = state.memory.query;
   } else {
-    el.searchInput.placeholder = 'Search assets (images, video, audio)…';
+    el.searchInput.placeholder = 'Search assets (images, video, audio, docs, code, archives)…';
     el.searchInput.value = state.assets.query;
   }
 }
@@ -225,6 +309,58 @@ function syncFilterVisibility() {
 // ============================================================================
 // MEMORY TAB
 // ============================================================================
+
+function renderMemoryTagsRibbon() {
+  if (!el.memoryTagsRibbon) return;
+  const isVisible = activeTab === 'memory' && state.memory.viewMode === 'list';
+  const tags = state.memory.topTags || [];
+  const activeTag = state.memory.tag;
+  if (!isVisible || (!tags.length && !activeTag)) {
+    el.memoryTagsRibbon.classList.add('hidden');
+    return;
+  }
+  el.memoryTagsRibbon.classList.remove('hidden');
+  el.memoryTagsRibbon.innerHTML = '';
+
+  const lbl = document.createElement('span');
+  lbl.className = 'ribbon-label';
+  lbl.textContent = 'Tags';
+  el.memoryTagsRibbon.appendChild(lbl);
+
+  if (activeTag) {
+    const clearBtn = document.createElement('button');
+    clearBtn.className = 'pill-clear';
+    clearBtn.type = 'button';
+    clearBtn.textContent = `#${activeTag} ×`;
+    clearBtn.title = 'Clear tag filter';
+    clearBtn.addEventListener('click', () => {
+      state.memory.tag = '';
+      fetchMemoryList(true);
+    });
+    el.memoryTagsRibbon.appendChild(clearBtn);
+
+    const crossBtn = document.createElement('button');
+    crossBtn.className = 'facet-chip cross-btn';
+    crossBtn.type = 'button';
+    crossBtn.textContent = '→ Assets';
+    crossBtn.title = `Filter Assets by #${activeTag}`;
+    crossBtn.addEventListener('click', () => crossFilterTagToAssets(activeTag));
+    el.memoryTagsRibbon.appendChild(crossBtn);
+  }
+
+  for (const t of tags.slice(0, 18)) {
+    if (t.tag === activeTag) continue;
+    const chip = document.createElement('button');
+    chip.className = 'facet-chip';
+    chip.type = 'button';
+    chip.textContent = t.count > 0 ? `#${t.tag} (${t.count})` : `#${t.tag}`;
+    chip.addEventListener('click', () => {
+      state.memory.tag = t.tag;
+      fetchMemoryList(true);
+    });
+    el.memoryTagsRibbon.appendChild(chip);
+  }
+}
 
 function renderMemoryFilters() {
   const { scopes, scope } = state.memory;
@@ -236,13 +372,17 @@ function renderMemoryFilters() {
     if (s.scope === scope) opt.selected = true;
     el.memScope.appendChild(opt);
   }
+  el.btnMemIncludeHistory?.classList.toggle('active', state.memory.includeHistory);
+  renderMemoryTagsRibbon();
 }
 
 function renderMemoryList() {
-  const { items, selectedUid, hidePrivate, query, degraded } = state.memory;
+  const { items, selectedUid, hidePrivate, query, degraded, includeHistory, tag } = state.memory;
   const visible = hidePrivate ? items.filter((m) => !m.is_private) : items;
   const hasQuery = Boolean(query && query.trim());
   el.listMeta.textContent = `${visible.length} memories`
+    + (tag ? ` · #${tag}` : '')
+    + (includeHistory ? ' · incl. history' : '')
     + (hidePrivate && visible.length < items.length ? ` (${items.length - visible.length} private hidden)` : '')
     + (degraded ? ' · lexical fallback' : '');
   el.itemsList.innerHTML = '';
@@ -253,16 +393,93 @@ function renderMemoryList() {
 
   for (const mem of visible) {
     const card = document.createElement('div');
-    card.className = `item-card scope-accent${mem.is_private ? ' scope-private' : ''}${mem.uid === selectedUid ? ' active' : ''}`;
+    const isSuperseded = mem.status === 'superseded';
+    card.className = `item-card scope-accent${mem.is_private ? ' scope-private' : ''}${isSuperseded ? ' status-superseded' : ''}${mem.uid === selectedUid ? ' active' : ''}`;
     const privBadge = mem.is_private ? '<span class="priv-badge">🔒 Private</span>' : '';
+    const statusBadge = isSuperseded ? '<span class="status-badge superseded">superseded</span>' : '';
     const matchBadge = renderMatchBadge(mem, hasQuery);
+    const memTags = Array.isArray(mem.tags) ? mem.tags.slice(0, 4) : [];
+    const tagsHtml = memTags.length
+      ? `<div class="card-tags">${memTags.map((t) => `<span class="mini-tag clickable${state.memory.tag === t ? ' active' : ''}" data-card-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`).join('')}</div>`
+      : '';
     card.innerHTML = `
-      <div class="card-top"><span class="card-badges-inline"><span class="card-scope ${mem.is_private ? 'private' : 'accent'}">${escapeHtml(mem.scope)}</span>${privBadge}${matchBadge}</span><span>${formatDate(mem.ts)}</span></div>
+      <div class="card-top"><span class="card-badges-inline"><span class="card-scope ${mem.is_private ? 'private' : 'accent'}">${escapeHtml(mem.scope)}</span>${statusBadge}${privBadge}${matchBadge}</span><span>${formatDate(mem.ts)}</span></div>
       <div class="card-title">${escapeHtml(mem.title)}</div>
       ${mem.excerpt ? `<div class="card-excerpt">${escapeHtml(mem.excerpt)}</div>` : ''}
+      ${tagsHtml}
     `;
+    card.querySelectorAll('[data-card-tag]').forEach((chip) => {
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const t = chip.dataset.cardTag;
+        state.memory.tag = state.memory.tag === t ? '' : t;
+        fetchMemoryList(true);
+      });
+    });
     card.addEventListener('click', () => openMemory(mem.uid));
     el.itemsList.appendChild(card);
+  }
+}
+
+async function crossFilterTagToAssets(tag) {
+  state.assets.tag = tag;
+  state.assets.selectedUid = null;
+  activeTab = 'assets';
+  state.memory.viewMode = 'list';
+  stopConstellationOrbit();
+  closeAssetDetail();
+  syncFilterVisibility();
+  await fetchAssetList();
+}
+
+async function crossFilterTagToMemory(tag) {
+  state.memory.tag = tag;
+  activeTab = 'memory';
+  state.memory.viewMode = 'list';
+  stopConstellationOrbit();
+  syncFilterVisibility();
+  await fetchMemoryList(true);
+}
+
+async function jumpToAsset(uid) {
+  activeTab = 'assets';
+  state.memory.viewMode = 'list';
+  stopConstellationOrbit();
+  syncFilterVisibility();
+  renderAssetFilters();
+  await openAssetEntry(uid);
+}
+
+async function jumpToMemory(uid) {
+  activeTab = 'memory';
+  state.memory.viewMode = 'list';
+  stopConstellationOrbit();
+  syncFilterVisibility();
+  renderMemoryFilters();
+  renderMemoryList();
+  await openMemory(uid);
+}
+
+async function loadLinkedAssetThumbs(uids) {
+  const missing = uids.filter((u) => !thumbCache.has(u));
+  if (!missing.length) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'agent_vault_asset_thumbs',
+      arguments: { uids: missing },
+    });
+    const map = res?.structuredContent?.thumbs || {};
+    for (const [uid, dataUri] of Object.entries(map)) {
+      thumbCache.set(uid, dataUri);
+      el.readerContent.querySelectorAll(`[data-linked-thumb="${CSS.escape(uid)}"]`).forEach((slot) => {
+        const img = document.createElement('img');
+        img.src = dataUri;
+        img.alt = '';
+        slot.replaceWith(img);
+      });
+    }
+  } catch {
+    // keep kind placeholder
   }
 }
 
@@ -283,6 +500,64 @@ async function openMemory(uid) {
     state.memory.detail = mem;
     const canCtx = Boolean(hostCaps.updateModelContext);
     const canMsg = Boolean(hostCaps.message);
+    const isSuperseded = mem.status === 'superseded';
+    const hasChain = isSuperseded || Boolean(mem.supersedes_uid) || Boolean(mem.superseded_by_uid);
+    const versionBannerHtml = hasChain ? `
+      <div class="version-banner${isSuperseded ? '' : ' lineage'}">
+        <span>${isSuperseded
+          ? '⚠️ <strong>Superseded version</strong> — a newer version of this memory exists.'
+          : '↺ <strong>Version lineage</strong> — this memory supersedes an earlier entry.'}</span>
+        <div class="version-banner-actions">
+          ${mem.supersedes_uid ? `<button class="version-jump-btn" data-jump-mem="${escapeHtml(mem.supersedes_uid)}" type="button">← Previous version</button>` : ''}
+          ${mem.superseded_by_uid ? `<button class="version-jump-btn" data-jump-mem="${escapeHtml(mem.superseded_by_uid)}" type="button">Newer version →</button>` : ''}
+        </div>
+      </div>
+    ` : '';
+
+    const memTags = Array.isArray(mem.tags) ? mem.tags : [];
+    const heroTagsHtml = memTags.length ? `
+      <div class="hero-meta-row">
+        ${memTags.map((t) => `<button class="facet-chip${state.memory.tag === t ? ' active' : ''}" data-detail-tag="${escapeHtml(t)}" type="button">#${escapeHtml(t)}</button>`).join('')}
+        ${memTags.length === 1 ? `<button class="facet-chip cross-btn" data-cross-assets-tag="${escapeHtml(memTags[0])}" type="button">→ Assets</button>` : ''}
+      </div>
+    ` : '';
+
+    const linkedAssets = Array.isArray(mem.assets) ? mem.assets : [];
+    const thumbCandidates = [];
+    const linkedAssetsHtml = linkedAssets.length ? `
+      <section class="related-section">
+        <div class="related-header">
+          <span>📎 Linked assets</span>
+          <span class="related-sub">${linkedAssets.length} ${linkedAssets.length === 1 ? 'link' : 'links'}</span>
+        </div>
+        <div class="linked-assets-grid">
+          ${linkedAssets.map((a) => {
+            const aKind = a.kind || 'other';
+            const cached = thumbCache.get(a.uid);
+            const canThumb = aKind === 'image' || aKind === 'video';
+            if (!cached && canThumb) thumbCandidates.push(a.uid);
+            const thumbHtml = cached
+              ? `<img src="${cached}" alt="${escapeHtml(a.title)}" />`
+              : `<div class="kind-placeholder" ${canThumb ? `data-linked-thumb="${escapeHtml(a.uid)}"` : ''}><span class="kind-placeholder-icon">${kindIcon(aKind)}</span>${extFromPath(a.primary_rel_path) ? `<span class="kind-placeholder-ext">${escapeHtml(extFromPath(a.primary_rel_path))}</span>` : ''}</div>`;
+            return `
+              <button class="linked-asset-card" data-jump-asset="${escapeHtml(a.uid)}" type="button">
+                <div class="linked-asset-thumb">${thumbHtml}</div>
+                <div class="linked-asset-body">
+                  <div class="card-badges-inline">
+                    ${roleBadgeHtml(a.role)}
+                    ${kindBadgeHtml(aKind)}
+                    ${a.is_private ? '<span class="priv-badge">🔒</span>' : ''}
+                  </div>
+                  <div class="linked-asset-title">${escapeHtml(a.title)}</div>
+                  <div class="related-top"><span>${escapeHtml(a.collection || '')}</span><span>${formatDate(a.ts)}</span></div>
+                </div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    ` : '';
+
     const relatedList = Array.isArray(mem.related) ? mem.related : [];
     const relatedHtml = relatedList.length ? `
       <section class="related-section">
@@ -305,33 +580,54 @@ async function openMemory(uid) {
     ` : '';
 
     el.readerContent.innerHTML = `
+      ${versionBannerHtml}
       <div class="doc-hero ${mem.is_private ? 'theme-private' : 'theme-accent'}">
         <div class="hero-eyebrow">
           <span class="card-badges-inline">
             <span class="pill ${mem.is_private ? 'pill-private' : 'pill-accent'}">${escapeHtml(mem.scope)}</span>
+            ${isSuperseded ? '<span class="status-badge superseded">superseded</span>' : ''}
             ${mem.is_private ? '<span class="priv-badge">🔒 Private</span>' : ''}
           </span>
           <span>${formatDate(mem.ts)}</span>
         </div>
         <h1 class="hero-title">${escapeHtml(mem.title)}</h1>
+        ${heroTagsHtml}
       </div>
       ${(canCtx || canMsg) ? `<div class="action-bar">${canCtx ? '<button class="action-btn" id="btn-cite-mem">📎 Cite in next message</button>' : ''}${canMsg ? '<button class="action-btn primary" id="btn-ask-mem">💬 Discuss in chat</button>' : ''}</div>` : ''}
       <article class="prose">${renderMarkdown(mem.body)}</article>
+      ${linkedAssetsHtml}
       ${relatedHtml}
-      <div class="doc-footer">uid: ${escapeHtml(mem.uid)} · src: ${escapeHtml(mem.src || 'mcp')} · sha256: ${escapeHtml(mem.sha256)}</div>
+      <div class="doc-footer">uid: ${escapeHtml(mem.uid)} · status: ${escapeHtml(mem.status || 'active')} · src: ${escapeHtml(mem.src || 'mcp')} · sha256: ${escapeHtml(mem.sha256)}</div>
       <div class="nav-row">
         ${mem.prev ? `<button class="nav-btn" id="btn-prev-mem">← ${escapeHtml(mem.prev.title)}</button>` : '<span></span>'}
         ${mem.next ? `<button class="nav-btn" id="btn-next-mem">${escapeHtml(mem.next.title)} →</button>` : '<span></span>'}
       </div>
     `;
 
+    el.readerContent.querySelectorAll('[data-jump-mem]').forEach((btn) => {
+      btn.addEventListener('click', () => openMemory(btn.dataset.jumpMem));
+    });
+    el.readerContent.querySelectorAll('[data-detail-tag]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.memory.tag = btn.dataset.detailTag;
+        fetchMemoryList(true);
+      });
+    });
+    el.readerContent.querySelectorAll('[data-cross-assets-tag]').forEach((btn) => {
+      btn.addEventListener('click', () => crossFilterTagToAssets(btn.dataset.crossAssetsTag));
+    });
+    el.readerContent.querySelectorAll('[data-jump-asset]').forEach((btn) => {
+      btn.addEventListener('click', () => jumpToAsset(btn.dataset.jumpAsset));
+    });
     el.readerContent.querySelectorAll('.related-card').forEach((btn) => {
       btn.addEventListener('click', () => openMemory(btn.dataset.relUid));
     });
     document.getElementById('btn-prev-mem')?.addEventListener('click', () => openMemory(mem.prev.uid));
     document.getElementById('btn-next-mem')?.addEventListener('click', () => openMemory(mem.next.uid));
     document.getElementById('btn-cite-mem')?.addEventListener('click', async () => {
-      const text = `[Agent Vault Memory · ${mem.uid} · ${mem.ts}]\nScope: ${mem.scope}\nTitle: ${mem.title}\n\n${mem.body}`;
+      const tagsLine = memTags.length ? `\nTags: ${memTags.join(', ')}` : '';
+      const statusLine = isSuperseded ? `\nStatus: superseded${mem.superseded_by_uid ? ` (by ${mem.superseded_by_uid})` : ''}` : '';
+      const text = `[Agent Vault Memory · ${mem.uid} · ${mem.ts}]\nScope: ${mem.scope}${statusLine}${tagsLine}\nTitle: ${mem.title}\n\n${mem.body}`;
       await app.updateModelContext({ content: [{ type: 'text', text }] });
       showToast('Memory attached to your next message');
     });
@@ -340,6 +636,10 @@ async function openMemory(uid) {
       await app.sendMessage({ role: 'user', content: [{ type: 'text', text: msg }] });
       showToast('Sent to chat');
     });
+
+    if (thumbCandidates.length) {
+      loadLinkedAssetThumbs(thumbCandidates);
+    }
   } catch (err) {
     el.readerContent.innerHTML = `<div class="reader-empty"><p>Error: ${escapeHtml(err.message || err)}</p></div>`;
   }
@@ -351,15 +651,19 @@ async function fetchMemoryList(autoSelect = false) {
     name: 'agent_vault_memory_list',
     arguments: {
       scope: state.memory.scope,
+      tag: state.memory.tag,
       query: state.memory.query,
       limit: 250,
       exclude_private: state.memory.hidePrivate,
+      include_superseded: state.memory.includeHistory,
     },
   });
   const data = res?.structuredContent;
   if (!data) return;
   state.memory.items = data.memories || [];
+  state.memory.totalAvailable = data.total_available ?? data.total ?? state.memory.items.length;
   state.memory.scopes = data.scopes || [];
+  state.memory.topTags = data.top_tags || [];
   state.memory.degraded = data.degraded || null;
   renderMemoryFilters();
   renderMemoryList();
@@ -379,15 +683,102 @@ async function fetchMemoryList(autoSelect = false) {
 }
 
 // ============================================================================
-// ASSETS TAB (Dynamic Collections)
+// ASSETS TAB (Dynamic Collections, Kinds & Cross-Links)
 // ============================================================================
+
+function renderAssetKindRibbon() {
+  if (!el.assetKindRibbon) return;
+  if (activeTab !== 'assets') {
+    el.assetKindRibbon.classList.add('hidden');
+    return;
+  }
+  el.assetKindRibbon.classList.remove('hidden');
+  const countMap = new Map();
+  const ovKinds = overview?.assets?.kinds || {};
+  for (const [k, v] of Object.entries(ovKinds)) countMap.set(k, Number(v) || 0);
+  if (!countMap.size) {
+    for (const entry of state.assets.kinds || []) {
+      countMap.set(entry.kind, Number(entry.count) || 0);
+    }
+  }
+
+  el.assetKindRibbon.innerHTML = '';
+  const lbl = document.createElement('span');
+  lbl.className = 'ribbon-label';
+  lbl.textContent = 'Kind';
+  el.assetKindRibbon.appendChild(lbl);
+
+  const allBtn = document.createElement('button');
+  allBtn.className = `facet-chip${state.assets.kind === 'all' ? ' active' : ''}`;
+  allBtn.type = 'button';
+  allBtn.textContent = 'All';
+  allBtn.addEventListener('click', () => {
+    state.assets.kind = 'all';
+    closeAssetDetail();
+    fetchAssetList();
+  });
+  el.assetKindRibbon.appendChild(allBtn);
+
+  for (const k of KIND_ORDER) {
+    const count = countMap.get(k) || 0;
+    const btn = document.createElement('button');
+    btn.className = `facet-chip${state.assets.kind === k ? ' active' : ''}`;
+    btn.type = 'button';
+    btn.textContent = count > 0 ? `${kindIcon(k)} ${kindLabel(k)} (${count})` : `${kindIcon(k)} ${kindLabel(k)}`;
+    btn.addEventListener('click', () => {
+      state.assets.kind = state.assets.kind === k ? 'all' : k;
+      closeAssetDetail();
+      fetchAssetList();
+    });
+    el.assetKindRibbon.appendChild(btn);
+  }
+}
+
+function renderAssetTagRibbon() {
+  if (!el.assetTagRibbon) return;
+  const activeTag = state.assets.tag;
+  if (activeTab !== 'assets' || !activeTag) {
+    el.assetTagRibbon.classList.add('hidden');
+    return;
+  }
+  el.assetTagRibbon.classList.remove('hidden');
+  el.assetTagRibbon.innerHTML = '';
+
+  const lbl = document.createElement('span');
+  lbl.className = 'ribbon-label';
+  lbl.textContent = 'Tag';
+  el.assetTagRibbon.appendChild(lbl);
+
+  const clearBtn = document.createElement('button');
+  clearBtn.className = 'pill-clear';
+  clearBtn.type = 'button';
+  clearBtn.textContent = `#${activeTag} ×`;
+  clearBtn.title = 'Clear tag filter';
+  clearBtn.addEventListener('click', () => {
+    state.assets.tag = '';
+    closeAssetDetail();
+    fetchAssetList();
+  });
+  el.assetTagRibbon.appendChild(clearBtn);
+
+  const crossBtn = document.createElement('button');
+  crossBtn.className = 'facet-chip cross-btn';
+  crossBtn.type = 'button';
+  crossBtn.textContent = '→ Memory';
+  crossBtn.title = `Filter Memory by #${activeTag}`;
+  crossBtn.addEventListener('click', () => crossFilterTagToMemory(activeTag));
+  el.assetTagRibbon.appendChild(crossBtn);
+}
 
 function renderAssetFilters() {
   const ovCols = overview?.assets?.collections || {};
-  const colNames = Object.keys(ovCols).sort();
-  if (state.assets.collection !== 'all' && !colNames.includes(state.assets.collection)) {
-    colNames.push(state.assets.collection);
+  const colSet = new Set(Object.keys(ovCols));
+  for (const c of state.assets.collections || []) {
+    if (c.collection) colSet.add(c.collection);
   }
+  if (state.assets.collection !== 'all') colSet.add(state.assets.collection);
+  const colNames = [...colSet].sort();
+
   el.assetColSeg.innerHTML = '';
   const allBtn = document.createElement('button');
   allBtn.className = `seg-btn${state.assets.collection === 'all' ? ' active' : ''}`;
@@ -416,16 +807,23 @@ function renderAssetFilters() {
 
   el.btnBlurPrivate.classList.toggle('active', blurPrivate);
   el.galleryView.classList.toggle('blur-private', blurPrivate);
+  renderAssetKindRibbon();
+  renderAssetTagRibbon();
 }
 
 function renderAssetGrid() {
-  const { items, query, degraded } = state.assets;
+  const { items, query, degraded, kind, tag, totalAvailable } = state.assets;
   const ov = overview?.assets;
   const hasQuery = Boolean(query && query.trim());
   const colBreakdown = ov?.collections
     ? Object.entries(ov.collections).map(([k, v]) => `${v} ${k}`).join(' · ')
     : '';
-  el.galleryMeta.textContent = `${items.length} assets`
+  const countText = totalAvailable > items.length
+    ? `${items.length} of ${totalAvailable} assets`
+    : `${items.length} assets`;
+  el.galleryMeta.textContent = countText
+    + (kind && kind !== 'all' ? ` · ${kind}` : '')
+    + (tag ? ` · #${tag}` : '')
     + (colBreakdown ? ` · ${colBreakdown}` : '')
     + (degraded ? ' · lexical fallback' : '');
   el.galleryGrid.innerHTML = '';
@@ -440,6 +838,8 @@ function renderAssetGrid() {
   for (const entry of items) {
     const card = document.createElement('div');
     const isPriv = Boolean(entry.is_private || String(entry.collection).toLowerCase() === 'private');
+    const entryKind = entry.kind || 'other';
+    const canThumb = entryKind === 'image' || entryKind === 'video';
     card.className = `gal-card col-${isPriv ? 'private' : escapeHtml(entry.collection)}`;
     card.dataset.uid = entry.uid;
 
@@ -447,29 +847,47 @@ function renderAssetGrid() {
       ? `<span class="gal-badge gal-badge-private">🔒 ${escapeHtml(entry.collection)}</span>`
       : `<span class="gal-badge gal-badge-public">${escapeHtml(entry.collection)}</span>`;
 
-    const extraBadge = entry.media_count > 1 ? `<span class="gal-badge">+${entry.media_count - 1}</span>` : '';
+    const rightBadges = [];
+    if (entryKind !== 'image') rightBadges.push(`<span class="gal-badge">${kindIcon(entryKind)} ${escapeHtml(entryKind)}</span>`);
+    if (entry.media_count > 1) rightBadges.push(`<span class="gal-badge">+${entry.media_count - 1}</span>`);
     const matchBadge = renderMatchBadge(entry, hasQuery);
 
-    const cachedThumb = thumbCache.get(entry.uid);
-    if (!cachedThumb) missingUids.push(entry.uid);
+    const cachedThumb = canThumb ? thumbCache.get(entry.uid) : null;
+    if (canThumb && !cachedThumb) missingUids.push(entry.uid);
 
     const thumbHtml = cachedThumb
       ? `<img src="${cachedThumb}" alt="${escapeHtml(entry.title)}" />`
-      : `<div class="gal-thumb-placeholder" data-thumb-slot="${escapeHtml(entry.uid)}">🖼️</div>`;
+      : canThumb
+        ? `<div class="gal-thumb-placeholder" data-thumb-slot="${escapeHtml(entry.uid)}">${kindIcon(entryKind)}</div>`
+        : `<div class="kind-placeholder"><span class="kind-placeholder-icon">${kindIcon(entryKind)}</span><span class="kind-placeholder-ext">${escapeHtml(entryKind.toUpperCase())}</span></div>`;
+
+    const tags = Array.isArray(entry.tags) ? entry.tags.slice(0, 3) : [];
+    const tagsHtml = tags.length
+      ? `<div class="card-tags">${tags.map((t) => `<span class="mini-tag clickable${state.assets.tag === t ? ' active' : ''}" data-asset-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`).join('')}</div>`
+      : '';
 
     card.innerHTML = `
       <div class="gal-thumb-wrap">
         ${thumbHtml}
         <div class="gal-badges">
           ${colBadge}
-          ${extraBadge}
+          <span class="card-badges-inline">${rightBadges.join('')}</span>
         </div>
       </div>
       <div class="gal-card-body">
         <div class="gal-card-date">${formatDate(entry.ts)} ${matchBadge}</div>
         <div class="gal-card-title">${escapeHtml(entry.title)}</div>
+        ${tagsHtml}
       </div>
     `;
+    card.querySelectorAll('[data-asset-tag]').forEach((chip) => {
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const t = chip.dataset.assetTag;
+        state.assets.tag = state.assets.tag === t ? '' : t;
+        fetchAssetList();
+      });
+    });
     card.addEventListener('click', () => openAssetEntry(entry.uid));
     el.galleryGrid.appendChild(card);
   }
@@ -520,6 +938,23 @@ async function fetchFullMedia(descriptor, role = 'image') {
   return data;
 }
 
+async function fetchTextPreview(mediaItem) {
+  const key = `${mediaItem.media_id}|${mediaItem.sha256 || ''}|${mediaItem.rel_path}`;
+  if (textPreviewCache.has(key)) return textPreviewCache.get(key);
+  const res = await app.callServerTool({
+    name: 'agent_vault_asset_preview_text',
+    arguments: {
+      media_id: Number(mediaItem.media_id),
+      rel_path: mediaItem.rel_path,
+      sha256: mediaItem.sha256 || '',
+      max_bytes: 32768,
+    },
+  });
+  const data = res?.structuredContent || null;
+  if (data) textPreviewCache.set(key, data);
+  return data;
+}
+
 async function openAssetEntry(uid) {
   state.assets.selectedUid = uid;
   state.assets.activeMediaIdx = 0;
@@ -538,30 +973,101 @@ async function openAssetEntry(uid) {
   }
 }
 
+function renderFileMetaCard(box, entry, activeItem, mData, noteMsg = '') {
+  const fName = mData?.filename || String(activeItem?.rel_path || '').split('/').pop() || entry.title;
+  const fKind = mData?.kind || activeItem?.kind || entry.kind || 'other';
+  const sizeStr = formatBytes(mData?.size_bytes ?? activeItem?.size_bytes);
+  const mimeStr = mData?.mime_type || activeItem?.mime_type || 'application/octet-stream';
+  const dlUrl = mData?.url || '';
+  const isActiveType = Boolean(mData?.is_active_type || activeItem?.is_active_type);
+
+  box.classList.remove('is-preview');
+  box.innerHTML = `
+    <div class="file-meta-card">
+      <div class="file-meta-left">
+        <span class="file-meta-icon">${kindIcon(fKind)}</span>
+        <div class="file-meta-info">
+          <div class="file-meta-name">${escapeHtml(fName)}</div>
+          <div class="file-meta-sub">${escapeHtml(kindLabel(fKind))} · ${escapeHtml(mimeStr)}${sizeStr ? ` · ${escapeHtml(sizeStr)}` : ''}</div>
+          ${activeItem?.sha256 ? `<div class="file-meta-sub" style="font-family:var(--font-mono)">sha256: ${escapeHtml(activeItem.sha256.slice(0, 16))}…</div>` : ''}
+          ${isActiveType ? '<div style="margin-top:4px"><span class="active-type-badge">Active file type · forced safe download</span></div>' : ''}
+          ${noteMsg ? `<div class="file-meta-sub" style="margin-top:4px;color:var(--amber)">${escapeHtml(noteMsg)}</div>` : ''}
+        </div>
+      </div>
+      ${dlUrl ? `
+        <div class="code-preview-actions">
+          <a class="action-btn primary safe-download-link" href="${escapeHtml(dlUrl)}" download="${escapeHtml(fName)}" rel="noopener noreferrer">⬇ Download</a>
+          <button class="action-btn" id="btn-copy-dl-url" type="button">📋 Copy URL</button>
+        </div>
+      ` : ''}
+    </div>
+  `;
+  box.querySelector('#btn-copy-dl-url')?.addEventListener('click', () => copyTextFallback(dlUrl));
+}
+
 async function renderAssetDetail(entry) {
   el.galleryDetailNav.innerHTML = '';
-  const visualMedia = (entry.media || []).filter((m) => m.role !== 'audio');
-  const audioMedia = (entry.media || []).filter((m) => m.role === 'audio');
-  const activeItem = visualMedia[state.assets.activeMediaIdx] || visualMedia[0];
+  const allMedia = entry.media || [];
+  const audioOnlyEntry = allMedia.length > 0 && allMedia.every((m) => m.kind === 'audio' || m.role === 'audio');
+  const visualMedia = audioOnlyEntry ? [] : allMedia.filter((m) => m.role !== 'audio' && m.kind !== 'audio');
+  const audioMedia = allMedia.filter((m) => m.role === 'audio' || m.kind === 'audio');
+  const activeItem = visualMedia[state.assets.activeMediaIdx] || visualMedia[0] || null;
   const isPriv = Boolean(entry.is_private || String(entry.collection).toLowerCase() === 'private');
+  const entryKind = entry.kind || (audioOnlyEntry ? 'audio' : 'other');
 
   const canCtx = Boolean(hostCaps.updateModelContext);
   const canMsg = Boolean(hostCaps.message);
 
-  const initialThumb = thumbCache.get(entry.uid);
-  const initialStageHtml = initialThumb
-    ? `<img id="stage-active-img" src="${initialThumb}" alt="${escapeHtml(entry.title)}" />`
-    : '<div class="reader-empty"><p>Loading full media…</p></div>';
+  let initialStageHtml = '';
+  if (activeItem) {
+    const itemKind = activeItem.kind || entryKind;
+    const canThumb = (itemKind === 'image' || itemKind === 'video') && !activeItem.is_active_type;
+    const initialThumb = canThumb ? thumbCache.get(entry.uid) : null;
+    if (initialThumb) {
+      initialStageHtml = `<img id="stage-active-img" src="${initialThumb}" alt="${escapeHtml(entry.title)}" />`;
+    } else if (activeItem.previewable_text || itemKind === 'code') {
+      initialStageHtml = '<div class="reader-empty"><p>Loading safe text preview…</p></div>';
+    } else if (!canThumb) {
+      initialStageHtml = `<div class="reader-empty"><div class="empty-glyph">${kindIcon(itemKind)}</div><p>Loading file details…</p></div>`;
+    } else {
+      initialStageHtml = '<div class="reader-empty"><p>Loading full media…</p></div>';
+    }
+  }
+
+  const assetTags = Array.isArray(entry.tags) ? entry.tags : [];
+  const linkedMemories = Array.isArray(entry.memories) ? entry.memories : [];
+  const linkedMemoriesHtml = linkedMemories.length ? `
+    <section class="related-section linked-memories-section">
+      <div class="related-header">
+        <span>🧠 Linked memories</span>
+        <span class="related-sub">${linkedMemories.length} ${linkedMemories.length === 1 ? 'link' : 'links'}</span>
+      </div>
+      <div class="related-grid">
+        ${linkedMemories.map((m) => `
+          <button class="linked-memory-card${m.status === 'superseded' ? ' is-superseded' : ''}" data-jump-mem="${escapeHtml(m.uid)}" type="button">
+            <div class="card-badges-inline">
+              ${roleBadgeHtml(m.role)}
+              <span class="pill ${m.is_private ? 'pill-private' : 'pill-accent'}">${escapeHtml(m.scope || 'note')}</span>
+              ${m.status === 'superseded' ? '<span class="status-badge superseded">superseded</span>' : ''}
+              ${m.is_private ? '<span class="priv-badge">🔒</span>' : ''}
+            </div>
+            <div class="related-title">${escapeHtml(m.title)}</div>
+            <div class="related-top"><span>${formatDate(m.ts)}</span><span>Open →</span></div>
+          </button>
+        `).join('')}
+      </div>
+    </section>
+  ` : '';
 
   el.galleryDetailBody.innerHTML = `
-    <div class="stage-media-box" id="stage-media-box">${initialStageHtml}</div>
+    ${activeItem ? `<div class="stage-media-box" id="stage-media-box">${initialStageHtml}</div>` : ''}
 
     ${visualMedia.length > 1 ? `
       <div class="media-strip">
         ${visualMedia.map((m, idx) => `
           <button class="media-strip-item${idx === state.assets.activeMediaIdx ? ' active' : ''}" data-midx="${idx}" type="button">
-            <span>${m.role === 'video' ? '🎬' : '🖼️'}</span>
-            <span>${escapeHtml(m.label || (m.role === 'video' ? 'Video' : `Media ${idx + 1}`))}</span>
+            <span>${kindIcon(m.kind || (m.role === 'video' ? 'video' : 'image'))}</span>
+            <span>${escapeHtml(m.label || String(m.rel_path || '').split('/').pop() || `Media ${idx + 1}`)}</span>
           </button>
         `).join('')}
       </div>
@@ -570,7 +1076,7 @@ async function renderAssetDetail(entry) {
     <div id="audio-cards-wrap">
       ${audioMedia.map((a, idx) => `
         <div class="audio-card" data-audio-idx="${idx}">
-          <span>🎵 <strong>${escapeHtml(a.label || 'Audio')}</strong></span>
+          <span>🎵 <strong>${escapeHtml(a.label || String(a.rel_path || '').split('/').pop() || 'Audio')}</strong></span>
           <span class="meta-loading">Loading audio…</span>
         </div>
       `).join('')}
@@ -578,13 +1084,19 @@ async function renderAssetDetail(entry) {
 
     <div class="doc-hero ${isPriv ? 'theme-private' : 'theme-accent'}">
       <div class="hero-eyebrow">
-        <span class="pill ${isPriv ? 'pill-private' : 'pill-accent'}">${isPriv ? '🔒 ' : ''}${escapeHtml(entry.collection)}</span>
+        <span class="card-badges-inline">
+          <span class="pill ${isPriv ? 'pill-private' : 'pill-accent'}">${isPriv ? '🔒 ' : ''}${escapeHtml(entry.collection)}</span>
+          ${kindBadgeHtml(entryKind)}
+        </span>
         <span>${formatDate(entry.ts)}</span>
       </div>
       <h1 class="hero-title">${escapeHtml(entry.title)}</h1>
-      <div class="hero-meta-row">
-        ${(entry.tags || []).map((t) => `<span class="facet-chip">#${escapeHtml(t)}</span>`).join('')}
-      </div>
+      ${assetTags.length ? `
+        <div class="hero-meta-row">
+          ${assetTags.map((t) => `<button class="facet-chip${state.assets.tag === t ? ' active' : ''}" data-asset-detail-tag="${escapeHtml(t)}" type="button">#${escapeHtml(t)}</button>`).join('')}
+          ${assetTags.length === 1 ? `<button class="facet-chip cross-btn" data-cross-mem-tag="${escapeHtml(assetTags[0])}" type="button">→ Memory</button>` : ''}
+        </div>
+      ` : ''}
     </div>
 
     ${(canCtx || canMsg) ? `
@@ -596,7 +1108,9 @@ async function renderAssetDetail(entry) {
 
     ${entry.description ? `<div class="meta-box"><div class="meta-box-label">Description</div><div class="prose">${renderMarkdown(entry.description)}</div></div>` : ''}
 
-    <div class="doc-footer">uid: ${escapeHtml(entry.uid)} · file: ${escapeHtml(activeItem?.rel_path || '')}</div>
+    ${linkedMemoriesHtml}
+
+    <div class="doc-footer">uid: ${escapeHtml(entry.uid)} · kind: ${escapeHtml(entryKind)} · file: ${escapeHtml(activeItem?.rel_path || audioMedia[0]?.rel_path || '')}</div>
   `;
 
   el.galleryDetailBody.querySelectorAll('.media-strip-item').forEach((btn) => {
@@ -606,31 +1120,108 @@ async function renderAssetDetail(entry) {
     });
   });
 
+  el.galleryDetailBody.querySelectorAll('[data-asset-detail-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.assets.tag = btn.dataset.assetDetailTag;
+      closeAssetDetail();
+      fetchAssetList();
+    });
+  });
+
+  el.galleryDetailBody.querySelectorAll('[data-cross-mem-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => crossFilterTagToMemory(btn.dataset.crossMemTag));
+  });
+
+  el.galleryDetailBody.querySelectorAll('[data-jump-mem]').forEach((btn) => {
+    btn.addEventListener('click', () => jumpToMemory(btn.dataset.jumpMem));
+  });
+
   document.getElementById('btn-cite-asset')?.addEventListener('click', async () => {
-    const text = `[Agent Vault Asset · ${entry.collection} · ${entry.uid} · ${entry.ts}]\nTitle: ${entry.title}\n${entry.description || ''}`;
+    const tagsLine = assetTags.length ? `\nTags: ${assetTags.join(', ')}` : '';
+    const text = `[Agent Vault Asset · ${entry.collection} · ${entryKind} · ${entry.uid} · ${entry.ts}]${tagsLine}\nTitle: ${entry.title}\n${entry.description || ''}`;
     await app.updateModelContext({ content: [{ type: 'text', text }] });
     showToast('Asset attached to your next message');
   });
 
   document.getElementById('btn-ask-asset')?.addEventListener('click', async () => {
-    const msg = `Let's look at Agent Vault asset "${entry.title}" (collection ${entry.collection}, uid ${entry.uid}).`;
+    const msg = `Let's look at Agent Vault asset "${entry.title}" (collection ${entry.collection}, kind ${entryKind}, uid ${entry.uid}).`;
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: msg }] });
     showToast('Sent to chat');
   });
 
   if (activeItem) {
-    try {
-      const mData = await fetchFullMedia(activeItem.descriptor, activeItem.role);
-      const box = document.getElementById('stage-media-box');
-      if (box && mData && state.assets.selectedUid === entry.uid) {
-        if (mData.kind === 'video') {
-          box.innerHTML = `<video src="${escapeHtml(mData.url)}" ${mData.poster ? `poster="${mData.poster}"` : ''} controls playsinline preload="metadata"></video>`;
-        } else if (mData.data_uri) {
-          box.innerHTML = `<img src="${mData.data_uri}" alt="${escapeHtml(activeItem.label || entry.title)}" />`;
+    const itemKind = activeItem.kind || entryKind;
+    const isTextLike = Boolean(activeItem.previewable_text || itemKind === 'code');
+    const isRasterVisual = !activeItem.is_active_type && (itemKind === 'image' || itemKind === 'video');
+
+    if (isTextLike) {
+      try {
+        const [preview, mData] = await Promise.all([
+          fetchTextPreview(activeItem),
+          fetchFullMedia(activeItem.descriptor, activeItem.role).catch(() => null),
+        ]);
+        const box = document.getElementById('stage-media-box');
+        if (!box || state.assets.selectedUid !== entry.uid) return;
+        if (preview?.ok) {
+          box.classList.add('is-preview');
+          const dlUrl = mData?.url || '';
+          const sizeStr = formatBytes(preview.size_bytes);
+          box.innerHTML = `
+            <div class="code-preview-header">
+              <div class="code-preview-meta">
+                <span>${kindIcon(itemKind)}</span>
+                <strong>${escapeHtml(preview.filename || activeItem.rel_path)}</strong>
+                <span class="pill">${escapeHtml(preview.language || 'text')}</span>
+                ${sizeStr ? `<span>${escapeHtml(sizeStr)}</span>` : ''}
+                ${preview.is_active_type ? '<span class="active-type-badge">Escaped text preview (safe mode)</span>' : ''}
+              </div>
+              <div class="code-preview-actions">
+                <button class="action-btn" id="btn-copy-preview" type="button">📋 Copy</button>
+                ${dlUrl ? `<a class="action-btn safe-download-link" href="${escapeHtml(dlUrl)}" download="${escapeHtml(preview.filename || 'file')}" rel="noopener noreferrer">⬇ Download</a>` : ''}
+              </div>
+            </div>
+            <pre class="code-preview-body"><code>${escapeHtml(preview.text)}</code></pre>
+            ${preview.truncated ? `<div class="code-preview-footer">Preview truncated at ${escapeHtml(formatBytes(preview.bytes_read))} of ${escapeHtml(sizeStr)}. Download the file for full contents.</div>` : ''}
+          `;
+          box.querySelector('#btn-copy-preview')?.addEventListener('click', () => copyTextFallback(preview.text));
+        } else {
+          renderFileMetaCard(box, entry, activeItem, mData, preview?.error || '');
+        }
+      } catch (err) {
+        const box = document.getElementById('stage-media-box');
+        if (box && state.assets.selectedUid === entry.uid) {
+          renderFileMetaCard(box, entry, activeItem, null, `Preview unavailable: ${err?.message || err}`);
         }
       }
-    } catch {
-      // keep preview thumb
+    } else if (isRasterVisual) {
+      try {
+        const mData = await fetchFullMedia(activeItem.descriptor, activeItem.role);
+        const box = document.getElementById('stage-media-box');
+        if (box && mData && state.assets.selectedUid === entry.uid) {
+          if (mData.kind === 'video') {
+            box.innerHTML = `<video src="${escapeHtml(mData.url)}" ${mData.poster ? `poster="${mData.poster}"` : ''} controls playsinline preload="metadata"></video>`;
+          } else if (mData.data_uri) {
+            box.innerHTML = `<img src="${mData.data_uri}" alt="${escapeHtml(activeItem.label || entry.title)}" />`;
+          } else {
+            renderFileMetaCard(box, entry, activeItem, mData);
+          }
+        }
+      } catch {
+        // keep preview thumb
+      }
+    } else {
+      try {
+        const mData = await fetchFullMedia(activeItem.descriptor, activeItem.role);
+        const box = document.getElementById('stage-media-box');
+        if (box && state.assets.selectedUid === entry.uid) {
+          renderFileMetaCard(box, entry, activeItem, mData);
+        }
+      } catch (err) {
+        const box = document.getElementById('stage-media-box');
+        if (box && state.assets.selectedUid === entry.uid) {
+          renderFileMetaCard(box, entry, activeItem, null, `Download unavailable: ${err?.message || err}`);
+        }
+      }
     }
   }
 
@@ -641,7 +1232,7 @@ async function renderAssetDetail(entry) {
       const card = el.galleryDetailBody.querySelector(`[data-audio-idx="${idx}"]`);
       if (card && aData && state.assets.selectedUid === entry.uid) {
         const src = aData.data_uri || aData.url;
-        card.innerHTML = `<span>🎵 <strong>${escapeHtml(a.label || 'Audio')}</strong></span><audio src="${escapeHtml(src)}" controls preload="metadata"></audio>`;
+        card.innerHTML = `<span>🎵 <strong>${escapeHtml(a.label || String(a.rel_path || '').split('/').pop() || 'Audio')}</strong></span><audio src="${escapeHtml(src)}" controls preload="metadata"></audio>`;
       }
     } catch {
       // ignore
@@ -659,12 +1250,19 @@ async function fetchAssetList() {
   if (!configured) { renderUnconfiguredNotice(configError); return; }
   const res = await app.callServerTool({
     name: 'agent_vault_asset_list',
-    arguments: { collection: state.assets.collection, query: state.assets.query },
+    arguments: {
+      collection: state.assets.collection,
+      kind: state.assets.kind,
+      tag: state.assets.tag,
+      query: state.assets.query,
+    },
   });
   const data = res?.structuredContent;
   if (!data) return;
   state.assets.items = data.entries || [];
+  state.assets.totalAvailable = data.total ?? state.assets.items.length;
   state.assets.collections = data.collections || [];
+  state.assets.kinds = data.kinds || [];
   state.assets.degraded = data.degraded || null;
   renderAssetFilters();
   renderAssetGrid();
@@ -1226,25 +1824,40 @@ async function hydrateFromPayload(data) {
 
   if (data.memory) {
     state.memory.items = data.memory.memories || [];
+    state.memory.totalAvailable = data.memory.total_available ?? data.memory.total ?? state.memory.items.length;
     state.memory.scopes = data.memory.scopes || [];
+    state.memory.topTags = data.memory.top_tags || [];
   }
   if (data.assets) {
     state.assets.items = data.assets.entries || [];
+    state.assets.totalAvailable = data.assets.total ?? state.assets.items.length;
     state.assets.collections = data.assets.collections || [];
+    state.assets.kinds = data.assets.kinds || [];
   }
+  const targetTab = targetTabFrom(data.tab);
   if (data.collection) state.assets.collection = data.collection;
-
-  const targetTab = ['memory', 'assets'].includes(data.tab) ? data.tab : activeTab;
+  if (data.kind) state.assets.kind = data.kind;
+  if (data.tag) state[targetTab].tag = data.tag;
   if (data.query) state[targetTab].query = data.query;
   if (data.uid) state[targetTab].selectedUid = data.uid;
   await switchTab(targetTab);
   if (configured && configError) showToast(configError);
 }
 
+function targetTabFrom(tab) {
+  return ['memory', 'assets'].includes(tab) ? tab : activeTab;
+}
+
 async function bootstrap() {
   const res = await app.callServerTool({
     name: 'agent_vault_bootstrap',
-    arguments: { tab: activeTab, collection: state.assets.collection },
+    arguments: {
+      tab: activeTab,
+      collection: state.assets.collection,
+      kind: state.assets.kind,
+      tag: state[activeTab].tag || '',
+      include_superseded: state.memory.includeHistory,
+    },
   });
   if (res?.structuredContent) await hydrateFromPayload(res.structuredContent);
 }
@@ -1269,6 +1882,11 @@ el.searchInput.addEventListener('input', () => {
 });
 
 el.memScope.addEventListener('change', () => { state.memory.scope = el.memScope.value; fetchMemoryList(true); });
+el.btnMemIncludeHistory?.addEventListener('click', () => {
+  state.memory.includeHistory = !state.memory.includeHistory;
+  syncFilterVisibility();
+  fetchMemoryList(true);
+});
 el.btnMemHidePrivate?.addEventListener('click', () => {
   state.memory.hidePrivate = !state.memory.hidePrivate;
   syncFilterVisibility();
