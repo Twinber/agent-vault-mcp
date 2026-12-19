@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     kind        TEXT NOT NULL DEFAULT 'other',
     title       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
-    owner_id    TEXT NOT NULL DEFAULT 'legacy',
+    owner_id    TEXT NOT NULL DEFAULT 'default',
     visibility  TEXT NOT NULL DEFAULT 'private',
     ts          TEXT NOT NULL,
     created_at  TEXT NOT NULL
@@ -140,7 +140,7 @@ class AssetStore:
         if "kind" not in cols:
             con.execute("ALTER TABLE asset_entry ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'")
         if "owner_id" not in cols:
-            con.execute("ALTER TABLE asset_entry ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+            con.execute("ALTER TABLE asset_entry ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'default'")
         if "visibility" not in cols:
             con.execute("ALTER TABLE asset_entry ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_kind ON asset_entry(kind)")

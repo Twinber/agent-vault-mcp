@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS memory (
     status            TEXT NOT NULL DEFAULT 'active',
     supersedes_uid    TEXT,
     superseded_by_uid TEXT,
-    owner_id          TEXT NOT NULL DEFAULT 'legacy',
+    owner_id          TEXT NOT NULL DEFAULT 'default',
     visibility        TEXT NOT NULL DEFAULT 'private',
     UNIQUE (owner_id, sha256)
 );
@@ -70,7 +70,7 @@ ALTER TABLE memory ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS supersedes_uid TEXT;
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS superseded_by_uid TEXT;
-ALTER TABLE memory ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'default';
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
 
 CREATE INDEX IF NOT EXISTS idx_pg_memory_ts ON memory(ts DESC, id DESC);
@@ -172,7 +172,7 @@ class PostgresMemoryStore:
             con.commit()
 
     def _migrate_sha256_unique(self, con: psycopg.Connection[dict[str, Any]]) -> None:
-        """Drop legacy single-column UNIQUE(sha256) constraint/index and ensure composite (owner_id, sha256)."""
+        """Drop single-column UNIQUE(sha256) constraint/index and ensure composite (owner_id, sha256)."""
         constraints = con.execute(
             """
             SELECT c.conname,

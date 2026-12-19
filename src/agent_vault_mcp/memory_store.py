@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS memory (
     status            TEXT NOT NULL DEFAULT 'active',
     supersedes_uid    TEXT,
     superseded_by_uid TEXT,
-    owner_id          TEXT NOT NULL DEFAULT 'legacy',
+    owner_id          TEXT NOT NULL DEFAULT 'default',
     visibility        TEXT NOT NULL DEFAULT 'private',
     created_at        TEXT NOT NULL,
     UNIQUE (owner_id, sha256)
@@ -236,7 +236,7 @@ class MemoryStore:
         if "superseded_by_uid" not in cols:
             con.execute("ALTER TABLE memory ADD COLUMN superseded_by_uid TEXT")
         if "owner_id" not in cols:
-            con.execute("ALTER TABLE memory ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+            con.execute("ALTER TABLE memory ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'default'")
         if "visibility" not in cols:
             con.execute("ALTER TABLE memory ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
         con.execute("CREATE INDEX IF NOT EXISTS idx_memory_status ON memory(status)")
@@ -246,7 +246,7 @@ class MemoryStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_owner_sha256 ON memory(owner_id, sha256)"
         )
 
-    def _has_legacy_single_sha256_unique(self, con: sqlite3.Connection) -> bool:
+    def _has_single_sha256_unique(self, con: sqlite3.Connection) -> bool:
         idx_rows = con.execute("PRAGMA index_list(memory)").fetchall()
         for idx in idx_rows:
             if not idx["unique"]:
@@ -259,13 +259,13 @@ class MemoryStore:
         return False
 
     def _maybe_rebuild_sha256_unique(self) -> None:
-        """Rebuild SQLite memory table if a legacy single-column UNIQUE(sha256) index exists."""
+        """Rebuild SQLite memory table if a single-column UNIQUE(sha256) index exists."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         con.row_factory = sqlite3.Row
         try:
             con.execute("PRAGMA busy_timeout=5000")
-            if not self._has_legacy_single_sha256_unique(con):
+            if not self._has_single_sha256_unique(con):
                 return
             con.execute("PRAGMA foreign_keys=OFF")
             con.execute("BEGIN IMMEDIATE")
@@ -289,7 +289,7 @@ class MemoryStore:
                         status            TEXT NOT NULL DEFAULT 'active',
                         supersedes_uid    TEXT,
                         superseded_by_uid TEXT,
-                        owner_id          TEXT NOT NULL DEFAULT 'legacy',
+                        owner_id          TEXT NOT NULL DEFAULT 'default',
                         visibility        TEXT NOT NULL DEFAULT 'private',
                         created_at        TEXT NOT NULL,
                         UNIQUE (owner_id, sha256)

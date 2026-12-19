@@ -18,7 +18,7 @@ GRANT_PERMISSION_SET: frozenset[str] = frozenset(GRANT_PERMISSIONS)
 RESOURCE_TYPES: tuple[str, ...] = ("memory", "asset")
 RESOURCE_TYPE_SET: frozenset[str] = frozenset(RESOURCE_TYPES)
 
-DEFAULT_OWNER_ID: str = "legacy"
+DEFAULT_OWNER_ID: str = "default"
 
 _ACTIVE_AUTH: ContextVar[AuthContext | None] = ContextVar("agent_vault_active_auth", default=None)
 
@@ -135,7 +135,7 @@ def is_admin_context(auth_ctx: AuthContext | None) -> bool:
     """Return True when the active AuthContext has full cross-tenant admin visibility."""
     if auth_ctx is None:
         return True
-    return bool(auth_ctx.is_legacy or auth_ctx.role == "admin" or "admin" in auth_ctx.scopes)
+    return bool(auth_ctx.role == "admin" or "admin" in auth_ctx.scopes)
 
 
 def get_active_auth() -> AuthContext | None:

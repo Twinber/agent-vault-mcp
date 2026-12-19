@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     title           TEXT NOT NULL,
     description     TEXT NOT NULL DEFAULT '',
     tags_text       TEXT NOT NULL DEFAULT '',
-    owner_id        TEXT NOT NULL DEFAULT 'legacy',
+    owner_id        TEXT NOT NULL DEFAULT 'default',
     visibility      TEXT NOT NULL DEFAULT 'private',
     ts              TEXT NOT NULL,
     created_at      TEXT NOT NULL,
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS asset_entry (
 
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'other';
-ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'default';
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
 
 CREATE INDEX IF NOT EXISTS idx_pg_asset_collection ON asset_entry(collection);

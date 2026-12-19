@@ -233,7 +233,7 @@ def _cmd_backfill_asset_origins(args: argparse.Namespace) -> int:
             memory,
             entry,
             entry.get("description", ""),
-            owner_id=str(entry.get("owner_id") or "legacy"),
+            owner_id=str(entry.get("owner_id") or "default"),
             visibility=str(entry.get("visibility") or "private"),
         )
         if mem.get("created", True):
@@ -372,14 +372,14 @@ def _cmd_token_pair(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_migrate_owner(args: argparse.Namespace) -> int:
+def _cmd_transfer_owner(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, assets, backend = build_stores(settings)
     auth = build_auth_store(settings)
     target = auth.get_principal_by_slug(args.to) or auth.get_principal_by_id(args.to)
     if target is None:
         raise ValueError(f"Target principal not found: {args.to}")
-    from_owner = str(args.from_owner or "legacy").strip() or "legacy"
+    from_owner = str(args.from_owner or "default").strip() or "default"
     mem_res = memory.reassign_owner(from_owner, str(target["id"]), dry_run=args.dry_run)
     ast_res = assets.reassign_owner(from_owner, str(target["id"]), dry_run=args.dry_run)
     payload = {
@@ -554,23 +554,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_token_pair.set_defaults(func=_cmd_token_pair)
 
-    p_mig_owner = sub.add_parser(
-        "migrate-owner",
-        help="Transfer memories and assets from an existing owner_id (default: legacy) to a principal",
+    p_transfer_owner = sub.add_parser(
+        "transfer-owner",
+        help="Transfer memories and assets from an existing owner_id (default: default) to a principal",
     )
-    p_mig_owner.add_argument("--to", required=True, help="Target principal slug or ID")
-    p_mig_owner.add_argument(
+    p_transfer_owner.add_argument("--to", required=True, help="Target principal slug or ID")
+    p_transfer_owner.add_argument(
         "--from",
         dest="from_owner",
-        default="legacy",
-        help="Source owner_id (default: legacy)",
+        default="default",
+        help="Source owner_id (default: default)",
     )
-    p_mig_owner.add_argument(
+    p_transfer_owner.add_argument(
         "--dry-run",
         action="store_true",
         help="Report matched rows and any conflicts without modifying data",
     )
-    p_mig_owner.set_defaults(func=_cmd_migrate_owner)
+    p_transfer_owner.set_defaults(func=_cmd_transfer_owner)
 
     p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)

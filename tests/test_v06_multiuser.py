@@ -170,19 +170,17 @@ def _start_server(
     tmp_path: Path,
     *,
     database_url: str = "",
-    legacy_token: str = "legacy-master-token-v06",
-    allow_legacy_token: bool = True,
+    admin_token: str = "static-admin-token-v06",
 ) -> tuple[str, Any, uvicorn.Server, threading.Thread]:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     settings = Settings(
-        token=legacy_token,
+        token=admin_token,
         data_dir=tmp_path,
         public_url=base_url,
         allowed_hosts=["127.0.0.1:*", "localhost:*"],
         database_url=database_url,
         embedding_provider="none",
-        allow_legacy_token=allow_legacy_token,
     )
     app = server_mod.build_app(settings)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -211,7 +209,7 @@ def _stop_server(server: uvicorn.Server, thread: threading.Thread) -> None:
 def test_multiuser_helpers() -> None:
     assert VISIBILITIES == ("private", "shared", "public")
     assert GRANT_PERMISSIONS == ("read", "write")
-    assert DEFAULT_OWNER_ID == "legacy"
+    assert DEFAULT_OWNER_ID == "default"
 
     assert normalize_visibility("PUBLIC") == "public"
     assert normalize_visibility(None) == "private"
@@ -310,7 +308,7 @@ def test_sqlite_legacy_migration_rebuilds_sha256_unique(tmp_path: Path) -> None:
 
     store = MemoryStore(db_path)
     legacy = store.get("leg0000001")
-    assert legacy["owner_id"] == "legacy"
+    assert legacy["owner_id"] == "default"
     assert legacy["visibility"] == "private"
     assert store.search("Legacy")["count"] == 1
     assert store.stats()["links"] == 1
@@ -367,7 +365,7 @@ def test_postgres_legacy_migration_drops_single_sha256_unique() -> None:
 
         store = PostgresMemoryStore(database_url=schema_url, embedding_dim=8)
         row = store.get("pgleg00001")
-        assert row["owner_id"] == "legacy"
+        assert row["owner_id"] == "default"
         assert row["visibility"] == "private"
 
         a = store.append("Legacy PG", "Body PG", scope="note", owner_id="alice")
@@ -495,8 +493,8 @@ def test_e2e_http_multiuser_and_remote_cli(
             con.execute(f'CREATE SCHEMA "{schema}"')
         db_url = _schema_url(TEST_DB_URL, schema)
 
-    legacy_token = "legacy-master-token-e2e"
-    base_url, app, server, thread = _start_server(tmp_path / "srv", database_url=db_url, legacy_token=legacy_token)
+    admin_token = "static-admin-token-e2e"
+    base_url, app, server, thread = _start_server(tmp_path / "srv", database_url=db_url, admin_token=admin_token)
     try:
         auth = app.state.auth_store
         auth.create_principal("alice", display_name="Alice")
@@ -508,7 +506,7 @@ def test_e2e_http_multiuser_and_remote_cli(
         with httpx.Client(base_url=base_url, timeout=15.0) as client:
             alice_h = _init_mcp_session(client, alice_tok)
             bob_h = _init_mcp_session(client, bob_tok)
-            leg_h = _init_mcp_session(client, legacy_token)
+            leg_h = _init_mcp_session(client, admin_token)
 
             err, a_priv = _mcp_tool(
                 client, alice_h, "memory_append",
@@ -707,13 +705,13 @@ def test_e2e_http_multiuser_and_remote_cli(
 
 
 @pytest.mark.parametrize("backend_kind", ["sqlite", "postgres"])
-def test_v04_to_v06_zero_data_loss_and_migrate_owner(
+def test_v04_to_v06_zero_data_loss_and_transfer_owner(
     backend_kind: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Seed an authentic v0.4.0 schema, upgrade to v0.6.0, verify zero data loss, dry-run & live migrate-owner."""
+    """Seed an authentic v0.4.0 schema, upgrade to v0.6.0, verify zero data loss, dry-run & live transfer-owner."""
     d1 = hashlib.sha256(b"note\nOrigin Memory\nOriginal episodic record").hexdigest()
     d2 = hashlib.sha256(b"note\nSuperseded Memory\nEarlier version text").hexdigest()
     d3 = hashlib.sha256(b"note\nRevised Memory\nCurrent version text").hexdigest()
@@ -1025,11 +1023,11 @@ def test_v04_to_v06_zero_data_loss_and_migrate_owner(
         owner = auth.create_principal("primary", display_name="Primary Owner", role="agent")
         other = auth.create_principal("guest", display_name="Guest User", role="agent")
 
-        # 1. Immediately after v0.6.0 migration, all rows exist under owner_id='legacy' with links/tags/assets intact.
+        # 1. Immediately after v0.6.0 migration, all rows exist under owner_id='default' with links/tags/assets intact.
         admin_idx = mem.index(is_admin=True)
         assert {e["uid"] for e in admin_idx["entries"]} == {"v04mem0001", "v04mem0003"}
         m1 = mem.get("v04mem0001", is_admin=True)
-        assert m1["owner_id"] == "legacy"
+        assert m1["owner_id"] == "default"
         assert m1["tags"] == ["milestone"]
         assert any(a["asset_uid"] == "v04ast0001" for a in m1.get("asset_links", []))
         m3 = mem.get("v04mem0003", is_admin=True)
@@ -1039,27 +1037,27 @@ def test_v04_to_v06_zero_data_loss_and_migrate_owner(
         rel = mem.related("v04mem0001", is_admin=True)
         assert any(r["uid"] == "v04mem0003" for r in rel["related"])
         a1 = ast.get("v04ast0001", is_admin=True)
-        assert a1["owner_id"] == "legacy"
+        assert a1["owner_id"] == "default"
         assert a1["tags"] == ["archive"]
         assert a1["media"][0]["sha256"] == asset_sha
 
-        # Non-admin principals cannot read legacy private rows prior to migration.
+        # Non-admin principals cannot read default private rows prior to transfer.
         assert mem.index(principal_id=owner["id"])["total"] == 0
         assert ast.list_entries(principal_id=owner["id"])["total"] == 0
 
-        # 2. Dry-run migrate-owner reports exact counts without mutating any row.
-        assert cli_mod.main(["migrate-owner", "--to", "primary", "--dry-run"]) == 0
+        # 2. Dry-run transfer-owner reports exact counts without mutating any row.
+        assert cli_mod.main(["transfer-owner", "--to", "primary", "--dry-run"]) == 0
         dry_out = json.loads(capsys.readouterr().out)
         assert dry_out["dry_run"] is True
-        assert dry_out["from_owner_id"] == "legacy"
+        assert dry_out["from_owner_id"] == "default"
         assert dry_out["to_principal_id"] == owner["id"]
         assert dry_out["memory"] == {"matched": 3, "updated": 0, "skipped_conflicts": 0}
         assert dry_out["assets"] == {"matched": 1, "updated": 0}
-        assert mem.get("v04mem0001", is_admin=True)["owner_id"] == "legacy"
-        assert ast.get("v04ast0001", is_admin=True)["owner_id"] == "legacy"
+        assert mem.get("v04mem0001", is_admin=True)["owner_id"] == "default"
+        assert ast.get("v04ast0001", is_admin=True)["owner_id"] == "default"
 
-        # 3. Live migrate-owner transfers all 3 memories (including superseded) and 1 asset with zero data loss.
-        assert cli_mod.main(["migrate-owner", "--to", "primary"]) == 0
+        # 3. Live transfer-owner transfers all 3 memories (including superseded) and 1 asset with zero data loss.
+        assert cli_mod.main(["transfer-owner", "--to", "primary"]) == 0
         live_out = json.loads(capsys.readouterr().out)
         assert live_out["dry_run"] is False
         assert live_out["memory"] == {"matched": 3, "updated": 3, "skipped_conflicts": 0}
@@ -1109,8 +1107,8 @@ def test_remote_cli_device_login_flow(
     """Exercise `agent-vault remote login` end-to-end against loopback RFC 8628 Device Flow."""
     import re as _re
 
-    legacy_token = "legacy-device-login-master"
-    base_url, app, server, thread = _start_server(tmp_path / "srv", legacy_token=legacy_token)
+    admin_token = "static-device-login-master"
+    base_url, app, server, thread = _start_server(tmp_path / "srv", admin_token=admin_token)
     try:
         from agent_vault_mcp.oauth import hash_password as _hash_pw
 
