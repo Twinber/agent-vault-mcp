@@ -10,20 +10,25 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
 
 ---
 
-## Key Features (v0.3.0)
+## Key Features (v0.4.0)
 
-- **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients (Meta Muse custom connectors, desktop IDEs, CLI agents) over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
-- **Resilient Hybrid Episodic Memory (`memory` + `memory_vec`)**:
+- **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients, desktop IDEs, and CLI agents over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
+- **Living Episodic Memory (Immutable Supersede Chains + Hybrid RRF)**:
   - Combines exact keyword matching (`tsvector` / FTS5 BM25) + semantic meaning (`pgvector` HNSW or `memory_vec` cosine) via RRF (`k = 60`).
+  - **Immutable versioning (`memory_supersede`)**: creates a new `active` version pointing to `supersedes_uid`, marks the previous row `superseded` (`superseded_by_uid`), inherits tags and `memory_asset` links, and keeps default reads/search/graph focused on `active` entries (`include_superseded=true` opt-in).
   - **Non-blocking writes & graceful degradation**: memories are committed before vector generation (`"embedded": false` if the endpoint is down, never losing a write), and hybrid search falls back cleanly to lexical search with a `"degraded"` notice if embeddings fail.
   - **Model-aware `reindex`**: tracks `embedding_model` per vector (`agent-vault reindex [--batch-size N] [--limit N] [--force]`) so switching models only re-embeds stale vectors.
-  - **Semantic duplicate detection**: `memory_append` checks nearest neighbors against `AGENT_VAULT_DEDUP_THRESHOLD` (`0.85` default), warning with `similar_memories` (or skipping with `on_duplicate="skip"`).
-  - **Semantic memory graph (`memory_link`)**: `agent-vault weave` and auto-weaving link related memories via kNN cosine similarity; `memory_related` traverses linked neighbors (or falls back to live kNN).
-  - **Private memory scopes**: scopes listed in `AGENT_VAULT_PRIVATE_MEMORY_SCOPES` carry `is_private=true` and are excluded whenever `exclude_private=true` is passed to reads or snapshots.
-- **Multimedia Asset Vault (`asset_entry` + `assets/`)**:
-  - Organizes images, videos, audio, and documents into named collections (`public`, `private`, `canonical`, etc.) with resilient hybrid search and model-aware `reindex`.
+  - **Semantic duplicate detection & kNN graph**: `memory_append` checks nearest active neighbors against `AGENT_VAULT_DEDUP_THRESHOLD` (`0.85` default); `agent-vault weave` and `memory_related` traverse semantic links.
+  - **Private memory scopes**: scopes listed in `AGENT_VAULT_PRIVATE_MEMORY_SCOPES` carry `is_private=true` and are excluded whenever `exclude_private=true` is passed.
+- **Unified Asset Vault & N:M `memory_asset` Links**:
+  - Classifies every file by normalized `kind` (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`) across collections with resilient hybrid search and pagination (`total`, `collections`, `kinds`, up to 100 items per page).
+  - **Origin-memory guarantee**: standalone `asset_register` and `asset_upload` automatically create and link a lightweight `scope="asset"` origin memory (`role="origin"`). Use `memory_link_asset` / `memory_unlink_asset` for additional N:M links; `memory_get` returns linked `assets` and `asset_get` returns linked `memories`.
+  - **Pure-MCP upload (`asset_upload`)**: accepts UTF-8 `content_text` or `content_base64` (bounded by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`, default `10 MiB`), alongside HTTP `POST /assets/upload` (bounded by `AGENT_VAULT_MAX_UPLOAD_BYTES`, default `50 MiB`, returning HTTP `413` if exceeded).
+  - **Safe signed asset delivery**: `GET /assets/signed/{token}` enforces `X-Content-Type-Options: nosniff` and forces `Content-Disposition: attachment` for active types (`.html`, `.htm`, `.svg`, `.js`, `.mjs`, `.xml`, `.xhtml`).
   - **Hard privacy boundary**: collections listed in `AGENT_VAULT_PRIVATE_COLLECTIONS` are blocked when generating `public_only=True` export links.
-  - **Expiring HMAC-SHA256 signed URLs** (`GET /assets/signed/{token}`) and authenticated multipart uploads (`POST /assets/upload`).
+- **Controlled Taxonomy (`scope` & Shared Guided `tags`)**:
+  - Configurable `AGENT_VAULT_ALLOWED_SCOPES` and `AGENT_VAULT_SCOPE_POLICY` (`guided` default for backward compatibility, `strict` injects JSON Schema `enum` and rejects unknown scopes).
+  - Shared normalized kebab-case tag vocabulary (`tag_vocab` + `memory_tag` + `asset_tag`) governed by `AGENT_VAULT_TAG_POLICY` (`guided` | `strict`) and `AGENT_VAULT_MAX_TAGS` (default `8`), with alias rewriting and similarity suggestions.
 
 ---
 
@@ -36,6 +41,8 @@ cp .env.example .env
 docker compose up -d --build
 curl -s http://127.0.0.1:8765/healthz
 ```
+
+For Kustomize-based Kubernetes deployments (`k3s` on VPS or future `GKE`), see `deploy/k8s/` and [plan/DEPLOYMENT.md](plan/DEPLOYMENT.md).
 
 ## Quickstart (Local SQLite + Optional Ollama `bge-m3` or Model2Vec)
 
@@ -55,37 +62,42 @@ uv run agent-vault serve
 
 ## Deployment Options (Public HTTPS vs VPN Mesh)
 
-1. **Public HTTPS reverse proxy** (required for mobile/SaaS clients like Meta Muse): expose `/mcp` behind TLS (`https://mcp.example.com/mcp`) via Traefik, Caddy, or Nginx with valid certificates and no redirects on authenticated requests.
+1. **Public HTTPS reverse proxy** (required for mobile/SaaS clients): expose `/mcp` behind TLS (`https://mcp.example.com/mcp`) via Traefik, Caddy, or Nginx with valid certificates and no redirects on authenticated requests.
 2. **VPN-only mesh** (recommended when every client lives inside Tailscale/WireGuard): set `AGENT_VAULT_HOST=<your-tailscale-or-wireguard-ip>` so the server binds exclusively to the private mesh interface instead of `0.0.0.0`.
 
 ---
 
-## MCP Tool Reference (12 Tools)
+## MCP Tool Reference (17 Tools)
 
-### Memory Tools (Read vs Write)
+### Memory & Relation Tools
 
 | Tool | Mode | Description |
 |---|---|---|
-| `memory_index(limit=30, offset=0, scope=None, exclude_private=False)` | Read | Fast low-token index: total count, scope counts, and `uid \| ts \| scope \| title` list without bodies. |
-| `memory_digest(budget=400, exclude_private=False)` | Read | Compact startup pulse: 1 random older entry + up to 3 recent entries. |
-| `memory_search(query, limit=8, mode="relevant", scope=None, exclude_private=False)` | Read | Hybrid search (`relevant`/`hybrid` via RRF, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
-| `memory_get(uid)` | Read | Retrieve full entry content by `uid` or unique prefix. |
-| `memory_around(uid, window=2)` | Read | Retrieve chronological entries surrounding a target memory. |
-| `memory_related(uid, limit=5, min_similarity=0.35, exclude_private=False)` | Read | Retrieve semantically linked memories from `memory_link` (or live kNN fallback). |
-| `memory_append(title, body, scope="note", ts=None, idempotency_key=None, on_duplicate="warn", dedup_threshold=None)` | Write | Append a memory idempotently (`SHA-256`, `idempotency_key`, and semantic dedup check), commit safely before embedding, and auto-weave kNN links. |
+| `memory_index(limit=30, offset=0, scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Fast low-token index: total count, scope counts, `top_tags`, and `uid \| ts \| scope \| status \| tags \| title` list without bodies. |
+| `memory_digest(budget=400, exclude_private=False)` | Read | Compact startup pulse: 1 random older active entry + up to 3 recent active entries. |
+| `memory_search(query, limit=8, mode="relevant", scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Hybrid search (`relevant`/`hybrid` via RRF, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
+| `memory_get(uid)` | Read | Retrieve full entry content, version chain (`status`, `supersedes_uid`, `superseded_by_uid`), `tags`, and linked `assets`. |
+| `memory_around(uid, window=2, include_superseded=False)` | Read | Retrieve chronological entries surrounding a target memory. |
+| `memory_related(uid, limit=5, min_similarity=0.35, exclude_private=False, include_superseded=False)` | Read | Retrieve semantically linked memories from `memory_link` (or live kNN fallback). |
+| `memory_append(title, body, scope="note", ts=None, idempotency_key=None, on_duplicate="warn", dedup_threshold=None, tags=None)` | Write | Append a memory idempotently with scope/tag normalization, semantic dedup check, non-blocking embedding, and auto-weaving. |
+| `memory_supersede(target_uid, title=None, body=None, scope=None, ts=None, tags=None, attach_asset_uids=None, detach_asset_uids=None, replace_assets=False)` | Write | Create a new `active` version superseding `target_uid` while preserving history, tags, and `memory_asset` links. |
+| `memory_link_asset(memory_uid, asset_uid, role="attachment")` | Write | Link an existing memory and asset (`origin` \| `attachment` \| `reference`). |
+| `memory_unlink_asset(memory_uid, asset_uid)` | Write | Remove a `memory_asset` relation. |
+| `vault_tags(status=None, limit=50)` | Read | List governed shared tags (`canonical`, `alias`, `proposed`) and usage counts. |
 
 ### Asset Tools & HTTP Endpoints
 
 | Tool / Endpoint | Mode | Description |
 |---|---|---|
-| `asset_list(collection=None, tag=None, limit=20, offset=0)` | Read | List cataloged asset entries. |
-| `asset_search(query, collection=None, limit=10)` | Read | Hybrid FTS + vector RRF search over asset titles, tags, and descriptions. |
-| `asset_get(uid)` | Read | Full entry metadata, tags, and `media_id` descriptors. |
+| `asset_list(collection=None, tag=None, kind=None, limit=20, offset=0)` | Read | Paginated asset list (`limit<=100`) returning filtered `total`, `collections`, `kinds`, and entries. |
+| `asset_search(query, collection=None, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search over assets with optional `collection`, `kind`, and `tag` filters. |
+| `asset_get(uid)` | Read | Full entry metadata, `kind`, `tags`, `media_id` descriptors, and linked `memories`. |
 | `asset_signed_url(media_id, public_only=False, ttl_seconds=None)` | Read | Generate an expiring HMAC-SHA256 download URL. |
-| `asset_register(title, collection, media_items, description="", tags=None, ts=None)` | Write | Register files already uploaded/present in `assets/` with non-blocking embedding. |
-| `POST /assets/upload` | Write (HTTP) | Multipart upload (`file`, `collection`) protected by Bearer token. |
-| `GET /assets/signed/{token}` | Read (HTTP) | Serves file bytes after verifying HMAC signature and expiration. |
-| `GET /healthz` | Read (HTTP) | Unauthenticated DB & embedding status probe for load balancers / Kubernetes. |
+| `asset_register(title, collection, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None)` | Write | Register files present in `assets/` and link/auto-create an origin memory. |
+| `asset_upload(filename, collection="public", title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None)` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`). |
+| `POST /assets/upload` | Write (HTTP) | Multipart upload (`file`, `collection`) protected by Bearer token and `AGENT_VAULT_MAX_UPLOAD_BYTES` (`413` if exceeded). |
+| `GET /assets/signed/{token}` | Read (HTTP) | Serves file bytes with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` for active types. |
+| `GET /healthz` | Read (HTTP) | Unauthenticated DB, embedding, and taxonomy policy probe for load balancers / Kubernetes. |
 
 ---
 
@@ -94,10 +106,21 @@ uv run agent-vault serve
 ```bash
 uv run agent-vault reindex --batch-size 32
 uv run agent-vault weave --top-k 5 --min-similarity 0.45
+uv run agent-vault backfill-asset-origins --dry-run
+uv run agent-vault backfill-asset-origins
+uv run agent-vault tags audit
+uv run agent-vault tags merge <old-tag> <new-tag>
+uv run agent-vault tags alias <old-tag> <canonical-tag>
 uv run agent-vault migrate-sqlite-to-pg --sqlite-dir ./data/db
 uv run agent-vault backup --out ./backups --include-assets
 uv run agent-vault verify
 ```
+
+## CI/CD Workflows
+
+- **CI (`.github/workflows/ci.yml`)**: SQLite & PostgreSQL (`pgvector/pgvector:pg17`) test suites, Antigravity addon validation & stdio smoke test, `gitleaks` secret scan & agnosticism hygiene checks, and Docker build verification.
+- **Release (`.github/workflows/release.yml`)**: Multi-tag GHCR image publishing (`ghcr.io/${{ github.repository }}`) and GitHub Release creation from `CHANGELOG.md` on `v*` tags.
+- **Opt-in CD (`.github/workflows/deploy.yml`)**: Disabled by default (`DEPLOY_ENABLED == 'true'` in GitHub Environment `production`). Variable-driven targets: `k3s` (SSH or kubeconfig), `gke`, `compose`, and `webhook`, with pre-rollout backup, `/healthz` retry check, and automatic `kubectl rollout undo` on failure.
 
 ## Running Tests
 
@@ -107,7 +130,11 @@ uv run pytest -v
 
 ## Addons
 
-- **Antigravity MCP App (`addons/antigravity/agent-vault/`):** client-agnostic interactive IDE viewer (episodic memory, 3D semantic constellation graph, and multimedia asset gallery), packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and configuration.
+- **Antigravity MCP App (`addons/antigravity/agent-vault/` v0.2.0):** client-agnostic interactive IDE viewer (episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with `kind` filters, safe text/code previews & linked memories), packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and configuration.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for private vulnerability reporting and hardening defaults.
 
 ## Changelog
 

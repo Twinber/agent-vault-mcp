@@ -6,21 +6,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
 ### Added
-- **Antigravity Marketplace MCP App addon (`addons/antigravity/agent-vault/`):**
-  - Client-agnostic interactive IDE viewer (`agent-vault` v0.1.0) packaged with strict Marketplace-ready `plugin.json` and root `mcp_config.json` declaring `AGENT_VAULT_URL` and `AGENT_VAULT_TOKEN` configuration variables.
-  - **Token-Zero MCP architecture:** exposes only `agent_vault_open` to the model while keeping all 8 browsing, search, graph, and media tools `app`-only (`_meta.ui.visibility = ["app"]`).
-  - Autonomous stdlib Streamable HTTP MCP client (`mcp_server/vault_client.py`) with zero local database coupling and graceful unconfigured state handling.
-  - Prebuilt self-contained single-file UI bundle (`ui/dist/agent-vault.html`, ~571 KiB) with two tabs: **Memory** (hybrid search badges, scope filter, discreet private toggle, temporal navigation, semantic links, and pure Canvas 2D 3D Semantic Constellation) and **Assets** (dynamic collections discovered from the server, discreet blur toggle, lazy batched thumbnails, high-res image viewer, inline audio, and loopback HTTP `Range 206` video streaming).
-  - Setup, Marketplace packaging, and build guide in `addons/antigravity/agent-vault/README.md`, plus cross-link from root `README.md`.
-- Updated `.gitignore` to ignore `node_modules/` while tracking the prebuilt addon bundle (`!addons/antigravity/agent-vault/ui/dist/`).
-- Added `plan/ROADMAP.md` documenting the agreed `v0.4.0`–`v0.6.0` architecture and roadmap (memory supersede chains, unified `assets`, N:M `memory_asset` relations, pure-MCP `asset_upload`, closed `scope` enum + shared guided `tags` vocabulary, variable-driven agnostic CI/CD with pre-deploy backup, security & contributor hygiene, device-scoped auth, and multi-user isolation).
-- Added `plan/DEPLOYMENT.md` outlining the deployment architecture and variable-driven CD contract across `k3s` (VPS), `GKE` (Google Cloud, future managed option), `Docker Compose`, and `webhook` targets, plus rollback and sizing guidelines.
-- Added `plan/EXECUTION_PLAN.md` defining the autonomous multi-agent swarm execution plan, pre-flight requirements, risk mitigations, verification gates, and safe `k3s` rollout/rollback protocol.
-- Added `AGENTS.md` with repository engineering rules, agnostic open-source guidelines, dual-backend invariants, Antigravity Marketplace addon standards, and verification checklist.
+- **Living memories (immutable supersede chains)** with full SQLite and PostgreSQL + `pgvector` parity:
+  - Added `status` (`active` | `superseded`), `supersedes_uid`, and `superseded_by_uid` columns with idempotent migrations on existing databases.
+  - Added `memory_supersede` MCP tool preserving linear version chains, inheriting tags and `memory_asset` links (with optional attach/detach/replace), and keeping `memory_index`, `memory_digest`, `memory_search`, `memory_around`, `memory_related`, `weave`, and semantic dedup focused on `active` entries by default (`include_superseded=true` opt-in).
+- **Unified `assets` model & N:M `memory_asset` relations:**
+  - Added normalized `kind` classification (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`) with automatic backfill from existing `asset_media` rows.
+  - Added UID-keyed `memory_asset` table (`origin` | `attachment` | `reference`) across SQLite and PostgreSQL.
+  - Added MCP tools `memory_link_asset`, `memory_unlink_asset`, and `asset_upload` (pure-MCP UTF-8 / base64 upload with configurable `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`, default `10 MiB`).
+  - Automatic origin-memory guarantee: standalone `asset_register` and `asset_upload` create/link a lightweight `scope="asset"` origin memory (`role="origin"`).
+  - Bidirectional enrichment: `memory_get` returns linked `assets`; `asset_get` returns linked `memories`.
+  - Fixed `asset_list` pagination: raised cap from `50` to `100` and now returns filtered `total`, `count`, `limit`, `offset`, `collections`, and `kinds`.
+- **Controlled taxonomy & shared tag governance (`src/agent_vault_mcp/taxonomy.py`):**
+  - Closed `scope` policy (`AGENT_VAULT_ALLOWED_SCOPES`, `AGENT_VAULT_SCOPE_POLICY=guided|strict`) with JSON Schema `enum` injection in `strict` mode while keeping `guided` mode backward-compatible for legacy clients.
+  - Shared `tag_vocab` (`canonical` | `alias` | `proposed`) and `memory_tag` tables with kebab-case normalization, deduplication, cap (`AGENT_VAULT_MAX_TAGS`, default `8`), alias rewriting, and similarity suggestions (`AGENT_VAULT_TAG_POLICY=guided|strict`).
+  - Added `vault_tags` MCP tool, `top_tags` in `memory_index`, and CLI commands: `agent-vault backfill-asset-origins [--dry-run]`, `agent-vault tags audit`, `agent-vault tags merge <old> <new>`, and `agent-vault tags alias <old> <canonical>`.
+- **Antigravity Marketplace MCP App addon (`addons/antigravity/agent-vault/` → `v0.2.0`):**
+  - Added opt-in **History** toggle (`include_superseded`), superseded/version chain banner with previous/newer navigation, canonical `top_tags` ribbon with cross-filtering to Assets, and clickable **Linked Assets** cards in the Memory tab.
+  - Added `kind` filter ribbon, shared tag filter, escaped `<pre><code>` preview for text/code assets (`agent_vault_asset_preview_text`, app-only), safe download/metadata cards for binary documents/archives, and clickable **Linked Memories** cards in the Assets tab.
+  - Preserved strict **Token-Zero** architecture (`agent_vault_open` is the only model-visible tool; 9 tools are `app`-only) and backward compatibility with `v0.3.0` servers.
+  - Hardened `LocalMediaServer` with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` for active types / `?download=1`.
+- **Agnostic CI/CD, security, and Kustomize deployment manifests:**
+  - Added `.github/workflows/ci.yml` (`test-sqlite`, `test-postgres` with `pgvector/pgvector:pg17`, `test-addon`, `hygiene-and-secrets` with `gitleaks`, and `docker-build`), `.github/workflows/release.yml` (GHCR multi-tag publishing + GitHub Release notes from `CHANGELOG.md`), and opt-in `.github/workflows/deploy.yml` (`DEPLOY_ENABLED == 'true'`, `k3s` via SSH or kubeconfig, `gke`, `compose`, `webhook`, pre-rollout backup, `/healthz` retry loop, automatic rollback).
+  - Added `.dockerignore`, `.github/pull_request_template.md`, `SECURITY.md`, Kustomize base & overlays (`deploy/k8s/base/`, `deploy/k8s/overlays/{k3s-vps,gke}/`), and `deploy/compose/docker-compose.yml`.
+  - Added `plan/ROADMAP.md`, `plan/DEPLOYMENT.md`, `plan/EXECUTION_PLAN.md`, and `AGENTS.md`.
+- **Safe asset serving & upload bounds:**
+  - Enforced configurable upload limits on `POST /assets/upload` (`AGENT_VAULT_MAX_UPLOAD_BYTES`, default `50 MiB`, returning HTTP `413`) and MCP `asset_upload` (`AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`, default `10 MiB`).
+  - Added `X-Content-Type-Options: nosniff` on `GET /assets/signed/{token}` and forced `Content-Disposition: attachment` for active types (`.html`, `.htm`, `.svg`, `.js`, `.mjs`, `.xml`, `.xhtml`).
+
+### Changed
+- Bumped server version to `0.4.0` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`) and Antigravity addon version to `0.2.0`.
+- Updated `Dockerfile` to copy `uv.lock`, run `uv sync --no-dev --no-editable --frozen`, and set `chmod -R a+rX /app` for compatibility with both UID `10001` (`vault`) and UID `1000` Kubernetes deployments.
+- Bumped recommended `agent-vault-mcp` Kubernetes memory limits from `512Mi` to `1Gi` (`256Mi` request) in `deploy/k3s/deployment.yaml` and Kustomize manifests to prevent `OOMKilled` restarts under `model2vec`, and added backup retention pruning to the backup `CronJob`.
+- Updated `.env.example` with all `v0.4.0` taxonomy and upload-limit environment variables.
+- Extended `/healthz` to expose `scope_policy`, `tag_policy`, and `allowed_scopes`.
+- Made `migrate-sqlite-to-pg` defensively detect optional `v0.4.0` columns when migrating legacy `v0.3.0` SQLite databases.
 
 ### Fixed
-- Paginated `asset_list` fetches in the Antigravity addon to respect the server's 50-item page cap (`min(50, ...)`) so vaults with more than 50 assets load completely.
+- Paginated `asset_list` fetches in the Antigravity addon to respect page caps so vaults with more than 50 assets load completely.
+- Preserved `asset_fts` integrity during `kind` backfill migrations on SQLite by scoping `asset_au` to `AFTER UPDATE OF title, description, collection`.
 
 ## [0.3.0] - 2026-12-12
 
@@ -53,7 +79,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Twinber/agent-vault-mcp/compare/de99f31...v0.3.0
 [0.2.0]: https://github.com/Twinber/agent-vault-mcp/compare/fd25078...de99f31
 [0.1.0]: https://github.com/Twinber/agent-vault-mcp/releases/tag/v0.1.0
