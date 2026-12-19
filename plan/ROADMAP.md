@@ -189,6 +189,17 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
+### `v0.7.0` — Groups, Directory Governance & Generic OIDC / Active Directory (Entra ID)
+
+**Goal:** Govern discoverability and sharing strictly within shared groups/projects, ready for enterprise identity directories.
+
+- Add `groups` and `group_memberships` tables (with optional `external_group_id` for 1:1 mapping to external IdP groups).
+- Scope directory discovery (`vault_principals`) and sharing (`resource_grant`) to members who share at least one group/project (admins retain full visibility).
+- Support group-level grants (`group:<slug>`) so membership changes automatically propagate read/write access across resources.
+- Add generic OIDC group-claim synchronization compatible with Active Directory / Microsoft Entra ID, Okta, Keycloak, and Google Workspace.
+
+---
+
 ## Explicitly Out of Scope
 
 - **Agent-to-agent (A2A) messaging / mailboxes:** Belongs in a dedicated project/protocol rather than inside `agent-vault-mcp`, keeping the vault focused on durable memory and asset storage.

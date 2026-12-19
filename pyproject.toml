@@ -1,6 +1,6 @@
 [project]
 name = "agent-vault-mcp"
-version = "0.6.0-dev"
+version = "0.6.0"
 description = "Self-hosted Streamable HTTP MCP server providing hybrid episodic memory (PostgreSQL pgvector or SQLite FTS5) and a multimedia asset vault for AI agents."
 readme = "README.md"
 license = { text = "MIT" }

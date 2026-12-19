@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-19
 
 ### Added
 - **Multi-user isolation primitives (`src/agent_vault_mcp/multiuser.py`):**
@@ -28,10 +28,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `agent-vault transfer-owner --to <principal-slug> [--from default] [--dry-run]`.
 
 ### Changed
-- Bumped package version to `0.6.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
+- Bumped package version to `0.6.0` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
 - Updated `agent-vault migrate-sqlite-to-pg` and `backfill-asset-origins` to preserve `owner_id` and `visibility`.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-19
+
+> Shipped together with `v0.6.0`.
 
 ### Added
 - **Device-scoped auth primitives (`src/agent_vault_mcp/auth.py`):**
@@ -136,7 +138,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...v0.6.0
 [0.4.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Twinber/agent-vault-mcp/compare/de99f31...v0.3.0
 [0.2.0]: https://github.com/Twinber/agent-vault-mcp/compare/fd25078...de99f31
