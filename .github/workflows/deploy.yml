@@ -49,12 +49,13 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     if: >-
-      vars.DEPLOY_ENABLED == 'true' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Resolve image and target
         id: cfg
         env:
+          DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.image_tag }}
           WF_BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -66,6 +67,13 @@ jobs:
           SSH_HOST_SET: ${{ (secrets.DEPLOY_SSH_HOST != '' || vars.DEPLOY_SSH_HOST != '') && 'true' || 'false' }}
         run: |
           set -euo pipefail
+
+          if [ "$DEPLOY_ENABLED" != "true" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Deploy disabled (set DEPLOY_ENABLED=true in the 'production' environment to enable)."
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
           case "$DEPLOY_TARGET" in
             k3s|gke|compose|webhook) ;;
@@ -122,8 +130,9 @@ jobs:
 
       - name: Configure SSH client
         if: >-
-          (vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh') ||
-          vars.DEPLOY_TARGET == 'compose'
+          steps.cfg.outputs.enabled == 'true' &&
+          ((vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh') ||
+          vars.DEPLOY_TARGET == 'compose')
         env:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
@@ -152,7 +161,7 @@ jobs:
           echo "SSH_PORT_NUM=${SSH_PORT}" >> "$GITHUB_ENV"
 
       - name: Configure kubeconfig (k3s kubeconfig transport)
-        if: vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig'
         env:
           KUBECONFIG_DATA: ${{ secrets.KUBECONFIG_DATA }}
         run: |
@@ -167,14 +176,14 @@ jobs:
           echo "KUBECONFIG=${KCFG}" >> "$GITHUB_ENV"
 
       - name: Authenticate to Google Cloud (GKE keyless OIDC)
-        if: vars.DEPLOY_TARGET == 'gke'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'gke'
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Fetch GKE credentials
-        if: vars.DEPLOY_TARGET == 'gke'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'gke'
         uses: google-github-actions/get-gke-credentials@v2
         with:
           cluster_name: ${{ vars.GKE_CLUSTER }}
@@ -182,7 +191,7 @@ jobs:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: Rollout on k3s over SSH (with backup and auto-rollback)
-        if: vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh'
         env:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
@@ -242,8 +251,9 @@ jobs:
 
       - name: Rollout on Kubernetes via kubeconfig (k3s/gke, with backup and auto-rollback)
         if: >-
-          (vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig') ||
-          vars.DEPLOY_TARGET == 'gke'
+          steps.cfg.outputs.enabled == 'true' &&
+          ((vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig') ||
+          vars.DEPLOY_TARGET == 'gke')
         env:
           K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
           K8S_DEPLOYMENT: ${{ vars.K8S_DEPLOYMENT }}
@@ -297,7 +307,7 @@ jobs:
           fi
 
       - name: Deploy via Docker Compose over SSH
-        if: vars.DEPLOY_TARGET == 'compose'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'compose'
         env:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
@@ -342,7 +352,7 @@ jobs:
           fi
 
       - name: Trigger webhook deployment
-        if: vars.DEPLOY_TARGET == 'webhook'
+        if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'webhook'
         env:
           WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}

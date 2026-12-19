@@ -6,6 +6,65 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- **Multi-user isolation primitives (`src/agent_vault_mcp/multiuser.py`):**
+  - Added `VISIBILITIES` (`private`, `shared`, `public`), `GRANT_PERMISSIONS` (`read`, `write`), `RESOURCE_TYPES` (`memory`, `asset`), `DEFAULT_OWNER_ID = "default"`, `can_read` / `can_write` access checks, and async/thread-safe active `AuthContext` binding via `contextvars.ContextVar`.
+- **Dual-backend multi-user schema & idempotent migrations (`memory_store.py`, `asset_store.py`, `pg_memory_store.py`, `pg_asset_store.py`):**
+  - Added `owner_id` (default `'default'`), `visibility` (default `'private'`), indexes, and UID-keyed `resource_grant` table across SQLite and PostgreSQL.
+  - Migrated `memory` `sha256` uniqueness from global `UNIQUE(sha256)` to composite `UNIQUE(owner_id, sha256)` — rebuilding pre-v0.6 SQLite `memory` tables safely with `PRAGMA foreign_keys=OFF` (preserving IDs, FTS, `memory_vec`, and `memory_link`) and dropping single-column unique constraints dynamically via `pg_constraint` on PostgreSQL.
+  - Enforced strict caller visibility scoping across `index`, `digest`, `search`, `get`, `around`, `related`, `supersede`, `list_entries`, `asset_search`, `asset_get`, `get_summaries_by_uids`, `get_memory_links_for_asset`, and `create_signed_token`, while keeping admin tokens unrestricted.
+  - Added `grant_access`, `revoke_access`, and `list_grants` methods on all four stores.
+  - Inherited `resource_grant` rows across `memory_supersede` chains and scoped semantic dedup and graph weaving per owner.
+- **Active principal wiring & grant MCP tools (`src/agent_vault_mcp/server.py`, `src/agent_vault_mcp/auth.py`):**
+  - Bound active `AuthContext` in both `BearerAuthMiddleware` and MCP `_ScopeEnforcementMiddleware` for safe per-request isolation over stateful Streamable HTTP sessions.
+  - Added optional `visibility` parameter to `memory_append`, `memory_supersede`, `asset_register`, and `asset_upload`, automatically recording `owner_id` from the authenticated caller (or `'default'`).
+  - Added owner/admin-only MCP tools: `resource_grant`, `resource_revoke`, and `resource_grants`.
+- **Agnostic stdlib-only remote CLI (`src/agent_vault_mcp/remote_cli.py`, wired into `src/agent_vault_mcp/cli.py`):**
+  - Added `agent-vault remote` supporting `--profile` (`~/.config/agent-vault/profiles.json` or `AGENT_VAULT_PROFILES_FILE`), `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` overrides, and subcommands `profile set|list|use`, `health`, `login` (RFC 8628 Device Flow), `pair`, `tags`, `memory index|digest|search|get|append|supersede`, and `asset list|search|get|upload`.
+- **Safe ownership migration (`memory_store.py`, `asset_store.py`, `pg_memory_store.py`, `pg_asset_store.py`, `cli.py`):**
+  - Added `reassign_owner(from_owner_id, to_owner_id, dry_run=...)` across SQLite and PostgreSQL preserving UIDs, content, embeddings, semantic links, asset links, and tags (reporting and skipping `(owner_id, sha256)` collisions).
+  - Added `agent-vault transfer-owner --to <principal-slug> [--from default] [--dry-run]`.
+
+### Changed
+- Bumped package version to `0.6.0` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
+- Updated `agent-vault migrate-sqlite-to-pg` and `backfill-asset-origins` to preserve `owner_id` and `visibility`.
+
+## [0.5.0] - 2026-12-19
+
+> Shipped together with `v0.6.0`.
+
+### Added
+- **Device-scoped auth primitives (`src/agent_vault_mcp/auth.py`):**
+  - Added `TOKEN_SCOPES` (`read`, `write`, `admin`), SHA-256 `hash_token`, `generate_token` (`avm_` prefix), human-friendly `generate_pairing_code`, `AuthContext`, and fail-closed MCP tool/endpoint required-scope mappings.
+- **Dual-backend auth storage (`src/agent_vault_mcp/auth_store.py`):**
+  - Added `AuthStore` (SQLite `data/db/auth.db`) and `PostgresAuthStore` (PostgreSQL) with identical `principals`, `api_tokens`, and `pairing_codes` schemas.
+  - Hash-only persistence (plaintext tokens and pairing codes are returned once on issuance and never stored).
+  - Supports principal create/list/disable, token create/list/revoke/expiry/last-used tracking, and atomic single-use pairing code creation and redemption.
+- **Device auth middleware, pairing endpoint & scope enforcement (`src/agent_vault_mcp/server.py`):**
+  - Updated `BearerAuthMiddleware` to accept `Authorization: Bearer <token>` or `X-API-Key: <token>`, verify hashed device tokens first, accept an optional static admin `AGENT_VAULT_TOKEN` when configured (leave unset to enforce OAuth 2.1 and device tokens only), and attach `AuthContext` to `request.state.auth`.
+  - Added MCP `ServerMiddleware` enforcing `read`/`write`/`admin` scopes on `tools/call` requests, plus `write` scope enforcement on `POST /assets/upload`.
+  - Added unauthenticated `POST /auth/pair` endpoint for single-use pairing code redemption.
+- **Auth & token CLI commands (`src/agent_vault_mcp/cli.py`):**
+  - Added `agent-vault principal create|list|set-password` and `agent-vault token create|list|revoke|pair`.
+  - Extended `agent-vault backup` (SQLite) to include `auth.db` when present.
+- **MCP OAuth 2.1, Device Flow (RFC 8628), Google OIDC & `/devices` console (`src/agent_vault_mcp/oauth.py`, `auth_store.py`, `server.py`):**
+  - Added RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource` and `/mcp` suffix) and `WWW-Authenticate: Bearer resource_metadata=...` on `401`.
+  - Added RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
+  - Added RFC 7591 Dynamic Client Registration (`POST /oauth/register`) restricting redirect URIs to HTTPS or loopback HTTP.
+  - Added Authorization Code + mandatory PKCE (`S256`) flow (`/oauth/authorize` + `/oauth/token`), rotating refresh tokens (`avmr_`) with replay-family revocation, and RFC 7009 token revocation (`POST /oauth/revoke`).
+  - Added OAuth 2.0 Device Authorization Grant (`POST /oauth/device/code` + `/device`) for headless CLI, mobile, and remote agents.
+  - Added Google OIDC sign-in (`/oauth/google/start`, `/oauth/google/callback`) using stdlib HTTP with fail-closed `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS` / `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, admin role promotion via `AGENT_VAULT_GOOGLE_ADMIN_EMAILS`, and optional principal auto-provisioning.
+  - Added local `scrypt` password sign-in (`/login`, `/logout`) and CSRF-protected self-service `/devices` console to create one-time API tokens (`POST /devices/token`, with server-side admin-scope enforcement), inspect sessions, and revoke access tokens and refresh sessions without SSH.
+  - Extended dual-backend `AuthStore` / `PostgresAuthStore` with idempotent migrations (`email`, `external_provider`, `external_subject`, `password_hash` on `principals`, plus `oauth_clients`, `oauth_codes`, `oauth_refresh_tokens`, and `oauth_device_codes`).
+  - Added `tests/test_v05_oauth_oidc.py` verifying OAuth 2.1, Google OIDC, Device Flow, CSRF, open-redirect protection, and zero-data-loss preservation of pre-existing memories/assets/links across token issuance on both SQLite and PostgreSQL.
+
+### Changed
+- Made `AGENT_VAULT_TOKEN` optional when Google OIDC, `AGENT_VAULT_ADMIN_PASSWORD`, or `AGENT_VAULT_SIGNING_SECRET` is configured; added `auth_db_path` (`<data_dir>/db/auth.db`) to `Settings`.
+- Extended `/healthz` with `static_token_enabled`, `oauth_enabled`, and `google_oidc_enabled`.
+- Bumped package version to `0.5.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`).
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -79,7 +138,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...v0.6.0
 [0.4.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Twinber/agent-vault-mcp/compare/de99f31...v0.3.0
 [0.2.0]: https://github.com/Twinber/agent-vault-mcp/compare/fd25078...de99f31

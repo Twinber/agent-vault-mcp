@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from .memory_store import _connect_wal, _sanitize_fts_query
+from .multiuser import (
+    DEFAULT_OWNER_ID,
+    can_read,
+    normalize_permission,
+    normalize_resource_type,
+    normalize_visibility,
+)
 from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
 
 ASSET_SCHEMA = """
@@ -25,6 +32,8 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     kind        TEXT NOT NULL DEFAULT 'other',
     title       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    owner_id    TEXT NOT NULL DEFAULT 'default',
+    visibility  TEXT NOT NULL DEFAULT 'private',
     ts          TEXT NOT NULL,
     created_at  TEXT NOT NULL
 );
@@ -76,6 +85,18 @@ CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description, collec
     INSERT INTO asset_fts(rowid, title, description, collection)
     VALUES (new.id, new.title, new.description, new.collection);
 END;
+
+CREATE TABLE IF NOT EXISTS resource_grant (
+    resource_type        TEXT NOT NULL,
+    resource_uid         TEXT NOT NULL,
+    grantee_principal_id TEXT NOT NULL,
+    permission           TEXT NOT NULL DEFAULT 'read',
+    created_at           TEXT NOT NULL,
+    PRIMARY KEY (resource_type, resource_uid, grantee_principal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_resource_grant_grantee ON resource_grant(grantee_principal_id);
+CREATE INDEX IF NOT EXISTS idx_resource_grant_resource ON resource_grant(resource_type, resource_uid);
 """
 
 
@@ -114,11 +135,17 @@ class AssetStore:
             self._migrate_schema(con)
 
     def _migrate_schema(self, con: sqlite3.Connection) -> None:
-        """Apply idempotent v0.4.0 schema migrations and backfill asset kinds."""
+        """Apply idempotent v0.4.0/v0.6.0 schema migrations and backfill asset kinds."""
         cols = {str(r["name"]) for r in con.execute("PRAGMA table_info(asset_entry)").fetchall()}
         if "kind" not in cols:
             con.execute("ALTER TABLE asset_entry ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'")
+        if "owner_id" not in cols:
+            con.execute("ALTER TABLE asset_entry ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'default'")
+        if "visibility" not in cols:
+            con.execute("ALTER TABLE asset_entry ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_kind ON asset_entry(kind)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_owner ON asset_entry(owner_id)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_visibility ON asset_entry(visibility)")
 
         rows = con.execute(
             """
@@ -183,15 +210,80 @@ class AssetStore:
             raise ValueError("Resolved path escapes assets root")
         return resolved
 
-    def _resolve_uid_row(self, con: sqlite3.Connection, uid_prefix: str) -> sqlite3.Row:
+    def _visibility_sql_clause(
+        self,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        alias: str = "e",
+    ) -> tuple[str, list[Any]]:
+        if is_admin or not principal_id:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        sql = (
+            f" AND ({prefix}owner_id = ? OR {prefix}visibility = 'public'"
+            f" OR ({prefix}visibility = 'shared' AND EXISTS ("
+            f"SELECT 1 FROM resource_grant rg"
+            f" WHERE rg.resource_type = 'asset'"
+            f" AND rg.resource_uid = {prefix}uid"
+            f" AND rg.grantee_principal_id = ?"
+            f")))"
+        )
+        return sql, [principal_id, principal_id]
+
+    def _grants_for_resource(
+        self,
+        con: sqlite3.Connection,
+        resource_type: str,
+        resource_uid: str,
+    ) -> dict[str, str]:
+        rows = con.execute(
+            """
+            SELECT grantee_principal_id, permission
+            FROM resource_grant
+            WHERE resource_type = ? AND resource_uid = ?
+            """,
+            (resource_type, resource_uid),
+        ).fetchall()
+        return {str(r["grantee_principal_id"]): str(r["permission"]) for r in rows}
+
+    def _ensure_read_access(
+        self,
+        con: sqlite3.Connection,
+        row: sqlite3.Row,
+        principal_id: str | None,
+        is_admin: bool,
+    ) -> None:
+        if is_admin or not principal_id:
+            return
+        grants = self._grants_for_resource(con, "asset", str(row["uid"]))
+        if not can_read(
+            str(row["owner_id"]),
+            str(row["visibility"]),
+            principal_id,
+            grants,
+            is_admin=is_admin,
+        ):
+            raise PermissionError(f"Access denied to asset '{row['uid']}'")
+
+    def _resolve_uid_row(
+        self,
+        con: sqlite3.Connection,
+        uid_prefix: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> sqlite3.Row:
         clean = uid_prefix.strip()
         if not clean:
             raise ValueError("uid must not be empty")
         exact = con.execute("SELECT * FROM asset_entry WHERE uid = ?", (clean,)).fetchone()
         if exact is not None:
+            self._ensure_read_access(con, exact, principal_id, is_admin)
             return exact
+        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
         matches = con.execute(
-            "SELECT * FROM asset_entry WHERE uid LIKE ? LIMIT 5", (f"{clean}%",)
+            f"SELECT e.* FROM asset_entry e WHERE e.uid LIKE ?{vis_sql} LIMIT 5",
+            [f"{clean}%", *vis_params],
         ).fetchall()
         if not matches:
             raise ValueError(f"Asset entry not found for uid '{clean}'")
@@ -243,6 +335,8 @@ class AssetStore:
         tags: list[str] | None = None,
         ts: str | None = None,
         kind: str | None = None,
+        owner_id: str = DEFAULT_OWNER_ID,
+        visibility: str = "private",
     ) -> dict[str, Any]:
         """Register an asset entry and verify all referenced files exist inside assets_root."""
         clean_title = title.strip()
@@ -251,6 +345,8 @@ class AssetStore:
             raise ValueError("title must not be empty")
         if not media_items:
             raise ValueError("media_items must contain at least one file")
+        clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+        clean_visibility = normalize_visibility(visibility)
 
         validated_media: list[dict[str, Any]] = []
         for item in media_items:
@@ -303,10 +399,22 @@ class AssetStore:
 
             cur = con.execute(
                 """
-                INSERT INTO asset_entry (uid, collection, kind, title, description, ts, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO asset_entry (
+                    uid, collection, kind, title, description, owner_id, visibility, ts, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uid, clean_col, entry_kind, clean_title, description.strip(), entry_ts, created_at),
+                (
+                    uid,
+                    clean_col,
+                    entry_kind,
+                    clean_title,
+                    description.strip(),
+                    clean_owner,
+                    clean_visibility,
+                    entry_ts,
+                    created_at,
+                ),
             )
             entry_id = cur.lastrowid
             for m in validated_media:
@@ -335,6 +443,8 @@ class AssetStore:
             "uid": uid,
             "collection": clean_col,
             "kind": entry_kind,
+            "owner_id": clean_owner,
+            "visibility": clean_visibility,
             "title": clean_title,
             "ts": entry_ts,
             "media_count": len(validated_media),
@@ -348,12 +458,17 @@ class AssetStore:
         kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """List asset entries filtered optionally by collection, kind, or tag."""
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
-        where_clauses: list[str] = []
+        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
+        base_where = f"WHERE 1=1{vis_sql}"
+
+        where_clauses: list[str] = ["1=1"]
         params: list[Any] = []
         join_tag = ""
 
@@ -369,11 +484,14 @@ class AssetStore:
                 join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
                 where_clauses.append("t.tag = ?")
                 params.append(clean_tag)
+        if vis_sql:
+            where_clauses.append(vis_sql.removeprefix(" AND "))
+            params.extend(vis_params)
 
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        where_sql = f"WHERE {' AND '.join(where_clauses)}"
         count_sql = f"SELECT COUNT(DISTINCT e.id) FROM asset_entry e {join_tag} {where_sql}"
         sql = f"""
-            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts,
+            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts, e.owner_id, e.visibility,
                    (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count
             FROM asset_entry e
             {join_tag}
@@ -385,12 +503,14 @@ class AssetStore:
 
         with self._connect() as con:
             col_rows = con.execute(
-                "SELECT collection, COUNT(*) AS cnt FROM asset_entry GROUP BY collection ORDER BY cnt DESC, collection ASC"
+                f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
+                vis_params,
             ).fetchall()
             collections_dict = {str(r["collection"]): int(r["cnt"]) for r in col_rows}
 
             kind_rows = con.execute(
-                "SELECT kind, COUNT(*) AS cnt FROM asset_entry GROUP BY kind ORDER BY cnt DESC, kind ASC"
+                f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
+                vis_params,
             ).fetchall()
             kinds_dict = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
 
@@ -403,6 +523,8 @@ class AssetStore:
                 "uid": r["uid"],
                 "collection": r["collection"],
                 "kind": r["kind"],
+                "owner_id": r["owner_id"],
+                "visibility": r["visibility"],
                 "title": r["title"],
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
@@ -428,6 +550,8 @@ class AssetStore:
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Search asset entries by title, description, or collection using FTS5."""
         fts_expr = _sanitize_fts_query(query)
@@ -450,10 +574,13 @@ class AssetStore:
                 join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
                 filters += " AND t.tag = ?"
                 params.append(clean_tag)
+        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
+        filters += vis_sql
+        params.extend(vis_params)
         params.append(clamped_limit)
 
         sql = f"""
-            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.description, e.ts
+            SELECT e.id, e.uid, e.collection, e.kind, e.owner_id, e.visibility, e.title, e.description, e.ts
             FROM asset_fts
             JOIN asset_entry e ON e.id = asset_fts.rowid
             {join_tag}
@@ -470,6 +597,8 @@ class AssetStore:
                 "uid": r["uid"],
                 "collection": r["collection"],
                 "kind": r["kind"],
+                "owner_id": r["owner_id"],
+                "visibility": r["visibility"],
                 "title": r["title"],
                 "description": r["description"],
                 "ts": r["ts"],
@@ -480,10 +609,16 @@ class AssetStore:
         ]
         return {"query": query.strip(), "count": len(results), "results": results}
 
-    def get(self, uid: str) -> dict[str, Any]:
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Return full metadata, kind, tags, and attached media descriptors for an asset entry."""
         with self._connect() as con:
-            entry = self._resolve_uid_row(con, uid)
+            entry = self._resolve_uid_row(con, uid, principal_id=principal_id, is_admin=is_admin)
             media_rows = con.execute(
                 """
                 SELECT id AS media_id, role, label, rel_path, mime_type, sha256, size_bytes
@@ -503,6 +638,8 @@ class AssetStore:
             "uid": entry["uid"],
             "collection": entry["collection"],
             "kind": entry["kind"],
+            "owner_id": entry["owner_id"],
+            "visibility": entry["visibility"],
             "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
@@ -512,11 +649,18 @@ class AssetStore:
             "media": [dict(r) for r in media_rows],
         }
 
-    def get_summaries_by_uids(self, uids: list[str]) -> dict[str, dict[str, Any]]:
+    def get_summaries_by_uids(
+        self,
+        uids: list[str],
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         """Return compact summaries and primary media metadata keyed by asset uid."""
         clean_uids = list(dict.fromkeys(str(u).strip() for u in uids if str(u).strip()))
         if not clean_uids:
             return {}
+        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
         out: dict[str, dict[str, Any]] = {}
         with self._connect() as con:
             for start in range(0, len(clean_uids), 500):
@@ -524,7 +668,7 @@ class AssetStore:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = con.execute(
                     f"""
-                    SELECT e.uid, e.collection, e.title, e.kind, e.ts,
+                    SELECT e.uid, e.collection, e.title, e.kind, e.owner_id, e.visibility, e.ts,
                            (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count,
                            pm.id AS primary_media_id,
                            pm.mime_type AS primary_mime_type,
@@ -533,9 +677,9 @@ class AssetStore:
                     LEFT JOIN asset_media pm ON pm.id = (
                         SELECT MIN(m2.id) FROM asset_media m2 WHERE m2.entry_id = e.id
                     )
-                    WHERE e.uid IN ({placeholders})
+                    WHERE e.uid IN ({placeholders}){vis_sql}
                     """,
-                    chunk,
+                    [*chunk, *vis_params],
                 ).fetchall()
                 for r in rows:
                     out[str(r["uid"])] = {
@@ -543,6 +687,8 @@ class AssetStore:
                         "collection": str(r["collection"]),
                         "title": str(r["title"]),
                         "kind": str(r["kind"]),
+                        "owner_id": str(r["owner_id"]),
+                        "visibility": str(r["visibility"]),
                         "ts": str(r["ts"]),
                         "media_count": int(r["media_count"]),
                         "is_private": str(r["collection"]).lower() in self.private_collections,
@@ -558,11 +704,118 @@ class AssetStore:
                     }
         return out
 
+    def grant_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+        permission: str = "read",
+    ) -> dict[str, Any]:
+        """Grant read or write access on a resource UID to a principal ID."""
+        rtype = normalize_resource_type(resource_type)
+        perm = normalize_permission(permission)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            con.execute(
+                """
+                INSERT INTO resource_grant
+                    (resource_type, resource_uid, grantee_principal_id, permission, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (resource_type, resource_uid, grantee_principal_id) DO UPDATE SET
+                    permission = excluded.permission,
+                    created_at = excluded.created_at
+                """,
+                (rtype, uid, grantee, perm, now),
+            )
+        return {
+            "granted": True,
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+            "permission": perm,
+            "created_at": now,
+        }
+
+    def revoke_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+    ) -> dict[str, Any]:
+        """Revoke a principal's explicit grant on a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            cur = con.execute(
+                """
+                DELETE FROM resource_grant
+                WHERE resource_type = ? AND resource_uid = ? AND grantee_principal_id = ?
+                """,
+                (rtype, uid, grantee),
+            )
+        return {
+            "revoked": cur.rowcount > 0,
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+        }
+
+    def list_grants(
+        self,
+        resource_type: str,
+        resource_uid: str,
+    ) -> list[dict[str, Any]]:
+        """List explicit grants attached to a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            rows = con.execute(
+                """
+                SELECT resource_type, resource_uid, grantee_principal_id, permission, created_at
+                FROM resource_grant
+                WHERE resource_type = ? AND resource_uid = ?
+                ORDER BY created_at ASC, grantee_principal_id ASC
+                """,
+                (rtype, uid),
+            ).fetchall()
+        return [
+            {
+                "resource_type": str(r["resource_type"]),
+                "resource_uid": str(r["resource_uid"]),
+                "grantee_principal_id": str(r["grantee_principal_id"]),
+                "permission": str(r["permission"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
     def list_all_minimal(self) -> list[dict[str, Any]]:
         """Return minimal metadata for all asset entries ordered chronologically."""
         with self._connect() as con:
             rows = con.execute(
-                "SELECT uid, collection, title, description, kind, ts FROM asset_entry ORDER BY ts ASC, id ASC"
+                "SELECT uid, collection, title, description, kind, owner_id, visibility, ts FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
         return [
             {
@@ -571,6 +824,8 @@ class AssetStore:
                 "title": str(r["title"]),
                 "description": str(r["description"]),
                 "kind": str(r["kind"]),
+                "owner_id": str(r["owner_id"]),
+                "visibility": str(r["visibility"]),
                 "ts": str(r["ts"]),
             }
             for r in rows
@@ -608,18 +863,23 @@ class AssetStore:
         media_id: int,
         public_only: bool = False,
         ttl: int | None = None,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Generate an expiring HMAC-SHA256 token for downloading a media file."""
         with self._connect() as con:
             row = con.execute(
                 """
-                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.collection, e.uid
+                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.collection, e.uid, e.owner_id, e.visibility
                 FROM asset_media m
                 JOIN asset_entry e ON e.id = m.entry_id
                 WHERE m.id = ?
                 """,
                 (int(media_id),),
             ).fetchone()
+            if row is not None:
+                self._ensure_read_access(con, row, principal_id, is_admin)
 
         if row is None:
             raise ValueError(f"Media id {media_id} not found")
@@ -706,6 +966,30 @@ class AssetStore:
             "mismatched": mismatched,
             "ok": not missing and not mismatched,
         }
+
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign asset entries from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            matched = int(
+                con.execute("SELECT COUNT(*) FROM asset_entry WHERE owner_id = ?", (src,)).fetchone()[0]
+            )
+            if dry_run or src == dst or matched == 0:
+                return {"matched": matched, "updated": 0}
+            cur = con.execute(
+                "UPDATE asset_entry SET owner_id = ? WHERE owner_id = ?",
+                (dst, src),
+            )
+            return {"matched": matched, "updated": int(cur.rowcount)}
 
     def hot_backup(self, dest_path: Path) -> None:
         """Create a consistent WAL-safe hot backup using sqlite3.Connection.backup."""

@@ -156,7 +156,7 @@ def normalize_scope(
 
     Returns ``(normalized_scope, warning_message_or_none)``.
     In ``strict`` policy, unknown scopes raise ``ValueError``.
-    In ``guided`` policy, unknown scopes are preserved with a warning message so legacy
+    In ``guided`` policy, unknown scopes are preserved with a warning message so existing
     clients keep working seamlessly.
     """
     clean_policy = (policy or "guided").strip().lower()

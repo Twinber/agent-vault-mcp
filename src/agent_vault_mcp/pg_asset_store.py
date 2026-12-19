@@ -20,6 +20,13 @@ from psycopg.rows import dict_row
 from .asset_store import _sanitize_segment, _sha256_file
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
+from .multiuser import (
+    DEFAULT_OWNER_ID,
+    can_read,
+    normalize_permission,
+    normalize_resource_type,
+    normalize_visibility,
+)
 from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
 
 logger = logging.getLogger(__name__)
@@ -37,6 +44,8 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     title           TEXT NOT NULL,
     description     TEXT NOT NULL DEFAULT '',
     tags_text       TEXT NOT NULL DEFAULT '',
+    owner_id        TEXT NOT NULL DEFAULT 'default',
+    visibility      TEXT NOT NULL DEFAULT 'private',
     ts              TEXT NOT NULL,
     created_at      TEXT NOT NULL,
     tsv             TSVECTOR GENERATED ALWAYS AS (
@@ -50,9 +59,13 @@ CREATE TABLE IF NOT EXISTS asset_entry (
 
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'other';
+ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
 
 CREATE INDEX IF NOT EXISTS idx_pg_asset_collection ON asset_entry(collection);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_kind ON asset_entry(kind);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_owner ON asset_entry(owner_id);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_visibility ON asset_entry(visibility);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_ts ON asset_entry(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_tsv ON asset_entry USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_embedding ON asset_entry USING hnsw (embedding vector_cosine_ops);
@@ -76,6 +89,18 @@ CREATE TABLE IF NOT EXISTS asset_tag (
     tag      TEXT NOT NULL,
     PRIMARY KEY (entry_id, tag)
 );
+
+CREATE TABLE IF NOT EXISTS resource_grant (
+    resource_type        TEXT NOT NULL,
+    resource_uid         TEXT NOT NULL,
+    grantee_principal_id TEXT NOT NULL,
+    permission           TEXT NOT NULL DEFAULT 'read',
+    created_at           TEXT NOT NULL,
+    PRIMARY KEY (resource_type, resource_uid, grantee_principal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_resource_grant_grantee ON resource_grant(grantee_principal_id);
+CREATE INDEX IF NOT EXISTS idx_pg_resource_grant_resource ON resource_grant(resource_type, resource_uid);
 """
 
 
@@ -168,19 +193,83 @@ class PostgresAssetStore:
             raise ValueError("Resolved path escapes assets root")
         return resolved
 
-    def _resolve_uid_row(self, con: psycopg.Connection[dict[str, Any]], uid_prefix: str) -> dict[str, Any]:
+    def _visibility_sql(
+        self,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        alias: str = "e",
+    ) -> tuple[str, list[Any]]:
+        if is_admin or not principal_id:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        sql = (
+            f" AND ({prefix}owner_id = %s OR {prefix}visibility = 'public'"
+            f" OR ({prefix}visibility = 'shared' AND EXISTS ("
+            f"SELECT 1 FROM resource_grant rg"
+            f" WHERE rg.resource_type = 'asset'"
+            f" AND rg.resource_uid = {prefix}uid"
+            f" AND rg.grantee_principal_id = %s"
+            f")))"
+        )
+        return sql, [principal_id, principal_id]
+
+    def _grants_for_resource(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        resource_type: str,
+        resource_uid: str,
+    ) -> dict[str, str]:
+        rows = con.execute(
+            """
+            SELECT grantee_principal_id, permission
+            FROM resource_grant
+            WHERE resource_type = %s AND resource_uid = %s
+            """,
+            (resource_type, resource_uid),
+        ).fetchall()
+        return {str(r["grantee_principal_id"]): str(r["permission"]) for r in rows}
+
+    def _ensure_read_access(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        row: dict[str, Any],
+        principal_id: str | None,
+        is_admin: bool,
+    ) -> None:
+        if is_admin or not principal_id:
+            return
+        grants = self._grants_for_resource(con, "asset", str(row["uid"]))
+        if not can_read(
+            str(row["owner_id"]),
+            str(row["visibility"]),
+            principal_id,
+            grants,
+            is_admin=is_admin,
+        ):
+            raise PermissionError(f"Access denied to asset '{row['uid']}'")
+
+    def _resolve_uid_row(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        uid_prefix: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         clean = uid_prefix.strip()
         if not clean:
             raise ValueError("uid must not be empty")
         exact = con.execute(
-            "SELECT id, uid, collection, kind, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid = %s",
+            "SELECT id, uid, collection, kind, title, description, tags_text, owner_id, visibility, ts, created_at FROM asset_entry WHERE uid = %s",
             (clean,),
         ).fetchone()
         if exact is not None:
+            self._ensure_read_access(con, exact, principal_id, is_admin)
             return exact
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
         matches = con.execute(
-            "SELECT id, uid, collection, kind, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid LIKE %s LIMIT 5",
-            (f"{clean}%",),
+            f"SELECT e.id, e.uid, e.collection, e.kind, e.title, e.description, e.tags_text, e.owner_id, e.visibility, e.ts, e.created_at FROM asset_entry e WHERE e.uid LIKE %s{vis_sql} LIMIT 5",
+            [f"{clean}%", *vis_params],
         ).fetchall()
         if not matches:
             raise ValueError(f"Asset entry not found for uid '{clean}'")
@@ -232,6 +321,8 @@ class PostgresAssetStore:
         tags: list[str] | None = None,
         ts: str | None = None,
         kind: str | None = None,
+        owner_id: str = DEFAULT_OWNER_ID,
+        visibility: str = "private",
     ) -> dict[str, Any]:
         """Register an asset entry and verify all referenced files exist inside assets_root."""
         clean_title = title.strip()
@@ -240,6 +331,8 @@ class PostgresAssetStore:
             raise ValueError("title must not be empty")
         if not media_items:
             raise ValueError("media_items must contain at least one file")
+        clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+        clean_visibility = normalize_visibility(visibility)
 
         validated_media: list[dict[str, Any]] = []
         for item in media_items:
@@ -290,11 +383,24 @@ class PostgresAssetStore:
 
             row = con.execute(
                 """
-                INSERT INTO asset_entry (uid, collection, kind, title, description, tags_text, ts, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO asset_entry (
+                    uid, collection, kind, title, description, tags_text, owner_id, visibility, ts, created_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (uid, clean_col, entry_kind, clean_title, clean_desc, tags_text, entry_ts, created_at),
+                (
+                    uid,
+                    clean_col,
+                    entry_kind,
+                    clean_title,
+                    clean_desc,
+                    tags_text,
+                    clean_owner,
+                    clean_visibility,
+                    entry_ts,
+                    created_at,
+                ),
             ).fetchone()
             entry_id = row["id"]
             for m in validated_media:
@@ -333,6 +439,8 @@ class PostgresAssetStore:
             "uid": uid,
             "collection": clean_col,
             "kind": entry_kind,
+            "owner_id": clean_owner,
+            "visibility": clean_visibility,
             "title": clean_title,
             "ts": entry_ts,
             "media_count": len(validated_media),
@@ -347,12 +455,17 @@ class PostgresAssetStore:
         kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """List asset entries filtered optionally by collection, tag, or kind."""
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
-        where_clauses: list[str] = []
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
+        base_where = f"WHERE 1=1{vis_sql}"
+
+        where_clauses: list[str] = ["1=1"]
         params: list[Any] = []
 
         if collection and collection.strip():
@@ -367,11 +480,14 @@ class PostgresAssetStore:
                 "EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = e.id AND t.tag = %s)"
             )
             params.append(norm_tag)
+        if vis_sql:
+            where_clauses.append(vis_sql.removeprefix(" AND "))
+            params.extend(vis_params)
 
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        where_sql = f"WHERE {' AND '.join(where_clauses)}"
         count_sql = f"SELECT COUNT(*) AS c FROM asset_entry e {where_sql}"
         sql = f"""
-            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts,
+            SELECT e.id, e.uid, e.collection, e.kind, e.owner_id, e.visibility, e.title, e.ts,
                    (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count
             FROM asset_entry e
             {where_sql}
@@ -381,10 +497,12 @@ class PostgresAssetStore:
 
         with self._connect() as con:
             col_rows = con.execute(
-                "SELECT collection, COUNT(*) AS cnt FROM asset_entry GROUP BY collection ORDER BY cnt DESC, collection ASC"
+                f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
+                vis_params,
             ).fetchall()
             kind_rows = con.execute(
-                "SELECT kind, COUNT(*) AS cnt FROM asset_entry GROUP BY kind ORDER BY cnt DESC, kind ASC"
+                f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
+                vis_params,
             ).fetchall()
             total = int(con.execute(count_sql, params).fetchone()["c"])
             rows = con.execute(sql, [*params, clamped_limit, clamped_offset]).fetchall()
@@ -397,6 +515,8 @@ class PostgresAssetStore:
                 "uid": r["uid"],
                 "collection": r["collection"],
                 "kind": r["kind"],
+                "owner_id": r["owner_id"],
+                "visibility": r["visibility"],
                 "title": r["title"],
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
@@ -422,6 +542,8 @@ class PostgresAssetStore:
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Search asset entries using hybrid RRF (tsvector + pgvector cosine)."""
         clean_query = query.strip()
@@ -444,12 +566,16 @@ class PostgresAssetStore:
                 " AND EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = asset_entry.id AND t.tag = %s)"
             )
             filter_params.append(norm_tag)
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="asset_entry")
+        if vis_sql:
+            filter_clauses.append(vis_sql)
+            filter_params.extend(vis_params)
         filter_sql = "".join(filter_clauses)
 
         with self._connect() as con:
             raw_lex = con.execute(
                 f"""
-                SELECT id, uid, collection, kind, title, description, ts,
+                SELECT id, uid, collection, kind, owner_id, visibility, title, description, ts,
                        ts_rank_cd(tsv, plainto_tsquery('simple', %s)) AS lex_rank
                 FROM asset_entry
                 WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
@@ -464,6 +590,8 @@ class PostgresAssetStore:
                     "uid": r["uid"],
                     "collection": r["collection"],
                     "kind": r["kind"],
+                    "owner_id": r["owner_id"],
+                    "visibility": r["visibility"],
                     "title": r["title"],
                     "description": r["description"],
                     "ts": r["ts"],
@@ -479,7 +607,7 @@ class PostgresAssetStore:
                     q_vec = normalize_vector(self.embedder.embed_query(clean_query))
                     raw_vec = con.execute(
                         f"""
-                        SELECT id, uid, collection, kind, title, description, ts,
+                        SELECT id, uid, collection, kind, owner_id, visibility, title, description, ts,
                                1.0 - (embedding <=> %s::vector) AS similarity
                         FROM asset_entry
                         WHERE embedding IS NOT NULL{filter_sql}
@@ -494,6 +622,8 @@ class PostgresAssetStore:
                             "uid": r["uid"],
                             "collection": r["collection"],
                             "kind": r["kind"],
+                            "owner_id": r["owner_id"],
+                            "visibility": r["visibility"],
                             "title": r["title"],
                             "description": r["description"],
                             "ts": r["ts"],
@@ -522,10 +652,16 @@ class PostgresAssetStore:
             response["degraded"] = degraded
         return response
 
-    def get(self, uid: str) -> dict[str, Any]:
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Return full metadata, tags, and attached media descriptors for an asset entry."""
         with self._connect() as con:
-            entry = self._resolve_uid_row(con, uid)
+            entry = self._resolve_uid_row(con, uid, principal_id=principal_id, is_admin=is_admin)
             media_rows = con.execute(
                 """
                 SELECT id AS media_id, role, label, rel_path, mime_type, sha256, size_bytes
@@ -545,6 +681,8 @@ class PostgresAssetStore:
             "uid": entry["uid"],
             "collection": entry["collection"],
             "kind": entry["kind"],
+            "owner_id": entry["owner_id"],
+            "visibility": entry["visibility"],
             "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
@@ -554,15 +692,22 @@ class PostgresAssetStore:
             "media": media_rows,
         }
 
-    def get_summaries_by_uids(self, uids: list[str]) -> dict[str, dict[str, Any]]:
+    def get_summaries_by_uids(
+        self,
+        uids: list[str],
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         """Return lightweight summaries with primary media metadata keyed by asset UID."""
         clean_uids = sorted({u.strip() for u in uids if u and u.strip()})
         if not clean_uids:
             return {}
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
         with self._connect() as con:
             rows = con.execute(
-                """
-                SELECT e.uid, e.collection, e.title, e.kind, e.ts,
+                f"""
+                SELECT e.uid, e.collection, e.title, e.kind, e.owner_id, e.visibility, e.ts,
                        (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count,
                        pm.id AS primary_media_id,
                        pm.mime_type AS primary_mime_type,
@@ -575,9 +720,9 @@ class PostgresAssetStore:
                     ORDER BY id ASC
                     LIMIT 1
                 ) pm ON true
-                WHERE e.uid = ANY(%s)
+                WHERE e.uid = ANY(%s){vis_sql}
                 """,
-                (clean_uids,),
+                [clean_uids, *vis_params],
             ).fetchall()
 
         out: dict[str, dict[str, Any]] = {}
@@ -587,6 +732,8 @@ class PostgresAssetStore:
                 "collection": r["collection"],
                 "title": r["title"],
                 "kind": r["kind"],
+                "owner_id": r["owner_id"],
+                "visibility": r["visibility"],
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
                 "is_private": r["collection"].lower() in self.private_collections,
@@ -596,12 +743,112 @@ class PostgresAssetStore:
             }
         return out
 
+    def grant_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+        permission: str = "read",
+    ) -> dict[str, Any]:
+        """Grant read or write access on a resource UID to a principal ID."""
+        rtype = normalize_resource_type(resource_type)
+        perm = normalize_permission(permission)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            con.execute(
+                """
+                INSERT INTO resource_grant
+                    (resource_type, resource_uid, grantee_principal_id, permission, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (resource_type, resource_uid, grantee_principal_id) DO UPDATE SET
+                    permission = EXCLUDED.permission,
+                    created_at = EXCLUDED.created_at
+                """,
+                (rtype, uid, grantee, perm, now),
+            )
+            con.commit()
+        return {
+            "granted": True,
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+            "permission": perm,
+            "created_at": now,
+        }
+
+    def revoke_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+    ) -> dict[str, Any]:
+        """Revoke a principal's explicit grant on a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            cur = con.execute(
+                """
+                DELETE FROM resource_grant
+                WHERE resource_type = %s AND resource_uid = %s AND grantee_principal_id = %s
+                """,
+                (rtype, uid, grantee),
+            )
+            con.commit()
+        return {
+            "revoked": bool(cur.rowcount and cur.rowcount > 0),
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+        }
+
+    def list_grants(
+        self,
+        resource_type: str,
+        resource_uid: str,
+    ) -> list[dict[str, Any]]:
+        """List explicit grants attached to a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "asset":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            rows = con.execute(
+                """
+                SELECT resource_type, resource_uid, grantee_principal_id, permission, created_at
+                FROM resource_grant
+                WHERE resource_type = %s AND resource_uid = %s
+                ORDER BY created_at ASC, grantee_principal_id ASC
+                """,
+                (rtype, uid),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def list_all_minimal(self) -> list[dict[str, Any]]:
         """Return minimal metadata for all asset entries ordered chronologically."""
         with self._connect() as con:
             return con.execute(
                 """
-                SELECT uid, collection, title, description, kind, ts
+                SELECT uid, collection, title, description, kind, owner_id, visibility, ts
                 FROM asset_entry
                 ORDER BY ts ASC, id ASC
                 """
@@ -655,18 +902,23 @@ class PostgresAssetStore:
         media_id: int,
         public_only: bool = False,
         ttl: int | None = None,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Generate an expiring HMAC-SHA256 token for downloading a media file."""
         with self._connect() as con:
             row = con.execute(
                 """
-                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.collection, e.uid
+                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.collection, e.uid, e.owner_id, e.visibility
                 FROM asset_media m
                 JOIN asset_entry e ON e.id = m.entry_id
                 WHERE m.id = %s
                 """,
                 (int(media_id),),
             ).fetchone()
+            if row is not None:
+                self._ensure_read_access(con, row, principal_id, is_admin)
 
         if row is None:
             raise ValueError(f"Media id {media_id} not found")
@@ -774,10 +1026,14 @@ class PostgresAssetStore:
                 else:
                     entry_kind = raw_kind if raw_kind in ASSET_KINDS else "other"
 
+                owner_id = str(e.get("owner_id") or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+                visibility = normalize_visibility(e.get("visibility"), default="private")
                 cur = con.execute(
                     """
-                    INSERT INTO asset_entry (uid, collection, kind, title, description, tags_text, ts, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO asset_entry (
+                        uid, collection, kind, title, description, tags_text, owner_id, visibility, ts, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (uid) DO NOTHING
                     RETURNING id
                     """,
@@ -788,6 +1044,8 @@ class PostgresAssetStore:
                         e["title"],
                         e.get("description", ""),
                         tags_text,
+                        owner_id,
+                        visibility,
                         e["ts"],
                         e["created_at"],
                     ),
@@ -930,7 +1188,7 @@ class PostgresAssetStore:
         with psycopg.connect(self.database_url, row_factory=dict_row) as con:
             con.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             entries = con.execute(
-                "SELECT id, uid, collection, kind, title, description, ts, created_at FROM asset_entry ORDER BY ts ASC, id ASC"
+                "SELECT id, uid, collection, kind, owner_id, visibility, title, description, ts, created_at FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
             media_rows = con.execute(
                 "SELECT entry_id, role, label, rel_path, mime_type, sha256, size_bytes FROM asset_media ORDER BY id ASC"
@@ -956,6 +1214,33 @@ class PostgresAssetStore:
             e["tags"] = tag_map.get(eid, [])
             out.append(e)
         return out
+
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign asset entries from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT COUNT(*) AS c FROM asset_entry WHERE owner_id = %s",
+                (src,),
+            ).fetchone()
+            matched = int(row["c"])
+            if dry_run or src == dst or matched == 0:
+                return {"matched": matched, "updated": 0}
+            cur = con.execute(
+                "UPDATE asset_entry SET owner_id = %s WHERE owner_id = %s",
+                (dst, src),
+            )
+            con.commit()
+            return {"matched": matched, "updated": int(cur.rowcount)}
 
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity."""

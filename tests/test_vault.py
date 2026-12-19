@@ -265,6 +265,9 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "asset_signed_url",
                 "asset_register",
                 "asset_upload",
+                "resource_grant",
+                "resource_revoke",
+                "resource_grants",
             }
 
             # 4. Call memory_append & memory_search
@@ -432,10 +435,33 @@ def test_rrf_fusion_and_model2vec_spanish(tmp_path: Path) -> None:
 
 def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
-    db_url = os.environ.get("AGENT_VAULT_TEST_DATABASE_URL", "").strip()
-    if not db_url:
+    import uuid
+    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+    import psycopg
+
+    base_db_url = os.environ.get("AGENT_VAULT_TEST_DATABASE_URL", "").strip()
+    if not base_db_url:
         pytest.skip("Set AGENT_VAULT_TEST_DATABASE_URL to run live pgvector integration test")
 
+    schema = f"avm_pg_opt_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(base_db_url, autocommit=True) as con:
+        con.execute(f'CREATE SCHEMA "{schema}"')
+    parsed = urlparse(base_db_url)
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    params["options"] = f"-csearch_path={schema},public"
+    db_url = urlunparse(parsed._replace(query=urlencode(params)))
+
+    try:
+        _run_postgres_pgvector_hybrid_optional(tmp_path, monkeypatch, db_url)
+    finally:
+        with psycopg.connect(base_db_url, autocommit=True) as con:
+            con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def _run_postgres_pgvector_hybrid_optional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_url: str
+) -> None:
+    import os
     from agent_vault_mcp.embeddings import Model2VecProvider
     from agent_vault_mcp.pg_asset_store import PostgresAssetStore
     from agent_vault_mcp.pg_memory_store import PostgresMemoryStore

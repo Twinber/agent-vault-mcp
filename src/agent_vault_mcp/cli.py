@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sqlite3
+import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +14,13 @@ from pathlib import Path
 import uvicorn
 
 from .asset_store import AssetStore
+from .auth_store import AuthStore
 from .config import Settings
 from .memory_store import MemoryStore
 from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
-from .server import _create_origin_memory, build_app, build_stores
+from .remote_cli import register_remote_parser
+from .server import _create_origin_memory, build_app, build_auth_store, build_stores
 
 
 def _cmd_serve(_args: argparse.Namespace) -> int:
@@ -61,6 +65,10 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         assets.hot_backup(ast_bak)
         manifest["memory_db_backup"] = str(mem_bak)
         manifest["assets_db_backup"] = str(ast_bak)
+        if settings.auth_db_path.exists():
+            auth_bak = out_dir / "auth.db"
+            AuthStore(settings.auth_db_path).hot_backup(auth_bak)
+            manifest["auth_db_backup"] = str(auth_bak)
 
     if args.include_assets and settings.assets_root.exists():
         archive_path = out_dir / "assets.tar.gz"
@@ -95,7 +103,7 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
         con.row_factory = sqlite3.Row
         mem_cols = {row["name"] for row in con.execute("PRAGMA table_info(memory)").fetchall()}
         select_cols = ["uid", "ts", "scope", "title", "body", "sha256", "idempotency_key", "src", "created_at"]
-        for opt_col in ("status", "supersedes_uid", "superseded_by_uid"):
+        for opt_col in ("status", "supersedes_uid", "superseded_by_uid", "owner_id", "visibility"):
             if opt_col in mem_cols:
                 select_cols.append(opt_col)
         cols_sql = ", ".join(select_cols)
@@ -221,7 +229,13 @@ def _cmd_backfill_asset_origins(args: argparse.Namespace) -> int:
 
     created = 0
     for entry in orphans:
-        mem = _create_origin_memory(memory, entry, entry.get("description", ""))
+        mem = _create_origin_memory(
+            memory,
+            entry,
+            entry.get("description", ""),
+            owner_id=str(entry.get("owner_id") or "default"),
+            visibility=str(entry.get("visibility") or "private"),
+        )
         if mem.get("created", True):
             created += 1
 
@@ -268,6 +282,116 @@ def _cmd_tags_alias(args: argparse.Namespace) -> int:
     memory, _assets, backend = build_stores(settings)
     res = memory.alias_tag(args.old, args.canonical)
     print(json.dumps({"backend": backend, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_principal_create(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    principal = auth.create_principal(
+        slug=args.slug,
+        display_name=args.display_name or "",
+        role=args.role,
+    )
+    print(json.dumps(principal, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_principal_list(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    principals = auth.list_principals(include_disabled=not args.active_only)
+    print(json.dumps({"count": len(principals), "principals": principals}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_principal_set_password(args: argparse.Namespace) -> int:
+    from .oauth import hash_password
+
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    if args.password_stdin:
+        password = sys.stdin.read().rstrip("\r\n")
+    else:
+        password = getpass.getpass("New password: ")
+        confirm = getpass.getpass("Confirm password: ")
+        if password != confirm:
+            raise ValueError("Passwords do not match")
+    if not password:
+        raise ValueError("Password must not be empty")
+    updated = auth.set_principal_password(args.slug, hash_password(password))
+    print(json.dumps(updated, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_token_create(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+    issued = auth.create_token(
+        principal_slug_or_id=args.principal,
+        label=args.label,
+        scopes=scopes,
+        expires_at=args.expires_at,
+        ttl_seconds=args.ttl_seconds,
+    )
+    print(json.dumps(issued, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_token_list(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    tokens = auth.list_tokens(
+        principal_slug_or_id=args.principal,
+        include_revoked=not args.active_only,
+    )
+    print(json.dumps({"count": len(tokens), "tokens": tokens}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_token_revoke(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    revoked = auth.revoke_token(args.token_id)
+    print(json.dumps(revoked, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_token_pair(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+    pairing = auth.create_pairing_code(
+        principal_slug_or_id=args.principal,
+        label=args.label,
+        scopes=scopes,
+        ttl_seconds=args.ttl_seconds,
+    )
+    print(json.dumps(pairing, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_transfer_owner(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    auth = build_auth_store(settings)
+    target = auth.get_principal_by_slug(args.to) or auth.get_principal_by_id(args.to)
+    if target is None:
+        raise ValueError(f"Target principal not found: {args.to}")
+    from_owner = str(args.from_owner or "default").strip() or "default"
+    mem_res = memory.reassign_owner(from_owner, str(target["id"]), dry_run=args.dry_run)
+    ast_res = assets.reassign_owner(from_owner, str(target["id"]), dry_run=args.dry_run)
+    payload = {
+        "backend": backend,
+        "dry_run": bool(args.dry_run),
+        "from_owner_id": from_owner,
+        "to_principal_slug": target["slug"],
+        "to_principal_id": target["id"],
+        "memory": mem_res,
+        "assets": ast_res,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -365,8 +489,93 @@ def main(argv: list[str] | None = None) -> int:
     p_tags_alias.add_argument("canonical", help="Canonical tag")
     p_tags_alias.set_defaults(func=_cmd_tags_alias)
 
+    p_principal = sub.add_parser("principal", help="Manage authenticated principals")
+    principal_sub = p_principal.add_subparsers(dest="principal_command", required=True)
+
+    p_principal_create = principal_sub.add_parser("create", help="Create a new principal")
+    p_principal_create.add_argument("slug", help="Unique lowercase slug (e.g. 'alice', 'agent-alpha')")
+    p_principal_create.add_argument("--display-name", default="", help="Optional display name")
+    p_principal_create.add_argument("--role", default="agent", help="Principal role (default: agent)")
+    p_principal_create.set_defaults(func=_cmd_principal_create)
+
+    p_principal_list = principal_sub.add_parser("list", help="List principals")
+    p_principal_list.add_argument("--active-only", action="store_true", help="Exclude disabled principals")
+    p_principal_list.set_defaults(func=_cmd_principal_list)
+
+    p_principal_pw = principal_sub.add_parser(
+        "set-password",
+        help="Set a local scrypt password for browser OAuth / /devices sign-in",
+    )
+    p_principal_pw.add_argument("slug", help="Principal slug or ID")
+    p_principal_pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of prompting interactively",
+    )
+    p_principal_pw.set_defaults(func=_cmd_principal_set_password)
+
+    p_token = sub.add_parser("token", help="Manage revocable device-scoped API tokens")
+    token_sub = p_token.add_subparsers(dest="token_command", required=True)
+
+    p_token_create = token_sub.add_parser("create", help="Issue a new device token (printed once)")
+    p_token_create.add_argument("--principal", required=True, help="Principal slug or ID")
+    p_token_create.add_argument("--label", required=True, help="Device label (e.g. 'laptop-main')")
+    p_token_create.add_argument(
+        "--scopes",
+        default="read,write",
+        help="Comma-separated scopes: read, write, admin (default: read,write)",
+    )
+    p_token_create.add_argument("--ttl-seconds", type=int, default=None, help="Token lifetime in seconds")
+    p_token_create.add_argument("--expires-at", default=None, help="ISO-8601 UTC expiry timestamp")
+    p_token_create.set_defaults(func=_cmd_token_create)
+
+    p_token_list = token_sub.add_parser("list", help="List issued tokens without secrets or hashes")
+    p_token_list.add_argument("--principal", default=None, help="Filter by principal slug or ID")
+    p_token_list.add_argument("--active-only", action="store_true", help="Exclude revoked tokens")
+    p_token_list.set_defaults(func=_cmd_token_list)
+
+    p_token_revoke = token_sub.add_parser("revoke", help="Revoke a device token by ID or unique prefix")
+    p_token_revoke.add_argument("token_id", help="Token ID or unique prefix")
+    p_token_revoke.set_defaults(func=_cmd_token_revoke)
+
+    p_token_pair = token_sub.add_parser("pair", help="Generate a short-lived single-use device pairing code")
+    p_token_pair.add_argument("--principal", required=True, help="Principal slug or ID")
+    p_token_pair.add_argument("--label", required=True, help="Default device label for the paired token")
+    p_token_pair.add_argument(
+        "--scopes",
+        default="read,write",
+        help="Comma-separated scopes: read, write, admin (default: read,write)",
+    )
+    p_token_pair.add_argument(
+        "--ttl-seconds",
+        type=int,
+        default=600,
+        help="Pairing code TTL in seconds (default: 600)",
+    )
+    p_token_pair.set_defaults(func=_cmd_token_pair)
+
+    p_transfer_owner = sub.add_parser(
+        "transfer-owner",
+        help="Transfer memories and assets from an existing owner_id (default: default) to a principal",
+    )
+    p_transfer_owner.add_argument("--to", required=True, help="Target principal slug or ID")
+    p_transfer_owner.add_argument(
+        "--from",
+        dest="from_owner",
+        default="default",
+        help="Source owner_id (default: default)",
+    )
+    p_transfer_owner.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report matched rows and any conflicts without modifying data",
+    )
+    p_transfer_owner.set_defaults(func=_cmd_transfer_owner)
+
     p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)
+
+    register_remote_parser(sub)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

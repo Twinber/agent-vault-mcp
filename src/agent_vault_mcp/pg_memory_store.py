@@ -15,6 +15,14 @@ from psycopg.rows import dict_row
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
 from .memory_store import DUPLICATE_POLICIES, SEARCH_MODES, _snippet
+from .multiuser import (
+    DEFAULT_OWNER_ID,
+    can_read,
+    can_write,
+    normalize_permission,
+    normalize_resource_type,
+    normalize_visibility,
+)
 from .taxonomy import (
     DEFAULT_ALLOWED_SCOPES,
     MEMORY_ASSET_ROLES,
@@ -40,7 +48,7 @@ CREATE TABLE IF NOT EXISTS memory (
     scope             TEXT NOT NULL,
     title             TEXT NOT NULL,
     body              TEXT NOT NULL,
-    sha256            TEXT UNIQUE NOT NULL,
+    sha256            TEXT NOT NULL,
     idempotency_key   TEXT UNIQUE,
     src               TEXT NOT NULL DEFAULT 'mcp',
     created_at        TEXT NOT NULL,
@@ -52,17 +60,24 @@ CREATE TABLE IF NOT EXISTS memory (
     embedding_model   TEXT,
     status            TEXT NOT NULL DEFAULT 'active',
     supersedes_uid    TEXT,
-    superseded_by_uid TEXT
+    superseded_by_uid TEXT,
+    owner_id          TEXT NOT NULL DEFAULT 'default',
+    visibility        TEXT NOT NULL DEFAULT 'private',
+    UNIQUE (owner_id, sha256)
 );
 
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS supersedes_uid TEXT;
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS superseded_by_uid TEXT;
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
 
 CREATE INDEX IF NOT EXISTS idx_pg_memory_ts ON memory(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_scope ON memory(scope);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_status ON memory(status);
+CREATE INDEX IF NOT EXISTS idx_pg_memory_owner ON memory(owner_id);
+CREATE INDEX IF NOT EXISTS idx_pg_memory_visibility ON memory(visibility);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_tsv ON memory USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_embedding ON memory USING hnsw (embedding vector_cosine_ops);
 
@@ -102,6 +117,18 @@ CREATE TABLE IF NOT EXISTS memory_tag (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_memory_tag_tag ON memory_tag(tag);
+
+CREATE TABLE IF NOT EXISTS resource_grant (
+    resource_type        TEXT NOT NULL,
+    resource_uid         TEXT NOT NULL,
+    grantee_principal_id TEXT NOT NULL,
+    permission           TEXT NOT NULL DEFAULT 'read',
+    created_at           TEXT NOT NULL,
+    PRIMARY KEY (resource_type, resource_uid, grantee_principal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_resource_grant_grantee ON resource_grant(grantee_principal_id);
+CREATE INDEX IF NOT EXISTS idx_pg_resource_grant_resource ON resource_grant(resource_type, resource_uid);
 """
 
 
@@ -141,6 +168,51 @@ class PostgresMemoryStore:
             con.execute("CREATE EXTENSION IF NOT EXISTS vector")
         with self._connect() as con:
             con.execute(_memory_schema_sql(self.embedding_dim))
+            self._migrate_sha256_unique(con)
+            con.commit()
+
+    def _migrate_sha256_unique(self, con: psycopg.Connection[dict[str, Any]]) -> None:
+        """Drop single-column UNIQUE(sha256) constraint/index and ensure composite (owner_id, sha256)."""
+        constraints = con.execute(
+            """
+            SELECT c.conname,
+                   ARRAY_AGG(a.attname ORDER BY u.ord) AS cols
+            FROM pg_constraint c
+            JOIN LATERAL UNNEST(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+            WHERE c.conrelid = 'memory'::regclass
+              AND c.contype = 'u'
+            GROUP BY c.conname
+            """
+        ).fetchall()
+        for row in constraints:
+            if list(row["cols"]) == ["sha256"]:
+                conname = str(row["conname"]).replace('"', '""')
+                con.execute(f'ALTER TABLE memory DROP CONSTRAINT IF EXISTS "{conname}"')
+
+        standalone_idxs = con.execute(
+            """
+            SELECT ic.relname AS idxname,
+                   ARRAY_AGG(a.attname ORDER BY u.ord) AS cols
+            FROM pg_index ix
+            JOIN pg_class ic ON ic.oid = ix.indexrelid
+            JOIN LATERAL UNNEST(ix.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord) ON true
+            JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = u.attnum
+            WHERE ix.indrelid = 'memory'::regclass
+              AND ix.indisunique
+              AND NOT ix.indisprimary
+              AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid)
+            GROUP BY ic.relname
+            """
+        ).fetchall()
+        for row in standalone_idxs:
+            if list(row["cols"]) == ["sha256"]:
+                idxname = str(row["idxname"]).replace('"', '""')
+                con.execute(f'DROP INDEX IF EXISTS "{idxname}"')
+
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_memory_owner_sha256 ON memory(owner_id, sha256)"
+        )
 
     def _connect(self) -> psycopg.Connection[dict[str, Any]]:
         con = psycopg.connect(self.database_url, row_factory=dict_row)
@@ -162,6 +234,80 @@ class PostgresMemoryStore:
         col = f"{alias}.status" if alias else "status"
         return f" AND {col} = 'active'"
 
+    def _visibility_sql(
+        self,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        alias: str = "",
+    ) -> tuple[str, list[Any]]:
+        if is_admin or not principal_id:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        sql = (
+            f" AND ({prefix}owner_id = %s OR {prefix}visibility = 'public'"
+            f" OR ({prefix}visibility = 'shared' AND EXISTS ("
+            f"SELECT 1 FROM resource_grant rg"
+            f" WHERE rg.resource_type = 'memory'"
+            f" AND rg.resource_uid = {prefix}uid"
+            f" AND rg.grantee_principal_id = %s"
+            f")))"
+        )
+        return sql, [principal_id, principal_id]
+
+    def _grants_for_resource(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        resource_type: str,
+        resource_uid: str,
+    ) -> dict[str, str]:
+        rows = con.execute(
+            """
+            SELECT grantee_principal_id, permission
+            FROM resource_grant
+            WHERE resource_type = %s AND resource_uid = %s
+            """,
+            (resource_type, resource_uid),
+        ).fetchall()
+        return {str(r["grantee_principal_id"]): str(r["permission"]) for r in rows}
+
+    def _ensure_read_access(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        row: dict[str, Any],
+        principal_id: str | None,
+        is_admin: bool,
+    ) -> None:
+        if is_admin or not principal_id:
+            return
+        grants = self._grants_for_resource(con, "memory", str(row["uid"]))
+        if not can_read(
+            str(row["owner_id"]),
+            str(row["visibility"]),
+            principal_id,
+            grants,
+            is_admin=is_admin,
+        ):
+            raise PermissionError(f"Access denied to memory '{row['uid']}'")
+
+    def _ensure_write_access(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        row: dict[str, Any],
+        principal_id: str | None,
+        is_admin: bool,
+    ) -> None:
+        if is_admin or not principal_id:
+            return
+        grants = self._grants_for_resource(con, "memory", str(row["uid"]))
+        if not can_write(
+            str(row["owner_id"]),
+            str(row["visibility"]),
+            principal_id,
+            grants,
+            is_admin=is_admin,
+        ):
+            raise PermissionError(f"Write access denied to memory '{row['uid']}'")
+
     def _result_item(self, row: dict[str, Any], tags: list[str] | None = None) -> dict[str, Any]:
         return {
             "uid": row["uid"],
@@ -169,6 +315,8 @@ class PostgresMemoryStore:
             "scope": row["scope"],
             "is_private": self._is_private(row["scope"]),
             "status": row.get("status", "active"),
+            "owner_id": row.get("owner_id", DEFAULT_OWNER_ID),
+            "visibility": row.get("visibility", "private"),
             "title": row["title"],
             "snippet": _snippet(row["body"]),
             "tags": list(tags) if tags is not None else [],
@@ -325,36 +473,52 @@ class PostgresMemoryStore:
             logger.warning("Embedding unavailable during PostgreSQL write: %s", exc)
             return None
 
-    def _resolve_uid_row(self, con: psycopg.Connection[dict[str, Any]], uid_prefix: str) -> dict[str, Any]:
+    def _resolve_uid_row(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        uid_prefix: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        require_write: bool = False,
+    ) -> dict[str, Any]:
         clean = uid_prefix.strip()
         if not clean:
             raise ValueError("uid must not be empty")
         exact = con.execute(
             """
             SELECT id, uid, ts, scope, title, body, sha256, src, created_at,
-                   status, supersedes_uid, superseded_by_uid
+                   status, supersedes_uid, superseded_by_uid, owner_id, visibility
             FROM memory
             WHERE uid = %s
             """,
             (clean,),
         ).fetchone()
         if exact is not None:
+            if require_write:
+                self._ensure_write_access(con, exact, principal_id, is_admin)
+            else:
+                self._ensure_read_access(con, exact, principal_id, is_admin)
             return exact
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="m")
         matches = con.execute(
-            """
-            SELECT id, uid, ts, scope, title, body, sha256, src, created_at,
-                   status, supersedes_uid, superseded_by_uid
-            FROM memory
-            WHERE uid LIKE %s
+            f"""
+            SELECT m.id, m.uid, m.ts, m.scope, m.title, m.body, m.sha256, m.src, m.created_at,
+                   m.status, m.supersedes_uid, m.superseded_by_uid, m.owner_id, m.visibility
+            FROM memory m
+            WHERE m.uid LIKE %s{vis_sql}
             LIMIT 5
             """,
-            (f"{clean}%",),
+            [f"{clean}%", *vis_params],
         ).fetchall()
         if not matches:
             raise ValueError(f"Memory not found for uid '{clean}'")
         if len(matches) > 1:
             raise ValueError(f"Ambiguous uid prefix '{clean}' ({len(matches)}+ matches)")
-        return matches[0]
+        row = matches[0]
+        if require_write:
+            self._ensure_write_access(con, row, principal_id, is_admin)
+        return row
 
     def _auto_weave_one(
         self,
@@ -363,16 +527,22 @@ class PostgresMemoryStore:
         vec: list[float],
         max_links: int = 3,
         min_similarity: float = 0.45,
+        owner_id: str | None = None,
     ) -> None:
+        owner_clause = " AND owner_id = %s" if owner_id is not None else ""
+        params: list[Any] = [vec, memory_id]
+        if owner_id is not None:
+            params.append(owner_id)
+        params.extend([vec, max_links])
         neighbors = con.execute(
-            """
+            f"""
             SELECT id, 1.0 - (embedding <=> %s::vector) AS similarity
             FROM memory
-            WHERE embedding IS NOT NULL AND id != %s AND status = 'active'
+            WHERE embedding IS NOT NULL AND id != %s AND status = 'active'{owner_clause}
             ORDER BY embedding <=> %s::vector ASC
             LIMIT %s
             """,
-            (vec, memory_id, vec, max_links),
+            params,
         ).fetchall()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         for r in neighbors:
@@ -429,6 +599,8 @@ class PostgresMemoryStore:
         dedup_threshold: float | None = None,
         on_duplicate: str = "warn",
         tags: list[str] | None = None,
+        owner_id: str = DEFAULT_OWNER_ID,
+        visibility: str = "private",
     ) -> dict[str, Any]:
         """Insert a memory entry idempotently with taxonomy control, resilient embedding & semantic dedup."""
         clean_title = title.strip()
@@ -437,6 +609,8 @@ class PostgresMemoryStore:
             raise ValueError("title and body must not be empty")
 
         clean_scope, scope_warning = normalize_scope(scope, self.allowed_scopes, self.scope_policy)
+        clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+        clean_visibility = normalize_visibility(visibility)
 
         dup_policy = (on_duplicate or "warn").strip().lower()
         if dup_policy not in DUPLICATE_POLICIES:
@@ -455,15 +629,19 @@ class PostgresMemoryStore:
         with self._connect() as con:
             if clean_idem is not None:
                 existing = con.execute(
-                    "SELECT uid, ts, scope, title FROM memory WHERE idempotency_key = %s",
+                    "SELECT uid, ts, scope, title, owner_id, visibility FROM memory WHERE idempotency_key = %s",
                     (clean_idem,),
                 ).fetchone()
                 if existing is not None:
+                    if str(existing["owner_id"]) != clean_owner:
+                        raise PermissionError(
+                            f"idempotency_key '{clean_idem}' is already owned by another principal"
+                        )
                     return {"created": False, "reason": "idempotency_key", **existing}
 
             existing_hash = con.execute(
-                "SELECT uid, ts, scope, title FROM memory WHERE sha256 = %s",
-                (digest_hex,),
+                "SELECT uid, ts, scope, title, owner_id, visibility FROM memory WHERE owner_id = %s AND sha256 = %s",
+                (clean_owner, digest_hex),
             ).fetchone()
             if existing_hash is not None:
                 return {"created": False, "reason": "sha256", **existing_hash}
@@ -480,11 +658,11 @@ class PostgresMemoryStore:
                     SELECT uid, ts, scope, title,
                            1.0 - (embedding <=> %s::vector) AS similarity
                     FROM memory
-                    WHERE embedding IS NOT NULL AND status = 'active'
+                    WHERE embedding IS NOT NULL AND status = 'active' AND owner_id = %s
                     ORDER BY embedding <=> %s::vector ASC
                     LIMIT 3
                     """,
-                    (vec, vec),
+                    (vec, clean_owner, vec),
                 ).fetchall()
             for r in cands:
                 sim = float(r["similarity"])
@@ -511,14 +689,32 @@ class PostgresMemoryStore:
         with self._connect() as con:
             tag_res = self._resolve_tags_in_con(con, tags, persist=True)
             final_tags = tag_res["tags"]
-            uid = self._allocate_uid(con, digest_hex)
+            uid_seed = digest_hex if clean_owner == DEFAULT_OWNER_ID else hashlib.sha256(
+                f"{clean_owner}\n{digest_hex}".encode("utf-8")
+            ).hexdigest()
+            uid = self._allocate_uid(con, uid_seed)
             row = con.execute(
                 """
-                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, created_at, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active')
+                INSERT INTO memory (
+                    uid, ts, scope, title, body, sha256, idempotency_key, src,
+                    created_at, status, owner_id, visibility
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, %s)
                 RETURNING id
                 """,
-                (uid, entry_ts, clean_scope, clean_title, clean_body, digest_hex, clean_idem, src, created_at),
+                (
+                    uid,
+                    entry_ts,
+                    clean_scope,
+                    clean_title,
+                    clean_body,
+                    digest_hex,
+                    clean_idem,
+                    src,
+                    created_at,
+                    clean_owner,
+                    clean_visibility,
+                ),
             ).fetchone()
             memory_id = int(row["id"])
             self._insert_memory_tags(con, uid, final_tags)
@@ -532,7 +728,7 @@ class PostgresMemoryStore:
                         "UPDATE memory SET embedding = %s, embedding_model = %s WHERE id = %s",
                         (vec, self.embedder.model_name, memory_id),
                     )
-                    self._auto_weave_one(con, memory_id, vec)
+                    self._auto_weave_one(con, memory_id, vec, owner_id=clean_owner)
                     con.commit()
                 embedded = True
             except Exception as exc:
@@ -545,6 +741,8 @@ class PostgresMemoryStore:
             "scope": clean_scope,
             "is_private": self._is_private(clean_scope),
             "status": "active",
+            "owner_id": clean_owner,
+            "visibility": clean_visibility,
             "title": clean_title,
             "tags": final_tags,
             "sha256": digest_hex,
@@ -566,17 +764,33 @@ class PostgresMemoryStore:
         detach_asset_uids: list[str] | None = None,
         replace_assets: bool = False,
         src: str = "mcp",
+        visibility: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Create a new active memory that supersedes target_uid while preserving immutable history."""
         now_utc = datetime.now(timezone.utc)
         created_at = now_utc.isoformat(timespec="seconds")
 
         with self._connect() as con:
-            target = self._resolve_uid_row(con, target_uid)
+            target = self._resolve_uid_row(
+                con,
+                target_uid,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                require_write=True,
+            )
             if target["status"] == "superseded":
                 raise ValueError(
                     f"Memory '{target['uid']}' is already superseded by '{target['superseded_by_uid']}'."
                 )
+
+            target_owner = str(target["owner_id"])
+            new_visibility = (
+                str(target["visibility"])
+                if visibility is None
+                else normalize_visibility(visibility)
+            )
 
             new_title = target["title"] if title is None else title.strip()
             new_body = target["body"] if body is None else body.strip()
@@ -602,12 +816,18 @@ class PostgresMemoryStore:
             digest_hex = hashlib.sha256(
                 f"{clean_scope}\n{new_title}\n{new_body}".encode("utf-8")
             ).hexdigest()
-            if con.execute("SELECT 1 FROM memory WHERE sha256 = %s", (digest_hex,)).fetchone():
+            if con.execute(
+                "SELECT 1 FROM memory WHERE owner_id = %s AND sha256 = %s",
+                (target_owner, digest_hex),
+            ).fetchone():
                 digest_hex = hashlib.sha256(
                     f"{digest_hex}\nsupersedes:{target['uid']}".encode("utf-8")
                 ).hexdigest()
                 salt = 1
-                while con.execute("SELECT 1 FROM memory WHERE sha256 = %s", (digest_hex,)).fetchone():
+                while con.execute(
+                    "SELECT 1 FROM memory WHERE owner_id = %s AND sha256 = %s",
+                    (target_owner, digest_hex),
+                ).fetchone():
                     salt += 1
                     digest_hex = hashlib.sha256(
                         f"{digest_hex}\n{salt}".encode("utf-8")
@@ -618,12 +838,24 @@ class PostgresMemoryStore:
                 """
                 INSERT INTO memory (
                     uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
-                    status, supersedes_uid, superseded_by_uid
+                    status, supersedes_uid, superseded_by_uid, owner_id, visibility
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, 'active', %s, NULL)
+                VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, 'active', %s, NULL, %s, %s)
                 RETURNING id
                 """,
-                (new_uid, entry_ts, clean_scope, new_title, new_body, digest_hex, src, created_at, target["uid"]),
+                (
+                    new_uid,
+                    entry_ts,
+                    clean_scope,
+                    new_title,
+                    new_body,
+                    digest_hex,
+                    src,
+                    created_at,
+                    target["uid"],
+                    target_owner,
+                    new_visibility,
+                ),
             ).fetchone()
             new_id = int(row["id"])
 
@@ -632,6 +864,19 @@ class PostgresMemoryStore:
                 (new_uid, target["id"]),
             )
             self._insert_memory_tags(con, new_uid, final_tags)
+
+            # Inherit resource grants on supersede so sharing stays intact.
+            con.execute(
+                """
+                INSERT INTO resource_grant
+                    (resource_type, resource_uid, grantee_principal_id, permission, created_at)
+                SELECT 'memory', %s, grantee_principal_id, permission, %s
+                FROM resource_grant
+                WHERE resource_type = 'memory' AND resource_uid = %s
+                ON CONFLICT (resource_type, resource_uid, grantee_principal_id) DO NOTHING
+                """,
+                (new_uid, created_at, target["uid"]),
+            )
 
             if not replace_assets:
                 con.execute(
@@ -683,7 +928,7 @@ class PostgresMemoryStore:
                         "UPDATE memory SET embedding = %s, embedding_model = %s WHERE id = %s",
                         (vec, self.embedder.model_name, new_id),
                     )
-                    self._auto_weave_one(con, new_id, vec)
+                    self._auto_weave_one(con, new_id, vec, owner_id=target_owner)
                     con.commit()
                 embedded = True
             except Exception as exc:
@@ -697,6 +942,8 @@ class PostgresMemoryStore:
             "scope": clean_scope,
             "is_private": self._is_private(clean_scope),
             "status": "active",
+            "owner_id": target_owner,
+            "visibility": new_visibility,
             "title": new_title,
             "tags": final_tags,
             "asset_uids": final_asset_uids,
@@ -714,6 +961,8 @@ class PostgresMemoryStore:
         exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Search memories using hybrid RRF (tsvector + pgvector), semantic, lexical, or recent mode."""
         clean_mode = (mode or "hybrid").strip().lower()
@@ -734,6 +983,7 @@ class PostgresMemoryStore:
         scope_params: list[Any] = [scope.strip()] if (scope and scope.strip()) else []
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
         status_sql = self._status_sql(include_superseded, alias="")
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
         norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
         tag_sql = (
             " AND EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
@@ -742,15 +992,15 @@ class PostgresMemoryStore:
         )
         tag_params: list[Any] = [norm_tag] if norm_tag else []
 
-        filter_sql = scope_sql + priv_sql + status_sql + tag_sql
-        filter_params = [*scope_params, *priv_params, *tag_params]
+        filter_sql = scope_sql + priv_sql + status_sql + tag_sql + vis_sql
+        filter_params = [*scope_params, *priv_params, *tag_params, *vis_params]
         cand_limit = max(clamped_limit * 5, 50)
 
         if strategy == "recent":
             with self._connect() as con:
                 rows = con.execute(
                     f"""
-                    SELECT uid, ts, scope, status, title, body
+                    SELECT uid, ts, scope, status, owner_id, visibility, title, body
                     FROM memory
                     WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
                     ORDER BY ts DESC, id DESC
@@ -770,7 +1020,7 @@ class PostgresMemoryStore:
             with self._connect() as con:
                 raw_lex = con.execute(
                     f"""
-                    SELECT uid, ts, scope, status, title, body,
+                    SELECT uid, ts, scope, status, owner_id, visibility, title, body,
                            ts_rank_cd(tsv, plainto_tsquery('simple', %s)) AS lex_rank
                     FROM memory
                     WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
@@ -789,7 +1039,7 @@ class PostgresMemoryStore:
                 with self._connect() as con:
                     raw_vec = con.execute(
                         f"""
-                        SELECT uid, ts, scope, status, title, body,
+                        SELECT uid, ts, scope, status, owner_id, visibility, title, body,
                                1.0 - (embedding <=> %s::vector) AS similarity
                         FROM memory
                         WHERE embedding IS NOT NULL{filter_sql}
@@ -837,10 +1087,16 @@ class PostgresMemoryStore:
             response["degraded"] = degraded
         return response
 
-    def get(self, uid: str) -> dict[str, Any]:
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Return the complete memory entry for a uid or unique prefix."""
         with self._connect() as con:
-            row = self._resolve_uid_row(con, uid)
+            row = self._resolve_uid_row(con, uid, principal_id=principal_id, is_admin=is_admin)
             tags = self._tags_for_uids(con, [row["uid"]]).get(row["uid"], [])
             asset_links = self._asset_links_for_uid(con, row["uid"])
         return {
@@ -851,6 +1107,8 @@ class PostgresMemoryStore:
             "status": row["status"],
             "supersedes_uid": row["supersedes_uid"],
             "superseded_by_uid": row["superseded_by_uid"],
+            "owner_id": row["owner_id"],
+            "visibility": row["visibility"],
             "title": row["title"],
             "body": row["body"],
             "tags": tags,
@@ -868,24 +1126,28 @@ class PostgresMemoryStore:
         exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Return a compact low-token overview (total, scopes, top_tags, and titles only)."""
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
-        priv_sql, priv_params = self._private_sql(exclude_private, alias="")
-        status_sql = self._status_sql(include_superseded, alias="")
-        base_where = f"WHERE 1=1{priv_sql}{status_sql}"
+        priv_sql, priv_params = self._private_sql(exclude_private, alias="memory")
+        status_sql = self._status_sql(include_superseded, alias="memory")
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
+        base_where = f"WHERE 1=1{priv_sql}{status_sql}{vis_sql}"
+        base_params = [*priv_params, *vis_params]
 
         where_parts = ["1=1"]
         params: list[Any] = []
         if not include_superseded:
-            where_parts.append("status = 'active'")
+            where_parts.append("memory.status = 'active'")
         if scope and scope.strip():
-            where_parts.append("scope = %s")
+            where_parts.append("memory.scope = %s")
             params.append(scope.strip())
         if exclude_private and self.private_scopes:
-            where_parts.append("NOT (LOWER(scope) = ANY(%s))")
+            where_parts.append("NOT (LOWER(memory.scope) = ANY(%s))")
             params.append(sorted(self.private_scopes))
         norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
         if norm_tag:
@@ -893,17 +1155,21 @@ class PostgresMemoryStore:
                 "EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
             )
             params.append(norm_tag)
+        if vis_sql:
+            where_parts.append(vis_sql.removeprefix(" AND "))
+            params.extend(vis_params)
 
         priv_sql_m, priv_params_m = self._private_sql(exclude_private, alias="m")
         status_sql_m = self._status_sql(include_superseded, alias="m")
+        vis_sql_m, vis_params_m = self._visibility_sql(principal_id, is_admin, alias="m")
 
         with self._connect() as con:
             total = int(
-                con.execute(f"SELECT COUNT(*) AS c FROM memory {base_where}", priv_params).fetchone()["c"]
+                con.execute(f"SELECT COUNT(*) AS c FROM memory {base_where}", base_params).fetchone()["c"]
             )
             scope_rows = con.execute(
                 f"SELECT scope, COUNT(*) AS cnt FROM memory {base_where} GROUP BY scope ORDER BY cnt DESC, scope ASC",
-                priv_params,
+                base_params,
             ).fetchall()
             scopes_dict = {r["scope"]: int(r["cnt"]) for r in scope_rows}
 
@@ -912,19 +1178,19 @@ class PostgresMemoryStore:
                 SELECT mt.tag, COUNT(*) AS cnt
                 FROM memory_tag mt
                 JOIN memory m ON m.uid = mt.memory_uid
-                WHERE 1=1{priv_sql_m}{status_sql_m}
+                WHERE 1=1{priv_sql_m}{status_sql_m}{vis_sql_m}
                 GROUP BY mt.tag
                 ORDER BY cnt DESC, mt.tag ASC
                 LIMIT 15
                 """,
-                priv_params_m,
+                [*priv_params_m, *vis_params_m],
             ).fetchall()
             top_tags = [{"tag": r["tag"], "count": int(r["cnt"])} for r in top_tag_rows]
 
             params.extend([clamped_limit, clamped_offset])
             rows = con.execute(
                 f"""
-                SELECT uid, ts, scope, status, title
+                SELECT uid, ts, scope, status, owner_id, visibility, title
                 FROM memory
                 WHERE {' AND '.join(where_parts)}
                 ORDER BY ts DESC, id DESC
@@ -952,24 +1218,29 @@ class PostgresMemoryStore:
         uid: str,
         window: int = 2,
         include_superseded: bool = False,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Return chronological context entries before and after a target memory."""
         clamped_window = max(1, min(int(window), 10))
         with self._connect() as con:
-            target = self._resolve_uid_row(con, uid)
+            target = self._resolve_uid_row(con, uid, principal_id=principal_id, is_admin=is_admin)
+            vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
             if include_superseded:
                 ordered = con.execute(
-                    "SELECT id, uid, ts, scope, status, title, body FROM memory ORDER BY ts ASC, id ASC"
+                    f"SELECT id, uid, ts, scope, status, owner_id, visibility, title, body FROM memory WHERE 1=1{vis_sql} ORDER BY ts ASC, id ASC",
+                    vis_params,
                 ).fetchall()
             else:
                 ordered = con.execute(
-                    """
-                    SELECT id, uid, ts, scope, status, title, body
+                    f"""
+                    SELECT id, uid, ts, scope, status, owner_id, visibility, title, body
                     FROM memory
-                    WHERE status = 'active' OR id = %s
+                    WHERE (status = 'active' OR id = %s){vis_sql}
                     ORDER BY ts ASC, id ASC
                     """,
-                    (target["id"],),
+                    [target["id"], *vis_params],
                 ).fetchall()
 
             idx = next(i for i, r in enumerate(ordered) if r["id"] == target["id"])
@@ -987,35 +1258,44 @@ class PostgresMemoryStore:
         ]
         return {"target_uid": target["uid"], "window": clamped_window, "entries": items}
 
-    def digest(self, budget: int = 400, exclude_private: bool = False) -> dict[str, Any]:
+    def digest(
+        self,
+        budget: int = 400,
+        exclude_private: bool = False,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Return 1 random older active memory (serendipity) + up to 3 recent active memories within char budget."""
         clamped_budget = max(100, min(int(budget), 1500))
         char_limit = clamped_budget * 4
 
-        priv_sql, priv_params = self._private_sql(exclude_private, alias="")
+        priv_sql, priv_params = self._private_sql(exclude_private, alias="memory")
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
+        filter_params = [*priv_params, *vis_params]
         with self._connect() as con:
             recent_rows = con.execute(
                 f"""
-                SELECT id, uid, ts, scope, status, title, body
+                SELECT id, uid, ts, scope, status, owner_id, visibility, title, body
                 FROM memory
-                WHERE status = 'active'{priv_sql}
+                WHERE status = 'active'{priv_sql}{vis_sql}
                 ORDER BY ts DESC, id DESC
                 LIMIT 3
                 """,
-                priv_params,
+                filter_params,
             ).fetchall()
             recent_ids = [r["id"] for r in recent_rows]
             serendipity = None
             if recent_ids:
                 serendipity = con.execute(
                     f"""
-                    SELECT id, uid, ts, scope, status, title, body
+                    SELECT id, uid, ts, scope, status, owner_id, visibility, title, body
                     FROM memory
-                    WHERE status = 'active' AND NOT (id = ANY(%s)){priv_sql}
+                    WHERE status = 'active' AND NOT (id = ANY(%s)){priv_sql}{vis_sql}
                     ORDER BY RANDOM()
                     LIMIT 1
                     """,
-                    [recent_ids, *priv_params],
+                    [recent_ids, *filter_params],
                 ).fetchone()
 
             uids = [r["uid"] for r in recent_rows]
@@ -1035,6 +1315,8 @@ class PostgresMemoryStore:
                 "ts": row["ts"],
                 "scope": row["scope"],
                 "is_private": self._is_private(row["scope"]),
+                "owner_id": row["owner_id"],
+                "visibility": row["visibility"],
                 "title": row["title"],
                 "snippet": text,
                 "tags": tag_map.get(row["uid"], []),
@@ -1051,7 +1333,15 @@ class PostgresMemoryStore:
 
         return {"budget": clamped_budget, "count": len(items), "digest": items}
 
-    def link_asset(self, memory_uid: str, asset_uid: str, role: str = "attachment") -> dict[str, Any]:
+    def link_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        role: str = "attachment",
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Link a memory and an asset by stable UIDs."""
         clean_asset_uid = (asset_uid or "").strip()
         if not clean_asset_uid:
@@ -1062,7 +1352,9 @@ class PostgresMemoryStore:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         with self._connect() as con:
-            mem = self._resolve_uid_row(con, memory_uid)
+            mem = self._resolve_uid_row(
+                con, memory_uid, principal_id=principal_id, is_admin=is_admin, require_write=True
+            )
             con.execute(
                 """
                 INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at)
@@ -1082,13 +1374,22 @@ class PostgresMemoryStore:
             "created_at": now,
         }
 
-    def unlink_asset(self, memory_uid: str, asset_uid: str) -> dict[str, Any]:
+    def unlink_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         """Remove a memory-to-asset link."""
         clean_asset_uid = (asset_uid or "").strip()
         if not clean_asset_uid:
             raise ValueError("asset_uid must not be empty")
         with self._connect() as con:
-            mem = self._resolve_uid_row(con, memory_uid)
+            mem = self._resolve_uid_row(
+                con, memory_uid, principal_id=principal_id, is_admin=is_admin, require_write=True
+            )
             cur = con.execute(
                 "DELETE FROM memory_asset WHERE memory_uid = %s AND asset_uid = %s",
                 (mem["uid"], clean_asset_uid),
@@ -1100,29 +1401,142 @@ class PostgresMemoryStore:
             "asset_uid": clean_asset_uid,
         }
 
-    def get_asset_links(self, memory_uid: str) -> list[dict[str, Any]]:
+    def get_asset_links(
+        self,
+        memory_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return asset links for a memory UID or unique prefix."""
         with self._connect() as con:
-            mem = self._resolve_uid_row(con, memory_uid)
+            mem = self._resolve_uid_row(con, memory_uid, principal_id=principal_id, is_admin=is_admin)
             return self._asset_links_for_uid(con, mem["uid"])
 
-    def get_memory_links_for_asset(self, asset_uid: str) -> list[dict[str, Any]]:
+    def get_memory_links_for_asset(
+        self,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return all memories linked to a given asset UID."""
         clean_asset_uid = (asset_uid or "").strip()
         if not clean_asset_uid:
             return []
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="m")
         with self._connect() as con:
             rows = con.execute(
-                """
-                SELECT m.uid, m.scope, m.title, m.ts, ma.role, m.status
+                f"""
+                SELECT m.uid, m.scope, m.title, m.ts, ma.role, m.status, m.owner_id, m.visibility
                 FROM memory_asset ma
                 JOIN memory m ON m.uid = ma.memory_uid
-                WHERE ma.asset_uid = %s
+                WHERE ma.asset_uid = %s{vis_sql}
                 ORDER BY m.ts DESC, m.id DESC
                 """,
-                (clean_asset_uid,),
+                [clean_asset_uid, *vis_params],
             ).fetchall()
         return [{**r, "is_private": self._is_private(r["scope"])} for r in rows]
+
+    def grant_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+        permission: str = "read",
+    ) -> dict[str, Any]:
+        """Grant read or write access on a resource UID to a principal ID."""
+        rtype = normalize_resource_type(resource_type)
+        perm = normalize_permission(permission)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "memory":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            con.execute(
+                """
+                INSERT INTO resource_grant
+                    (resource_type, resource_uid, grantee_principal_id, permission, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (resource_type, resource_uid, grantee_principal_id) DO UPDATE SET
+                    permission = EXCLUDED.permission,
+                    created_at = EXCLUDED.created_at
+                """,
+                (rtype, uid, grantee, perm, now),
+            )
+            con.commit()
+        return {
+            "granted": True,
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+            "permission": perm,
+            "created_at": now,
+        }
+
+    def revoke_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+    ) -> dict[str, Any]:
+        """Revoke a principal's explicit grant on a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        grantee = (grantee_principal_id or "").strip()
+        if not grantee:
+            raise ValueError("grantee_principal_id must not be empty")
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "memory":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            cur = con.execute(
+                """
+                DELETE FROM resource_grant
+                WHERE resource_type = %s AND resource_uid = %s AND grantee_principal_id = %s
+                """,
+                (rtype, uid, grantee),
+            )
+            con.commit()
+        return {
+            "revoked": bool(cur.rowcount and cur.rowcount > 0),
+            "resource_type": rtype,
+            "resource_uid": uid,
+            "grantee_principal_id": grantee,
+        }
+
+    def list_grants(
+        self,
+        resource_type: str,
+        resource_uid: str,
+    ) -> list[dict[str, Any]]:
+        """List explicit grants attached to a resource UID."""
+        rtype = normalize_resource_type(resource_type)
+        with self._connect() as con:
+            uid = resource_uid.strip()
+            if not uid:
+                raise ValueError("resource_uid must not be empty")
+            if rtype == "memory":
+                row = self._resolve_uid_row(con, uid, is_admin=True)
+                uid = str(row["uid"])
+            rows = con.execute(
+                """
+                SELECT resource_type, resource_uid, grantee_principal_id, permission, created_at
+                FROM resource_grant
+                WHERE resource_type = %s AND resource_uid = %s
+                ORDER BY created_at ASC, grantee_principal_id ASC
+                """,
+                (rtype, uid),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_linked_asset_uids(self) -> set[str]:
         """Return the set of distinct asset UIDs linked to any memory."""
@@ -1337,13 +1751,15 @@ class PostgresMemoryStore:
                 status = str(r.get("status") or "active").strip().lower()
                 if status not in ("active", "superseded"):
                     status = "active"
+                owner_id = str(r.get("owner_id") or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+                visibility = normalize_visibility(r.get("visibility"), default="private")
                 cur = con.execute(
                     """
                     INSERT INTO memory (
                         uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
-                        status, supersedes_uid, superseded_by_uid
+                        status, supersedes_uid, superseded_by_uid, owner_id, visibility
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT DO NOTHING
                     """,
                     (
@@ -1359,6 +1775,8 @@ class PostgresMemoryStore:
                         status,
                         r.get("supersedes_uid"),
                         r.get("superseded_by_uid"),
+                        owner_id,
+                        visibility,
                     ),
                 )
                 if cur.rowcount:
@@ -1464,7 +1882,7 @@ class PostgresMemoryStore:
         with self._connect() as con:
             rows = con.execute(
                 """
-                SELECT id, embedding
+                SELECT id, owner_id, embedding
                 FROM memory
                 WHERE embedding IS NOT NULL AND status = 'active'
                 ORDER BY id ASC
@@ -1474,15 +1892,16 @@ class PostgresMemoryStore:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for src in rows:
                 src_id = int(src["id"])
+                src_owner = str(src["owner_id"])
                 neighbors = con.execute(
                     """
                     SELECT id, 1.0 - (embedding <=> %s::vector) AS similarity
                     FROM memory
-                    WHERE embedding IS NOT NULL AND id != %s AND status = 'active'
+                    WHERE embedding IS NOT NULL AND id != %s AND status = 'active' AND owner_id = %s
                     ORDER BY embedding <=> %s::vector ASC
                     LIMIT %s
                     """,
-                    (src["embedding"], src_id, src["embedding"], clamped_k),
+                    (src["embedding"], src_id, src_owner, src["embedding"], clamped_k),
                 ).fetchall()
                 for n in neighbors:
                     sim = float(n["similarity"])
@@ -1518,25 +1937,28 @@ class PostgresMemoryStore:
         min_similarity: float = 0.35,
         exclude_private: bool = False,
         include_superseded: bool = False,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         """Return semantically linked memories from memory_link, falling back to live pgvector kNN."""
         clamped_limit = max(1, min(int(limit), 20))
         thresh = max(0.0, min(float(min_similarity), 1.0))
 
         with self._connect() as con:
-            target = self._resolve_uid_row(con, uid)
+            target = self._resolve_uid_row(con, uid, principal_id=principal_id, is_admin=is_admin)
             priv_sql, priv_params = self._private_sql(exclude_private, alias="m")
             status_sql = self._status_sql(include_superseded, alias="m")
+            vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="m")
             rows = con.execute(
                 f"""
-                SELECT m.uid, m.ts, m.scope, m.status, m.title, m.body, l.similarity, l.kind
+                SELECT m.uid, m.ts, m.scope, m.status, m.owner_id, m.visibility, m.title, m.body, l.similarity, l.kind
                 FROM memory_link l
                 JOIN memory m ON m.id = l.dst_id
-                WHERE l.src_id = %s AND l.similarity >= %s{priv_sql}{status_sql}
+                WHERE l.src_id = %s AND l.similarity >= %s{priv_sql}{status_sql}{vis_sql}
                 ORDER BY l.similarity DESC, m.ts DESC
                 LIMIT %s
                 """,
-                [target["id"], thresh, *priv_params, clamped_limit],
+                [target["id"], thresh, *priv_params, *vis_params, clamped_limit],
             ).fetchall()
 
             source = "graph"
@@ -1556,14 +1978,21 @@ class PostgresMemoryStore:
                 if emb_row and emb_row["embedding"] is not None:
                     live_rows = con.execute(
                         f"""
-                        SELECT m.uid, m.ts, m.scope, m.status, m.title, m.body,
+                        SELECT m.uid, m.ts, m.scope, m.status, m.owner_id, m.visibility, m.title, m.body,
                                1.0 - (m.embedding <=> %s::vector) AS similarity
                         FROM memory m
-                        WHERE m.embedding IS NOT NULL AND m.id != %s{priv_sql}{status_sql}
+                        WHERE m.embedding IS NOT NULL AND m.id != %s{priv_sql}{status_sql}{vis_sql}
                         ORDER BY m.embedding <=> %s::vector ASC
                         LIMIT %s
                         """,
-                        [emb_row["embedding"], target["id"], *priv_params, emb_row["embedding"], clamped_limit],
+                        [
+                            emb_row["embedding"],
+                            target["id"],
+                            *priv_params,
+                            *vis_params,
+                            emb_row["embedding"],
+                            clamped_limit,
+                        ],
                     ).fetchall()
                     items = [
                         {
@@ -1624,7 +2053,7 @@ class PostgresMemoryStore:
             rows = con.execute(
                 f"""
                 SELECT uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
-                       status, supersedes_uid, superseded_by_uid
+                       status, supersedes_uid, superseded_by_uid, owner_id, visibility
                 FROM memory
                 WHERE 1=1{priv_sql}
                 ORDER BY ts ASC, id ASC
@@ -1672,6 +2101,44 @@ class PostgresMemoryStore:
             ).fetchall()
             con.commit()
         return {"memory_asset": memory_asset, "tag_vocab": tag_vocab}
+
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """Safely reassign memories from one owner_id to another without losing data."""
+        src = (from_owner_id or "").strip()
+        dst = (to_owner_id or "").strip()
+        if not src or not dst:
+            raise ValueError("from_owner_id and to_owner_id must not be empty")
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT id, uid, sha256 FROM memory WHERE owner_id = %s ORDER BY id ASC",
+                (src,),
+            ).fetchall()
+            matched = len(rows)
+            if src == dst or matched == 0:
+                return {"matched": matched, "updated": 0, "skipped_conflicts": 0}
+            conflicts = 0
+            to_update: list[int] = []
+            for r in rows:
+                dup = con.execute(
+                    "SELECT 1 FROM memory WHERE owner_id = %s AND sha256 = %s LIMIT 1",
+                    (dst, r["sha256"]),
+                ).fetchone()
+                if dup is not None:
+                    conflicts += 1
+                else:
+                    to_update.append(int(r["id"]))
+            if dry_run:
+                return {"matched": matched, "updated": 0, "skipped_conflicts": conflicts}
+            for mid in to_update:
+                con.execute("UPDATE memory SET owner_id = %s WHERE id = %s", (dst, mid))
+            con.commit()
+            return {"matched": matched, "updated": len(to_update), "skipped_conflicts": conflicts}
 
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity and pgvector extension presence."""
