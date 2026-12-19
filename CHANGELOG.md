@@ -20,12 +20,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added MCP `ServerMiddleware` enforcing `read`/`write`/`admin` scopes on `tools/call` requests, plus `write` scope enforcement on `POST /assets/upload`.
   - Added unauthenticated `POST /auth/pair` endpoint for single-use pairing code redemption.
 - **Auth & token CLI commands (`src/agent_vault_mcp/cli.py`):**
-  - Added `agent-vault principal create|list` and `agent-vault token create|list|revoke|pair`.
+  - Added `agent-vault principal create|list|set-password` and `agent-vault token create|list|revoke|pair`.
   - Extended `agent-vault backup` (SQLite) to include `auth.db` when present.
+- **MCP OAuth 2.1, Device Flow (RFC 8628), Google OIDC & `/devices` console (`src/agent_vault_mcp/oauth.py`, `auth_store.py`, `server.py`):**
+  - Added RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource` and `/mcp` suffix) and `WWW-Authenticate: Bearer resource_metadata=...` on `401`.
+  - Added RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
+  - Added RFC 7591 Dynamic Client Registration (`POST /oauth/register`) restricting redirect URIs to HTTPS or loopback HTTP.
+  - Added Authorization Code + mandatory PKCE (`S256`) flow (`/oauth/authorize` + `/oauth/token`), rotating refresh tokens (`avmr_`) with replay-family revocation, and RFC 7009 token revocation (`POST /oauth/revoke`).
+  - Added OAuth 2.0 Device Authorization Grant (`POST /oauth/device/code` + `/device`) for headless CLI, mobile, and remote agents.
+  - Added Google OIDC sign-in (`/oauth/google/start`, `/oauth/google/callback`) using stdlib HTTP with fail-closed `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS` / `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, admin role promotion via `AGENT_VAULT_GOOGLE_ADMIN_EMAILS`, and optional principal auto-provisioning.
+  - Added local `scrypt` password sign-in (`/login`, `/logout`) and CSRF-protected self-service `/devices` console to inspect and revoke access tokens and refresh sessions without SSH.
+  - Extended dual-backend `AuthStore` / `PostgresAuthStore` with idempotent migrations (`email`, `external_provider`, `external_subject`, `password_hash` on `principals`, plus `oauth_clients`, `oauth_codes`, `oauth_refresh_tokens`, and `oauth_device_codes`).
+  - Added `tests/test_v05_oauth_oidc.py` verifying OAuth 2.1, Google OIDC, Device Flow, CSRF, open-redirect protection, and zero-data-loss preservation of pre-existing memories/assets/links across token issuance on both SQLite and PostgreSQL.
 
 ### Changed
 - Added `allow_legacy_token` (`AGENT_VAULT_ALLOW_LEGACY_TOKEN`, default `true`) and `auth_db_path` (`<data_dir>/db/auth.db`) to `Settings`.
-- Extended `/healthz` with `legacy_token_fallback`.
+- Extended `/healthz` with `legacy_token_fallback`, `oauth_enabled`, and `google_oidc_enabled`.
 - Bumped package version to `0.5.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`).
 
 ## [0.4.0] - 2026-12-19

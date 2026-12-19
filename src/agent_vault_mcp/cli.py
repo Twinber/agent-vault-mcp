@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sqlite3
+import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -296,6 +298,25 @@ def _cmd_principal_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_principal_set_password(args: argparse.Namespace) -> int:
+    from .oauth import hash_password
+
+    settings = Settings.from_env(require_token=False)
+    auth = build_auth_store(settings)
+    if args.password_stdin:
+        password = sys.stdin.read().rstrip("\r\n")
+    else:
+        password = getpass.getpass("New password: ")
+        confirm = getpass.getpass("Confirm password: ")
+        if password != confirm:
+            raise ValueError("Passwords do not match")
+    if not password:
+        raise ValueError("Password must not be empty")
+    updated = auth.set_principal_password(args.slug, hash_password(password))
+    print(json.dumps(updated, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_token_create(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     auth = build_auth_store(settings)
@@ -450,6 +471,18 @@ def main(argv: list[str] | None = None) -> int:
     p_principal_list = principal_sub.add_parser("list", help="List principals")
     p_principal_list.add_argument("--active-only", action="store_true", help="Exclude disabled principals")
     p_principal_list.set_defaults(func=_cmd_principal_list)
+
+    p_principal_pw = principal_sub.add_parser(
+        "set-password",
+        help="Set a local scrypt password for browser OAuth / /devices sign-in",
+    )
+    p_principal_pw.add_argument("slug", help="Principal slug or ID")
+    p_principal_pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of prompting interactively",
+    )
+    p_principal_pw.set_defaults(func=_cmd_principal_set_password)
 
     p_token = sub.add_parser("token", help="Manage revocable device-scoped API tokens")
     token_sub = p_token.add_subparsers(dest="token_command", required=True)

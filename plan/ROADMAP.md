@@ -146,16 +146,32 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.5.0` — Device-Scoped Auth & Token Management
+### `v0.5.0` — Device-Scoped Auth, MCP OAuth 2.1, Device Flow & Google OIDC
 
-**Goal:** Replace the single static Bearer token with revocable, auditable per-device credentials while keeping backward compatibility.
+**Goal:** Replace the single static Bearer token with revocable, auditable per-device credentials and browser-driven self-service authorization (zero SSH required for end users), while keeping backward compatibility.
 
-- Schema tables:
-  - `principals` (`id`, `slug`, `display_name`, `role`, `created_at`, `disabled_at`)
+- Schema tables (SQLite `auth.db` and PostgreSQL):
+  - `principals` (`id`, `slug`, `display_name`, `role`, `email`, `external_provider`, `external_subject`, `password_hash`, `created_at`, `disabled_at`)
   - `api_tokens` (`id`, `principal_id`, `label` e.g. `laptop-main` / `mobile-client`, `token_hash`, `scopes` JSON/array, `expires_at`, `revoked_at`, `last_used_at`, `created_at`)
-- CLI token lifecycle commands (`agent-vault token create|list|revoke`) and optional short-lived **Device Pairing Code** flow so users never paste master tokens into clients.
-- Hash-only storage (never persist plaintext tokens after issuance).
-- Preserve optional fallback to legacy `AGENT_VAULT_TOKEN` during transition (explicitly flagged in logs and docs).
+  - `pairing_codes` (`code_hash`, `principal_id`, `label`, `scopes`, `expires_at`, `redeemed_at`, `created_at`)
+  - `oauth_clients` (`client_id`, `client_secret_hash`, `client_name`, `redirect_uris`, `grant_types`, `token_endpoint_auth_method`, `created_at`)
+  - `oauth_codes` (`code_hash`, `client_id`, `principal_id`, `redirect_uri`, `scopes`, `code_challenge`, `code_challenge_method`, `resource`, `expires_at`, `used_at`, `created_at`)
+  - `oauth_refresh_tokens` (`id`, `family_id`, `client_id`, `principal_id`, `label`, `token_hash`, `scopes`, `expires_at`, `revoked_at`, `last_used_at`, `created_at`)
+  - `oauth_device_codes` (`device_code_hash`, `user_code_hash`, `client_id`, `client_name`, `scopes`, `status`, `principal_id`, `expires_at`, `interval_seconds`, `last_polled_at`, `redeemed_at`, `created_at`)
+- **MCP OAuth 2.1 (`2025-06-18`):**
+  - Protected Resource Metadata (`/.well-known/oauth-protected-resource`, RFC 9728) and `WWW-Authenticate: Bearer resource_metadata=...` on `401`.
+  - Authorization Server Metadata (`/.well-known/oauth-authorization-server`, RFC 8414).
+  - Dynamic Client Registration (`POST /oauth/register`, RFC 7591) enforcing HTTPS or loopback HTTP redirect URIs.
+  - Authorization Code + mandatory PKCE (`S256`) (`/oauth/authorize` + `/oauth/token`).
+  - Rotating refresh tokens (`avmr_`) with replay-family revocation and RFC 7009 token revocation (`POST /oauth/revoke`).
+- **OAuth 2.0 Device Authorization Grant (RFC 8628):** `POST /oauth/device/code` + `/device` approval page for CLI, mobile, and headless agents without a local browser.
+- **Human identity providers for interactive consent & `/devices` management UI:**
+  - **Google OIDC** (`AGENT_VAULT_GOOGLE_CLIENT_ID`, `AGENT_VAULT_GOOGLE_CLIENT_SECRET`, fail-closed `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS` / `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, optional `AGENT_VAULT_GOOGLE_AUTO_PROVISION`).
+  - **Self-hosted local login** (`AGENT_VAULT_ADMIN_PASSWORD` / `scrypt`-hashed principal passwords via `agent-vault principal set-password`) for offline or air-gapped deployments.
+- **Browser-based device console (`/devices`):** inspect active tokens & refresh sessions and revoke devices with one click (CSRF-protected, no SSH required).
+- CLI token lifecycle commands (`agent-vault principal create|list|set-password`, `agent-vault token create|list|revoke|pair`).
+- Hash-only storage (never persist plaintext tokens, pairing codes, auth codes, or refresh tokens after issuance).
+- Preserve optional fallback to legacy `AGENT_VAULT_TOKEN` during transition (`AGENT_VAULT_ALLOW_LEGACY_TOKEN=true` by default, explicitly flagged in logs).
 - Scope enforcement (`read`, `write`, `admin`) across MCP tools and HTTP endpoints.
 
 ---
@@ -167,7 +183,8 @@ This document captures the agreed scope, data-model decisions, and phased releas
 - Add `owner_id` (FK to `principals`) and visibility (`private` | `shared` | `public`) on memories and assets, plus explicit sharing grants (`resource_grant`).
 - Change hash uniqueness constraints to `(owner_id, sha256)`.
 - Apply strict query scoping (and evaluate PostgreSQL Row-Level Security where beneficial).
-- Ship an **agnostic remote CLI** (e.g. `agent-vault remote ...` or `vault-remote`) supporting profile/env selection (`--profile`, `AGENT_VAULT_URL`, `AGENT_VAULT_TOKEN`) so multi-agent setups need zero custom wrapper scripts.
+- Ship an **agnostic remote CLI** (e.g. `agent-vault remote ...` or `vault-remote`) supporting profile/env selection (`--profile`, `AGENT_VAULT_URL`, `AGENT_VAULT_TOKEN`) and RFC 8628 browser sign-in (`agent-vault remote login`) so multi-agent setups need zero custom wrapper scripts.
+- Safe ownership migration CLI (`agent-vault migrate-owner --to <principal-slug> [--from legacy] [--dry-run]`) transferring `'legacy'` rows to a principal without losing embeddings, links, tags, or hashes.
 - Update the Antigravity addon to reflect active principal / shared visibility indicators.
 
 ---

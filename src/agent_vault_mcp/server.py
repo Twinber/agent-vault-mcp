@@ -6,6 +6,8 @@ import base64
 import binascii
 import hmac
 import logging
+import secrets
+import urllib.parse
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -14,21 +16,45 @@ from mcp.types import CallToolResult, TextContent
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 
 from . import __version__
 from .asset_store import AssetStore
-from .auth import AuthContext, legacy_auth_context, required_scope_for_tool
+from .auth import AuthContext, legacy_auth_context, normalize_scopes, required_scope_for_tool
 from .auth_store import AuthStore, PostgresAuthStore
 from .config import Settings
 from .embeddings import build_embedding_provider
 from .memory_store import MemoryStore
+from .oauth import (
+    DEVICE_GRANT_TYPE,
+    OIDC_STATE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    GoogleOIDCClient,
+    authorization_server_metadata,
+    hash_password,
+    is_google_email_allowed,
+    protected_resource_metadata,
+    render_consent_page,
+    render_device_page,
+    render_devices_page,
+    render_login_page,
+    render_status_page,
+    sanitize_next_path,
+    sign_payload,
+    validate_redirect_uri,
+    verify_signed_payload,
+)
 from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
 from .taxonomy import is_active_download
 
 logger = logging.getLogger(__name__)
+
+_PUBLIC_EXACT_PATHS = frozenset(
+    {"/healthz", "/auth/pair", "/login", "/logout", "/device", "/devices", "/devices/revoke"}
+)
+_PUBLIC_PREFIXES = ("/assets/signed/", "/.well-known/", "/oauth/")
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -40,16 +66,25 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         token: str,
         auth_store: Any | None = None,
         allow_legacy_token: bool = True,
+        public_url: str = "",
+        oauth_enabled: bool = True,
     ) -> None:
         super().__init__(app)
         self._token = token
         self._auth_store = auth_store
         self._allow_legacy_token = allow_legacy_token
+        self._public_url = public_url.rstrip("/")
+        self._oauth_enabled = oauth_enabled
         self._legacy_warning_logged = False
+
+    def _www_auth_header(self) -> str:
+        if self._oauth_enabled and self._public_url:
+            return f'Bearer resource_metadata="{self._public_url}/.well-known/oauth-protected-resource"'
+        return "Bearer"
 
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         path = request.url.path
-        if path == "/healthz" or path == "/auth/pair" or path.startswith("/assets/signed/"):
+        if path in _PUBLIC_EXACT_PATHS or any(path.startswith(p) for p in _PUBLIC_PREFIXES):
             return await call_next(request)
 
         auth_header = request.headers.get("authorization", "")
@@ -65,7 +100,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 {"error": "unauthorized", "detail": "Valid Bearer token or X-API-Key required"},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": self._www_auth_header()},
             )
 
         auth_ctx: AuthContext | None = None
@@ -83,7 +118,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 logger.warning(
                     "Authenticated with legacy static AGENT_VAULT_TOKEN fallback. "
                     "Migrate clients to device-scoped tokens ('agent-vault token create') "
-                    "and set AGENT_VAULT_ALLOW_LEGACY_TOKEN=false once complete."
+                    "or OAuth 2.1 sign-in and set AGENT_VAULT_ALLOW_LEGACY_TOKEN=false once complete."
                 )
             auth_ctx = legacy_auth_context()
 
@@ -91,7 +126,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(
                 {"error": "unauthorized", "detail": "Valid Bearer token or X-API-Key required"},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": self._www_auth_header()},
             )
 
         request.state.auth = auth_ctx
@@ -676,6 +711,8 @@ def build_app(settings: Settings) -> Starlette:
             "tag_policy": settings.tag_policy,
             "allowed_scopes": sorted(settings.allowed_scopes),
             "legacy_token_fallback": settings.allow_legacy_token,
+            "oauth_enabled": settings.oauth_enabled,
+            "google_oidc_enabled": settings.google_oidc_configured,
         }
         return JSONResponse(payload, status_code=200 if ok else 503)
 
@@ -763,14 +800,643 @@ def build_app(settings: Settings) -> Starlette:
             },
         )
 
+    # --- OAuth 2.1, Device Flow (RFC 8628), Google OIDC & Self-Service /devices UI ---
+
+    _secure_cookies = settings.public_url.startswith("https://")
+    _no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+    def _read_session(request: Request) -> dict[str, Any] | None:
+        raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if not raw:
+            return None
+        try:
+            sess = verify_signed_payload(raw, settings.signing_secret)
+        except ValueError:
+            return None
+        pid = str(sess.get("principal_id") or "")
+        if not pid:
+            return None
+        principal = auth_store.get_principal_by_id(pid)
+        if principal is None or principal.get("disabled_at") is not None:
+            return None
+        sess["role"] = principal["role"]
+        sess["principal_slug"] = principal["slug"]
+        sess["display_name"] = principal["display_name"]
+        return sess
+
+    def _set_session_cookie(resp: Any, principal: dict[str, Any], *, auth_method: str) -> Any:
+        csrf = secrets.token_urlsafe(24)
+        token = sign_payload(
+            {
+                "principal_id": principal["id"],
+                "principal_slug": principal["slug"],
+                "display_name": principal["display_name"],
+                "role": principal["role"],
+                "email": principal.get("email") or "",
+                "auth_method": auth_method,
+                "csrf": csrf,
+            },
+            settings.signing_secret,
+            ttl_seconds=12 * 3600,
+        )
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            max_age=12 * 3600,
+            httponly=True,
+            secure=_secure_cookies,
+            samesite="lax",
+            path="/",
+        )
+        return resp
+
+    def _parse_oauth_scopes(raw_scope: str | None) -> list[str]:
+        tokens = [s.strip() for s in (raw_scope or "").replace(",", " ").split() if s.strip()]
+        if not tokens:
+            return ["read", "write"]
+        return sorted(normalize_scopes(tokens))
+
+    async def _parse_request_params(request: Request) -> dict[str, Any]:
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                data = await request.json()
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+        try:
+            form = await request.form()
+            return {k: str(v) for k, v in form.items()}
+        except Exception:
+            return {}
+
+    def _current_relative_url(request: Request) -> str:
+        qs = request.url.query
+        return f"{request.url.path}?{qs}" if qs else request.url.path
+
+    def _issue_oauth_tokens(
+        *,
+        principal_id: str,
+        label: str,
+        scopes: list[str],
+        client_id: str,
+        family_id: str | None = None,
+    ) -> dict[str, Any]:
+        access = auth_store.create_token(
+            principal_slug_or_id=principal_id,
+            label=label,
+            scopes=scopes,
+            ttl_seconds=settings.oauth_access_ttl,
+        )
+        refresh = auth_store.create_refresh_token(
+            client_id=client_id,
+            principal_id=principal_id,
+            label=label,
+            scopes=scopes,
+            ttl_seconds=settings.oauth_refresh_ttl,
+            family_id=family_id,
+        )
+        return {
+            "access_token": access["token"],
+            "token_type": "Bearer",
+            "expires_in": settings.oauth_access_ttl,
+            "refresh_token": refresh["refresh_token"],
+            "scope": " ".join(sorted(scopes)),
+        }
+
+    def _google_callback_uri() -> str:
+        return f"{settings.public_url}/oauth/google/callback"
+
+    async def well_known_protected(_request: Request) -> JSONResponse:
+        return JSONResponse(protected_resource_metadata(settings.public_url))
+
+    async def well_known_auth_server(_request: Request) -> JSONResponse:
+        return JSONResponse(authorization_server_metadata(settings.public_url))
+
+    async def oauth_register(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid_client_metadata", "error_description": "Invalid JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid_client_metadata", "error_description": "JSON object required"}, status_code=400)
+        try:
+            client = auth_store.register_oauth_client(
+                client_name=str(body.get("client_name") or "MCP Client"),
+                redirect_uris=body.get("redirect_uris") or [],
+                grant_types=body.get("grant_types"),
+                token_endpoint_auth_method=str(body.get("token_endpoint_auth_method") or "none"),
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": "invalid_client_metadata", "error_description": str(exc)}, status_code=400)
+        return JSONResponse(client, status_code=201, headers=_no_store)
+
+    async def login_get(request: Request) -> Any:
+        next_path = sanitize_next_path(request.query_params.get("next"), "/devices")
+        sess = _read_session(request)
+        if sess is not None:
+            return RedirectResponse(next_path, status_code=302)
+        return HTMLResponse(
+            render_login_page(
+                next_path=next_path,
+                google_enabled=settings.google_oidc_configured,
+                local_enabled=True,
+            ),
+            headers=_no_store,
+        )
+
+    async def login_post(request: Request) -> Any:
+        form = await _parse_request_params(request)
+        next_path = sanitize_next_path(str(form.get("next") or ""), "/devices")
+        username = str(form.get("username") or "").strip().lower()
+        password = str(form.get("password") or "")
+        principal: dict[str, Any] | None = None
+        if (
+            settings.admin_password
+            and username == settings.admin_username
+            and hmac.compare_digest(password, settings.admin_password)
+        ):
+            existing = auth_store.get_principal_by_slug(settings.admin_username)
+            if existing is None:
+                principal = auth_store.create_principal(
+                    settings.admin_username, display_name="Administrator", role="admin"
+                )
+            elif existing.get("disabled_at") is None:
+                principal = existing
+        if principal is None:
+            principal = auth_store.authenticate_password(username, password)
+        if principal is None:
+            return HTMLResponse(
+                render_login_page(
+                    next_path=next_path,
+                    google_enabled=settings.google_oidc_configured,
+                    local_enabled=True,
+                    error="Invalid username or password.",
+                ),
+                status_code=401,
+                headers=_no_store,
+            )
+        resp = RedirectResponse(next_path, status_code=302, headers=_no_store)
+        return _set_session_cookie(resp, principal, auth_method="password")
+
+    async def logout_post(request: Request) -> Any:
+        sess = _read_session(request)
+        form = await _parse_request_params(request)
+        if sess is not None:
+            csrf = str(form.get("csrf") or "")
+            if not csrf or not hmac.compare_digest(csrf, str(sess.get("csrf") or "")):
+                return HTMLResponse(render_status_page("Forbidden", "Invalid CSRF token.", is_error=True), status_code=403)
+        resp = RedirectResponse("/login", status_code=302, headers=_no_store)
+        resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    async def google_start(request: Request) -> Any:
+        if not settings.google_oidc_configured:
+            return HTMLResponse(
+                render_status_page("Google Sign-In Unavailable", "Google OIDC is not configured on this server.", is_error=True),
+                status_code=503,
+            )
+        next_path = sanitize_next_path(request.query_params.get("next"), "/devices")
+        state = secrets.token_urlsafe(24)
+        nonce = secrets.token_urlsafe(24)
+        state_cookie = sign_payload(
+            {"state": state, "nonce": nonce, "next": next_path},
+            settings.signing_secret,
+            ttl_seconds=600,
+        )
+        auth_url = GoogleOIDCClient.build_authorize_url(
+            settings,
+            redirect_uri=_google_callback_uri(),
+            state=state,
+            nonce=nonce,
+        )
+        resp = RedirectResponse(auth_url, status_code=302, headers=_no_store)
+        resp.set_cookie(
+            OIDC_STATE_COOKIE_NAME,
+            state_cookie,
+            max_age=600,
+            httponly=True,
+            secure=_secure_cookies,
+            samesite="lax",
+            path="/oauth/google",
+        )
+        return resp
+
+    async def google_callback(request: Request) -> Any:
+        if not settings.google_oidc_configured:
+            return HTMLResponse(
+                render_status_page("Google Sign-In Unavailable", "Google OIDC is not configured.", is_error=True),
+                status_code=503,
+            )
+        raw_state_cookie = request.cookies.get(OIDC_STATE_COOKIE_NAME, "")
+        try:
+            saved = verify_signed_payload(raw_state_cookie, settings.signing_secret)
+        except ValueError:
+            return HTMLResponse(
+                render_status_page("Sign-in Failed", "Missing or expired OIDC state cookie.", is_error=True),
+                status_code=400,
+            )
+        err = request.query_params.get("error")
+        if err:
+            return HTMLResponse(
+                render_status_page("Sign-in Denied", f"Google sign-in returned: {err}", is_error=True),
+                status_code=403,
+            )
+        got_state = request.query_params.get("state", "")
+        code = request.query_params.get("code", "")
+        if not code or not hmac.compare_digest(got_state, str(saved.get("state") or "")):
+            return HTMLResponse(
+                render_status_page("Sign-in Failed", "Invalid OAuth state or missing code.", is_error=True),
+                status_code=400,
+            )
+        try:
+            userinfo = GoogleOIDCClient.exchange_code_and_fetch_userinfo(
+                settings, code=code, redirect_uri=_google_callback_uri()
+            )
+        except PermissionError as exc:
+            return HTMLResponse(render_status_page("Access Denied", str(exc), is_error=True), status_code=403)
+        except Exception as exc:
+            logger.warning("Google OIDC callback failed: %s", exc)
+            return HTMLResponse(
+                render_status_page("Sign-in Failed", "Could not verify your Google account.", is_error=True),
+                status_code=502,
+            )
+        email = str(userinfo["email"]).lower()
+        effective_allowed = set(settings.google_allowed_emails) | set(settings.google_admin_emails)
+        if not is_google_email_allowed(email, effective_allowed, settings.google_allowed_domains):
+            return HTMLResponse(
+                render_status_page(
+                    "Access Denied",
+                    "This Google account is not authorized to access this Agent Vault instance.",
+                    is_error=True,
+                ),
+                status_code=403,
+            )
+        role = "admin" if email in settings.google_admin_emails else "agent"
+        try:
+            principal = auth_store.upsert_oidc_principal(
+                "google",
+                subject=str(userinfo["sub"]),
+                email=email,
+                display_name=str(userinfo["name"]),
+                auto_provision=settings.google_auto_provision,
+                default_role=role,
+            )
+        except PermissionError as exc:
+            return HTMLResponse(render_status_page("Access Denied", str(exc), is_error=True), status_code=403)
+        next_path = sanitize_next_path(str(saved.get("next") or ""), "/devices")
+        resp = RedirectResponse(next_path, status_code=302, headers=_no_store)
+        resp.delete_cookie(OIDC_STATE_COOKIE_NAME, path="/oauth/google")
+        return _set_session_cookie(resp, principal, auth_method="google")
+
+    def _validate_authorize_params(params: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+        if params.get("response_type") != "code":
+            return None, "Only response_type=code is supported."
+        client_id = (params.get("client_id") or "").strip()
+        client = auth_store.get_oauth_client(client_id)
+        if client is None:
+            return None, "Unknown client_id."
+        redirect_uri = (params.get("redirect_uri") or "").strip()
+        if redirect_uri not in client["redirect_uris"]:
+            return None, "redirect_uri is not registered for this client."
+        challenge = (params.get("code_challenge") or "").strip()
+        method = (params.get("code_challenge_method") or "").strip()
+        if not challenge or method != "S256":
+            return None, "PKCE with code_challenge_method=S256 is required."
+        try:
+            scopes = _parse_oauth_scopes(params.get("scope"))
+        except ValueError as exc:
+            return None, str(exc)
+        return {
+            "client": client,
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scopes": scopes,
+            "state": params.get("state") or "",
+            "resource": (params.get("resource") or "").strip(),
+        }, ""
+
+    async def oauth_authorize_get(request: Request) -> Any:
+        params = {k: str(v) for k, v in request.query_params.items()}
+        parsed, err = _validate_authorize_params(params)
+        if parsed is None:
+            return HTMLResponse(render_status_page("Invalid Authorization Request", err, is_error=True), status_code=400)
+        sess = _read_session(request)
+        if sess is None:
+            login_url = f"/login?{urllib.parse.urlencode({'next': _current_relative_url(request)})}"
+            return RedirectResponse(login_url, status_code=302, headers=_no_store)
+        hidden = {
+            "csrf": str(sess["csrf"]),
+            "response_type": "code",
+            "client_id": parsed["client_id"],
+            "redirect_uri": parsed["redirect_uri"],
+            "code_challenge": parsed["code_challenge"],
+            "code_challenge_method": "S256",
+            "scope": " ".join(parsed["scopes"]),
+            "state": parsed["state"],
+            "resource": parsed["resource"],
+        }
+        return HTMLResponse(
+            render_consent_page(
+                principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                client_name=parsed["client"]["client_name"],
+                scopes=parsed["scopes"],
+                hidden_fields=hidden,
+            ),
+            headers=_no_store,
+        )
+
+    async def oauth_authorize_post(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return HTMLResponse(render_status_page("Session Expired", "Please sign in again.", is_error=True), status_code=401)
+        form = await _parse_request_params(request)
+        csrf = str(form.get("csrf") or "")
+        if not csrf or not hmac.compare_digest(csrf, str(sess.get("csrf") or "")):
+            return HTMLResponse(render_status_page("Forbidden", "Invalid CSRF token.", is_error=True), status_code=403)
+        parsed, err = _validate_authorize_params({k: str(v) for k, v in form.items()})
+        if parsed is None:
+            return HTMLResponse(render_status_page("Invalid Request", err, is_error=True), status_code=400)
+        redirect_uri = parsed["redirect_uri"]
+        state = parsed["state"]
+        sep = "&" if "?" in redirect_uri else "?"
+        if form.get("decision") != "approve":
+            qs = {"error": "access_denied"}
+            if state:
+                qs["state"] = state
+            return RedirectResponse(f"{redirect_uri}{sep}{urllib.parse.urlencode(qs)}", status_code=302, headers=_no_store)
+        code = auth_store.create_authorization_code(
+            client_id=parsed["client_id"],
+            principal_id=str(sess["principal_id"]),
+            redirect_uri=redirect_uri,
+            scopes=parsed["scopes"],
+            code_challenge=parsed["code_challenge"],
+            resource=parsed["resource"] or None,
+        )
+        qs = {"code": code}
+        if state:
+            qs["state"] = state
+        return RedirectResponse(f"{redirect_uri}{sep}{urllib.parse.urlencode(qs)}", status_code=302, headers=_no_store)
+
+    async def oauth_device_code(request: Request) -> JSONResponse:
+        params = await _parse_request_params(request)
+        client_id = str(params.get("client_id") or "agent-vault-device").strip()
+        client = auth_store.get_oauth_client(client_id)
+        client_name = str(params.get("client_name") or (client["client_name"] if client else "CLI Device")).strip()
+        try:
+            scopes = _parse_oauth_scopes(params.get("scope"))
+        except ValueError as exc:
+            return JSONResponse({"error": "invalid_scope", "error_description": str(exc)}, status_code=400, headers=_no_store)
+        issued = auth_store.create_device_code(
+            client_id=client_id,
+            client_name=client_name,
+            scopes=scopes,
+            ttl_seconds=settings.oauth_device_ttl,
+            interval_seconds=5,
+        )
+        ver_uri = f"{settings.public_url}/device"
+        ver_complete = f"{ver_uri}?{urllib.parse.urlencode({'user_code': issued['user_code']})}"
+        return JSONResponse(
+            {
+                "device_code": issued["device_code"],
+                "user_code": issued["user_code"],
+                "verification_uri": ver_uri,
+                "verification_uri_complete": ver_complete,
+                "expires_in": issued["expires_in"],
+                "interval": issued["interval"],
+            },
+            status_code=200,
+            headers=_no_store,
+        )
+
+    async def device_get(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return RedirectResponse(
+                f"/login?{urllib.parse.urlencode({'next': _current_relative_url(request)})}",
+                status_code=302,
+                headers=_no_store,
+            )
+        user_code = (request.query_params.get("user_code") or "").strip().upper()
+        info = None
+        err = ""
+        if user_code:
+            info = auth_store.get_device_code_by_user_code(user_code)
+            if info is None:
+                err = "Device code not found."
+            elif info["expired"]:
+                err = "Device code has expired."
+                info = None
+            elif info["status"] != "pending":
+                err = f"Device code has already been {info['status']}."
+                info = None
+        return HTMLResponse(
+            render_device_page(
+                principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                csrf=str(sess["csrf"]),
+                user_code=user_code,
+                device_info=info,
+                error=err,
+            ),
+            headers=_no_store,
+        )
+
+    async def device_post(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return HTMLResponse(render_status_page("Session Expired", "Please sign in again.", is_error=True), status_code=401)
+        form = await _parse_request_params(request)
+        csrf = str(form.get("csrf") or "")
+        if not csrf or not hmac.compare_digest(csrf, str(sess.get("csrf") or "")):
+            return HTMLResponse(render_status_page("Forbidden", "Invalid CSRF token.", is_error=True), status_code=403)
+        user_code = str(form.get("user_code") or "").strip().upper()
+        approve = form.get("decision") == "approve"
+        try:
+            res = auth_store.decide_device_code(user_code, str(sess["principal_id"]), approve=approve)
+        except ValueError as exc:
+            return HTMLResponse(
+                render_device_page(
+                    principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                    csrf=str(sess["csrf"]),
+                    user_code=user_code,
+                    error=str(exc),
+                ),
+                status_code=400,
+                headers=_no_store,
+            )
+        msg = (
+            f"Approved '{res['client_name']}'. You can return to your terminal or app."
+            if approve
+            else f"Denied '{res['client_name']}'."
+        )
+        return HTMLResponse(
+            render_device_page(
+                principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                csrf=str(sess["csrf"]),
+                message=msg,
+            ),
+            headers=_no_store,
+        )
+
+    async def oauth_token(request: Request) -> JSONResponse:
+        params = await _parse_request_params(request)
+        grant_type = str(params.get("grant_type") or "").strip()
+        if grant_type == "authorization_code":
+            code = str(params.get("code") or "")
+            client_id = str(params.get("client_id") or "")
+            redirect_uri = str(params.get("redirect_uri") or "")
+            code_verifier = str(params.get("code_verifier") or "")
+            try:
+                redeemed = auth_store.redeem_authorization_code(code, client_id, redirect_uri, code_verifier)
+            except (ValueError, PermissionError) as exc:
+                return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=_no_store)
+            client = auth_store.get_oauth_client(client_id)
+            label = client["client_name"] if client else client_id
+            tokens = _issue_oauth_tokens(
+                principal_id=redeemed["principal_id"],
+                label=label,
+                scopes=redeemed["scopes"],
+                client_id=client_id,
+            )
+            return JSONResponse(tokens, status_code=200, headers=_no_store)
+
+        if grant_type == "refresh_token":
+            refresh_token = str(params.get("refresh_token") or "")
+            client_id = str(params.get("client_id") or "").strip() or None
+            try:
+                rotated = auth_store.rotate_refresh_token(
+                    refresh_token,
+                    client_id=client_id,
+                    ttl_seconds=settings.oauth_refresh_ttl,
+                )
+            except (ValueError, PermissionError) as exc:
+                return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=_no_store)
+            access = auth_store.create_token(
+                principal_slug_or_id=rotated["principal_id"],
+                label=rotated["label"],
+                scopes=rotated["scopes"],
+                ttl_seconds=settings.oauth_access_ttl,
+            )
+            return JSONResponse(
+                {
+                    "access_token": access["token"],
+                    "token_type": "Bearer",
+                    "expires_in": settings.oauth_access_ttl,
+                    "refresh_token": rotated["refresh_token"],
+                    "scope": " ".join(rotated["scopes"]),
+                },
+                status_code=200,
+                headers=_no_store,
+            )
+
+        if grant_type == DEVICE_GRANT_TYPE:
+            device_code = str(params.get("device_code") or "")
+            client_id = str(params.get("client_id") or "").strip() or None
+            polled = auth_store.poll_device_code(device_code, client_id=client_id)
+            if "error" in polled:
+                return JSONResponse({"error": polled["error"]}, status_code=400, headers=_no_store)
+            tokens = _issue_oauth_tokens(
+                principal_id=polled["principal_id"],
+                label=polled["client_name"],
+                scopes=polled["scopes"],
+                client_id=polled["client_id"],
+            )
+            return JSONResponse(tokens, status_code=200, headers=_no_store)
+
+        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400, headers=_no_store)
+
+    async def oauth_revoke(request: Request) -> JSONResponse:
+        params = await _parse_request_params(request)
+        token_val = str(params.get("token") or "").strip()
+        if token_val:
+            auth_store.revoke_token_by_plaintext(token_val)
+        return JSONResponse({"revoked": True}, status_code=200, headers=_no_store)
+
+    async def devices_get(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return RedirectResponse(
+                f"/login?{urllib.parse.urlencode({'next': '/devices'})}",
+                status_code=302,
+                headers=_no_store,
+            )
+        target_principal = None if sess.get("role") == "admin" else str(sess["principal_id"])
+        tokens = auth_store.list_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+        refresh = auth_store.list_refresh_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+        return HTMLResponse(
+            render_devices_page(
+                principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                csrf=str(sess["csrf"]),
+                tokens=tokens,
+                refresh_tokens=refresh,
+                message=request.query_params.get("msg", ""),
+            ),
+            headers=_no_store,
+        )
+
+    async def devices_revoke_post(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return HTMLResponse(render_status_page("Session Expired", "Please sign in again.", is_error=True), status_code=401)
+        form = await _parse_request_params(request)
+        csrf = str(form.get("csrf") or "")
+        if not csrf or not hmac.compare_digest(csrf, str(sess.get("csrf") or "")):
+            return HTMLResponse(render_status_page("Forbidden", "Invalid CSRF token.", is_error=True), status_code=403)
+        kind = str(form.get("kind") or "")
+        tid = str(form.get("id") or "").strip()
+        is_admin = sess.get("role") == "admin"
+        if kind == "access":
+            allowed = True
+            if not is_admin:
+                mine = auth_store.list_tokens(principal_slug_or_id=str(sess["principal_id"]))
+                allowed = any(t["id"] == tid for t in mine)
+            if not allowed:
+                return HTMLResponse(render_status_page("Forbidden", "Cannot revoke another user's token.", is_error=True), status_code=403)
+            try:
+                auth_store.revoke_token(tid)
+            except KeyError:
+                pass
+        elif kind == "refresh":
+            ok = auth_store.revoke_refresh_token(tid, principal_id=None if is_admin else str(sess["principal_id"]))
+            if not ok and not is_admin:
+                return HTMLResponse(render_status_page("Forbidden", "Cannot revoke another user's session.", is_error=True), status_code=403)
+        return RedirectResponse("/devices?msg=Device+revoked.", status_code=302, headers=_no_store)
+
+    routes = [
+        Route("/healthz", healthz, methods=["GET"]),
+        Route("/auth/pair", pair_device, methods=["POST"]),
+        Route("/assets/upload", upload_asset, methods=["POST"]),
+        Route("/assets/signed/{token}", download_signed, methods=["GET"]),
+    ]
+    if settings.oauth_enabled:
+        routes.extend(
+            [
+                Route("/.well-known/oauth-protected-resource", well_known_protected, methods=["GET"]),
+                Route("/.well-known/oauth-protected-resource/mcp", well_known_protected, methods=["GET"]),
+                Route("/.well-known/oauth-authorization-server", well_known_auth_server, methods=["GET"]),
+                Route("/oauth/register", oauth_register, methods=["POST"]),
+                Route("/oauth/authorize", oauth_authorize_get, methods=["GET"]),
+                Route("/oauth/authorize", oauth_authorize_post, methods=["POST"]),
+                Route("/oauth/token", oauth_token, methods=["POST"]),
+                Route("/oauth/revoke", oauth_revoke, methods=["POST"]),
+                Route("/oauth/device/code", oauth_device_code, methods=["POST"]),
+                Route("/oauth/google/start", google_start, methods=["GET"]),
+                Route("/oauth/google/callback", google_callback, methods=["GET"]),
+                Route("/login", login_get, methods=["GET"]),
+                Route("/login", login_post, methods=["POST"]),
+                Route("/logout", logout_post, methods=["POST"]),
+                Route("/device", device_get, methods=["GET"]),
+                Route("/device", device_post, methods=["POST"]),
+                Route("/devices", devices_get, methods=["GET"]),
+                Route("/devices/revoke", devices_revoke_post, methods=["POST"]),
+            ]
+        )
+    routes.append(Mount("/", app=mcp_app))
+
     app = Starlette(
-        routes=[
-            Route("/healthz", healthz, methods=["GET"]),
-            Route("/auth/pair", pair_device, methods=["POST"]),
-            Route("/assets/upload", upload_asset, methods=["POST"]),
-            Route("/assets/signed/{token}", download_signed, methods=["GET"]),
-            Mount("/", app=mcp_app),
-        ],
+        routes=routes,
         lifespan=mcp_app.router.lifespan_context,
     )
     app.state.memory_store = memory
@@ -782,5 +1448,7 @@ def build_app(settings: Settings) -> Starlette:
         token=settings.token,
         auth_store=auth_store,
         allow_legacy_token=settings.allow_legacy_token,
+        public_url=settings.public_url,
+        oauth_enabled=settings.oauth_enabled,
     )
     return app
