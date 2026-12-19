@@ -6,9 +6,11 @@ Visualizes any self-hosted Agent Vault MCP server (https://github.com/Twinber/ag
   1. Episodic Memory — hybrid FTS + vector RRF search, private scope toggle,
      temporal navigation (memory_around), semantic links (memory_related),
      and an interactive 3D Semantic Constellation graph (pure Canvas 2D).
-  2. Multimedia Asset Vault — dynamic collections, privacy blur toggle,
-     lazy batched thumbnails, high-res image viewer, inline audio, and
-     loopback HTTP Range (206) streaming for video.
+  2. Unified Asset Vault — dynamic collections, asset kind filters (image, video,
+     audio, document, code, archive, other), privacy blur toggle, lazy batched
+     thumbnails, high-res image viewer, inline audio, loopback HTTP Range (206)
+     streaming for video, safe escaped text preview for code/documents, and
+     bi-directional memory ↔ asset links.
 
 Token-Zero design:
 Only `agent_vault_open` is exposed to the LLM; all browsing/search/detail/media
@@ -47,6 +49,75 @@ from vault_client import VaultMCPClient, load_vault_config  # noqa: E402
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
+APP_VERSION = "0.2.0"
+
+ASSET_KINDS: tuple[str, ...] = (
+    "image",
+    "video",
+    "audio",
+    "document",
+    "code",
+    "archive",
+    "other",
+)
+
+ACTIVE_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {".html", ".htm", ".svg", ".js", ".mjs", ".xml", ".xhtml"}
+)
+
+_RASTER_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".avif", ".ico"}
+)
+_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".ogv"}
+)
+_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
+)
+_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+        ".json", ".jsonl", ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
+        ".sql", ".rs", ".go", ".java", ".kt", ".swift", ".c", ".cpp", ".cc",
+        ".cxx", ".h", ".hpp", ".css", ".scss", ".less", ".html", ".htm",
+        ".xml", ".xhtml", ".ini", ".cfg", ".conf", ".env", ".rb", ".php",
+        ".lua", ".r", ".graphql", ".proto", ".svg",
+    }
+)
+_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf", ".md", ".markdown", ".txt", ".log", ".doc", ".docx", ".odt",
+        ".rtf", ".csv", ".tsv", ".xls", ".xlsx", ".ods", ".ppt", ".pptx",
+        ".odp", ".epub", ".rst", ".tex",
+    }
+)
+_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset(
+    {".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".7z", ".rar", ".zst", ".whl"}
+)
+_TEXT_PREVIEW_EXTENSIONS: frozenset[str] = _CODE_EXTENSIONS | frozenset(
+    {".md", ".markdown", ".txt", ".csv", ".tsv", ".log", ".rst", ".tex"}
+)
+_EXT_LANGUAGE_MAP: dict[str, str] = {
+    ".py": "python", ".pyi": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "jsx",
+    ".ts": "typescript", ".tsx": "tsx",
+    ".json": "json", ".jsonl": "json",
+    ".yaml": "yaml", ".yml": "yaml",
+    ".toml": "toml",
+    ".sh": "bash", ".bash": "bash", ".zsh": "bash",
+    ".sql": "sql",
+    ".md": "markdown", ".markdown": "markdown",
+    ".txt": "text", ".log": "log", ".rst": "rst", ".tex": "latex",
+    ".csv": "csv", ".tsv": "tsv",
+    ".html": "html", ".htm": "html", ".xhtml": "html",
+    ".xml": "xml", ".svg": "svg",
+    ".css": "css", ".scss": "scss", ".less": "less",
+    ".ini": "ini", ".cfg": "ini", ".conf": "conf", ".env": "dotenv",
+    ".rs": "rust", ".go": "go", ".java": "java", ".kt": "kotlin",
+    ".swift": "swift", ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp",
+    ".cxx": "cpp", ".hpp": "cpp", ".rb": "ruby", ".php": "php",
+    ".lua": "lua", ".r": "r", ".graphql": "graphql", ".proto": "protobuf",
+}
 
 
 def _parse_data_dir() -> Path:
@@ -113,6 +184,123 @@ def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict
         return cli.call_tool(tool_name, arguments or {})
 
 
+def _is_unknown_param_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "unexpected keyword",
+            "extra_forbidden",
+            "unexpected argument",
+            "unknown parameter",
+            "unknown argument",
+            "additional properties",
+            "got an unexpected",
+        )
+    )
+
+
+def _vault_call_compat(
+    tool_name: str,
+    arguments: dict[str, Any],
+    optional_keys: tuple[str, ...],
+) -> tuple[dict[str, Any], bool]:
+    """Call a remote tool, retrying without v0.4.0 optional args on v0.3.0 servers.
+
+    Returns ``(result, fell_back)``.
+    """
+    present = [k for k in optional_keys if k in arguments]
+    try:
+        return _vault_call(tool_name, arguments), False
+    except Exception as exc:
+        if not present or not _is_unknown_param_error(exc):
+            raise
+        trimmed = {k: v for k, v in arguments.items() if k not in optional_keys}
+        return _vault_call(tool_name, trimmed), True
+
+
+def _normalize_tag_filter(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    clean = str(raw).strip().lstrip("#").lower()
+    if not clean or clean == "all":
+        return None
+    return clean
+
+
+def _normalize_kind_filter(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    clean = str(raw).strip().lower()
+    if not clean or clean == "all":
+        return None
+    return clean if clean in ASSET_KINDS else None
+
+
+def _classify_kind(mime_type: str = "", filename: str = "") -> str:
+    base_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    name = (filename or "").strip()
+    lower_name = Path(name).name.lower() if name else ""
+    suffix = Path(lower_name).suffix.lower() if lower_name else ""
+
+    if not suffix and lower_name in ("dockerfile", "makefile"):
+        return "code"
+    if suffix in _ARCHIVE_EXTENSIONS:
+        return "archive"
+    if base_mime == "image/svg+xml" or suffix == ".svg":
+        return "code"
+    if base_mime.startswith("image/"):
+        return "image"
+    if base_mime.startswith("video/"):
+        return "video"
+    if base_mime.startswith("audio/"):
+        return "audio"
+    if suffix in _CODE_EXTENSIONS:
+        return "code"
+    if suffix in _DOCUMENT_EXTENSIONS:
+        return "document"
+    if suffix in _RASTER_IMAGE_EXTENSIONS:
+        return "image"
+    if suffix in _VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in _AUDIO_EXTENSIONS:
+        return "audio"
+    if base_mime in {"application/pdf", "text/markdown", "text/plain", "text/csv", "application/rtf"}:
+        return "document"
+    if base_mime in {
+        "application/json", "application/javascript", "text/javascript",
+        "application/xml", "text/xml", "text/html", "application/xhtml+xml",
+        "text/css", "application/x-yaml", "text/yaml", "application/toml",
+    }:
+        return "code"
+    if base_mime in {"application/zip", "application/gzip", "application/x-tar", "application/x-7z-compressed"}:
+        return "archive"
+    return "other"
+
+
+def _infer_entry_kind(entry: dict[str, Any]) -> str:
+    raw = str(entry.get("kind") or "").strip().lower()
+    if raw in ASSET_KINDS:
+        return raw
+    mime = str(entry.get("primary_mime_type") or entry.get("mime_type") or "")
+    path = str(entry.get("primary_rel_path") or entry.get("rel_path") or "")
+    if not mime and not path:
+        media = entry.get("media") or []
+        if media and isinstance(media[0], dict):
+            mime = str(media[0].get("mime_type") or "")
+            path = str(media[0].get("rel_path") or "")
+    return _classify_kind(mime, path)
+
+
+def _language_for_path(filename: str) -> str:
+    lower_name = Path(filename or "").name.lower()
+    if lower_name == "dockerfile":
+        return "dockerfile"
+    if lower_name == "makefile":
+        return "makefile"
+    return _EXT_LANGUAGE_MAP.get(Path(lower_name).suffix.lower(), "text")
+
+
 def _ensure_media_local(media_id: int, rel_path: str, sha256: str = "") -> Path:
     safe_name = Path(rel_path).name or f"media_{media_id}"
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name)
@@ -145,10 +333,13 @@ def _asset_get_cached(uid: str) -> dict[str, Any]:
 def _asset_list_all(
     collection: str | None = None,
     tag: str | None = None,
+    kind: str | None = None,
     max_items: int = 300,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     items: list[dict[str, Any]] = []
+    meta: dict[str, Any] = {"total": None, "collections": None, "kinds": None, "fell_back": False}
     offset = 0
+    fell_back = False
     while len(items) < max_items:
         page = min(50, max_items - len(items))
         args: dict[str, Any] = {"limit": page, "offset": offset}
@@ -156,7 +347,22 @@ def _asset_list_all(
             args["collection"] = collection
         if tag:
             args["tag"] = tag
-        res = _vault_call("asset_list", args)
+        if kind and not fell_back:
+            args["kind"] = kind
+        res, used_fallback = _vault_call_compat("asset_list", args, ("kind",))
+        if used_fallback:
+            fell_back = True
+            meta["fell_back"] = True
+        if offset == 0:
+            if res.get("total") is not None:
+                try:
+                    meta["total"] = int(res["total"])
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(res.get("collections"), dict):
+                meta["collections"] = {str(k): int(v) for k, v in res["collections"].items()}
+            if isinstance(res.get("kinds"), dict):
+                meta["kinds"] = {str(k): int(v) for k, v in res["kinds"].items()}
         batch = res.get("entries", [])
         if not batch:
             break
@@ -164,7 +370,7 @@ def _asset_list_all(
         if len(batch) < page:
             break
         offset += len(batch)
-    return items
+    return items, meta
 
 
 def _excerpt(text: str, max_len: int = 160) -> str:
@@ -208,6 +414,7 @@ class LocalMediaServer:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(length))
                 self.send_header("Accept-Ranges", "bytes")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Range")
@@ -249,6 +456,11 @@ class LocalMediaServer:
 
                 resolved = target.resolve()
                 size = resolved.stat().st_size
+                suffix = resolved.suffix.lower()
+                force_download = (
+                    (qs.get("download") or [""])[0] == "1"
+                    or suffix in ACTIVE_DOWNLOAD_EXTENSIONS
+                )
                 ctype, _ = mimetypes.guess_type(str(resolved))
                 if not ctype:
                     ctype = {
@@ -259,12 +471,40 @@ class LocalMediaServer:
                         ".gif": "image/gif",
                         ".mp4": "video/mp4",
                         ".webm": "video/webm",
+                        ".mov": "video/quicktime",
+                        ".mkv": "video/x-matroska",
                         ".wav": "audio/wav",
                         ".mp3": "audio/mpeg",
-                    }.get(resolved.suffix.lower(), "application/octet-stream")
+                        ".ogg": "audio/ogg",
+                        ".m4a": "audio/mp4",
+                        ".flac": "audio/flac",
+                        ".md": "text/markdown; charset=utf-8",
+                        ".markdown": "text/markdown; charset=utf-8",
+                        ".txt": "text/plain; charset=utf-8",
+                        ".log": "text/plain; charset=utf-8",
+                        ".py": "text/plain; charset=utf-8",
+                        ".json": "application/json; charset=utf-8",
+                        ".yaml": "application/x-yaml; charset=utf-8",
+                        ".yml": "application/x-yaml; charset=utf-8",
+                        ".toml": "application/toml; charset=utf-8",
+                        ".sh": "text/plain; charset=utf-8",
+                        ".sql": "text/plain; charset=utf-8",
+                        ".csv": "text/csv; charset=utf-8",
+                        ".tsv": "text/tab-separated-values; charset=utf-8",
+                        ".pdf": "application/pdf",
+                        ".zip": "application/zip",
+                        ".tar": "application/x-tar",
+                        ".gz": "application/gzip",
+                        ".7z": "application/x-7z-compressed",
+                    }.get(suffix, "application/octet-stream")
+                if force_download and suffix in ACTIVE_DOWNLOAD_EXTENSIONS:
+                    ctype = "application/octet-stream"
 
                 range_hdr = self.headers.get("Range")
                 start, end, status, extra = 0, size - 1, 200, {}
+                if force_download:
+                    safe_dl_name = re.sub(r'[^A-Za-z0-9._-]', "_", resolved.name) or "download"
+                    extra["Content-Disposition"] = f'attachment; filename="{safe_dl_name}"'
                 if range_hdr and range_hdr.startswith("bytes="):
                     try:
                         spec = range_hdr.replace("bytes=", "", 1).split(",")[0].strip()
@@ -405,7 +645,7 @@ def _make_thumb_data_uri(
 def get_overview() -> dict[str, Any]:
     overview: dict[str, Any] = {
         "memory": {"total": 0},
-        "assets": {"total": 0, "collections": {}},
+        "assets": {"total": 0, "collections": {}, "kinds": {}},
     }
     if _get_vault_client() is None:
         return overview
@@ -415,16 +655,56 @@ def get_overview() -> dict[str, Any]:
     except Exception:
         pass
     try:
-        all_entries = _asset_list_all(max_items=500)
-        overview["assets"]["total"] = len(all_entries)
-        cols: dict[str, int] = {}
-        for item in all_entries:
-            col = str(item.get("collection") or "default")
-            cols[col] = cols.get(col, 0) + 1
-        overview["assets"]["collections"] = cols
+        probe = _vault_call("asset_list", {"limit": 1, "offset": 0})
+        if isinstance(probe.get("collections"), dict):
+            overview["assets"]["collections"] = {
+                str(k): int(v) for k, v in probe["collections"].items()
+            }
+            if isinstance(probe.get("kinds"), dict):
+                overview["assets"]["kinds"] = {
+                    str(k): int(v) for k, v in probe["kinds"].items()
+                }
+            if probe.get("total") is not None:
+                overview["assets"]["total"] = int(probe["total"])
+            else:
+                overview["assets"]["total"] = sum(overview["assets"]["collections"].values())
+        else:
+            all_entries, _ = _asset_list_all(max_items=500)
+            overview["assets"]["total"] = len(all_entries)
+            cols: dict[str, int] = {}
+            kinds: dict[str, int] = {}
+            for item in all_entries:
+                col = str(item.get("collection") or "default")
+                cols[col] = cols.get(col, 0) + 1
+                k = _infer_entry_kind(item)
+                kinds[k] = kinds.get(k, 0) + 1
+            overview["assets"]["collections"] = cols
+            overview["assets"]["kinds"] = kinds
     except Exception:
         pass
     return overview
+
+
+def _normalize_top_tags(raw_top_tags: Any, fallback_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(raw_top_tags, list) and raw_top_tags:
+        out: list[dict[str, Any]] = []
+        for item in raw_top_tags:
+            if isinstance(item, dict) and item.get("tag"):
+                out.append({"tag": str(item["tag"]), "count": int(item.get("count", 0))})
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append({"tag": str(item[0]), "count": int(item[1])})
+        if out:
+            return out
+    counts: dict[str, int] = {}
+    for m in fallback_items:
+        for t in (m.get("tags") or []):
+            key = str(t).strip().lower()
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+    return [
+        {"tag": k, "count": v}
+        for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+    ]
 
 
 def memory_list(
@@ -432,33 +712,48 @@ def memory_list(
     query: str = "",
     limit: int = 200,
     exclude_private: bool = False,
+    include_superseded: bool = False,
+    tag: str = "",
 ) -> dict[str, Any]:
     scope_arg = scope.strip() if (scope and scope != "all") else None
+    tag_arg = _normalize_tag_filter(tag)
     req_limit = max(1, min(int(limit or 200), 300))
 
-    idx_page1 = _vault_call(
-        "memory_index",
-        {"limit": min(100, req_limit), "offset": 0, "exclude_private": exclude_private},
+    idx_page1_args: dict[str, Any] = {
+        "limit": min(100, req_limit),
+        "offset": 0,
+        "exclude_private": exclude_private,
+    }
+    if include_superseded:
+        idx_page1_args["include_superseded"] = True
+    idx_page1, idx_fell_back = _vault_call_compat(
+        "memory_index", idx_page1_args, ("include_superseded", "tag")
     )
     scope_counts = idx_page1.get("scopes") or {}
     scopes = [
         {"scope": k, "count": int(v)}
         for k, v in sorted(scope_counts.items(), key=lambda kv: (-int(kv[1]), kv[0]))
     ]
+    raw_top_tags = idx_page1.get("top_tags") or []
 
     degraded = None
     strategy = None
+    total_available = int(idx_page1.get("total", 0))
 
     if query and query.strip():
-        search_res = _vault_call(
-            "memory_search",
-            {
-                "query": query.strip(),
-                "limit": min(req_limit, 25),
-                "mode": "relevant",
-                "scope": scope_arg,
-                "exclude_private": exclude_private,
-            },
+        search_args: dict[str, Any] = {
+            "query": query.strip(),
+            "limit": min(req_limit, 25),
+            "mode": "relevant",
+            "scope": scope_arg,
+            "exclude_private": exclude_private,
+        }
+        if include_superseded:
+            search_args["include_superseded"] = True
+        if tag_arg:
+            search_args["tag"] = tag_arg
+        search_res, search_fell_back = _vault_call_compat(
+            "memory_search", search_args, ("include_superseded", "tag")
         )
         degraded = search_res.get("degraded")
         strategy = search_res.get("strategy")
@@ -468,6 +763,10 @@ def memory_list(
                 "ts": r["ts"],
                 "scope": r["scope"],
                 "is_private": bool(r.get("is_private", False)),
+                "status": str(r.get("status") or "active"),
+                "supersedes_uid": r.get("supersedes_uid") or None,
+                "superseded_by_uid": r.get("superseded_by_uid") or None,
+                "tags": [str(t) for t in (r.get("tags") or [])],
                 "title": r["title"],
                 "excerpt": _excerpt(r.get("snippet", ""), 150),
                 "matched_by": r.get("matched_by") or [],
@@ -475,17 +774,28 @@ def memory_list(
             }
             for r in search_res.get("results", [])
         ]
+        if search_fell_back and tag_arg:
+            memories = [m for m in memories if tag_arg in [t.lower() for t in m["tags"]]]
+        if not include_superseded:
+            memories = [m for m in memories if m["status"] != "superseded"]
+        total_available = len(memories)
     else:
-        if scope_arg:
-            idx_scoped = _vault_call(
-                "memory_index",
-                {
-                    "limit": min(100, req_limit),
-                    "offset": 0,
-                    "scope": scope_arg,
-                    "exclude_private": exclude_private,
-                },
+        if scope_arg or tag_arg:
+            scoped_args: dict[str, Any] = {
+                "limit": min(100, req_limit),
+                "offset": 0,
+                "exclude_private": exclude_private,
+            }
+            if scope_arg:
+                scoped_args["scope"] = scope_arg
+            if include_superseded and not idx_fell_back:
+                scoped_args["include_superseded"] = True
+            if tag_arg and not idx_fell_back:
+                scoped_args["tag"] = tag_arg
+            idx_scoped, scoped_fell_back = _vault_call_compat(
+                "memory_index", scoped_args, ("include_superseded", "tag")
             )
+            idx_fell_back = idx_fell_back or scoped_fell_back
             entries = list(idx_scoped.get("entries", []))
             total_available = int(idx_scoped.get("total", len(entries)))
         else:
@@ -501,7 +811,14 @@ def memory_list(
             }
             if scope_arg:
                 args["scope"] = scope_arg
-            idx_next = _vault_call("memory_index", args)
+            if include_superseded and not idx_fell_back:
+                args["include_superseded"] = True
+            if tag_arg and not idx_fell_back:
+                args["tag"] = tag_arg
+            idx_next, next_fell_back = _vault_call_compat(
+                "memory_index", args, ("include_superseded", "tag")
+            )
+            idx_fell_back = idx_fell_back or next_fell_back
             batch = idx_next.get("entries", [])
             if not batch:
                 break
@@ -513,6 +830,10 @@ def memory_list(
                 "ts": r["ts"],
                 "scope": r["scope"],
                 "is_private": bool(r.get("is_private", False)),
+                "status": str(r.get("status") or "active"),
+                "supersedes_uid": r.get("supersedes_uid") or None,
+                "superseded_by_uid": r.get("superseded_by_uid") or None,
+                "tags": [str(t) for t in (r.get("tags") or [])],
                 "title": r["title"],
                 "excerpt": "",
                 "matched_by": [],
@@ -520,11 +841,19 @@ def memory_list(
             }
             for r in entries[:req_limit]
         ]
+        if idx_fell_back and tag_arg:
+            memories = [m for m in memories if tag_arg in [t.lower() for t in m["tags"]]]
+        if not include_superseded:
+            memories = [m for m in memories if m["status"] != "superseded"]
+
+    top_tags = _normalize_top_tags(raw_top_tags, memories)
 
     return {
         "memories": memories,
         "total": len(memories),
+        "total_available": total_available,
         "scopes": scopes,
+        "top_tags": top_tags,
         "degraded": degraded,
         "strategy": strategy,
     }
@@ -556,12 +885,56 @@ def memory_get(uid: str) -> dict[str, Any]:
     except Exception:
         pass
 
+    linked_assets: list[dict[str, Any]] = []
+    raw_assets = row.get("assets")
+    if isinstance(raw_assets, list):
+        for a in raw_assets:
+            if not isinstance(a, dict) or not a.get("uid"):
+                continue
+            linked_assets.append(
+                {
+                    "uid": str(a["uid"]),
+                    "collection": str(a.get("collection") or "default"),
+                    "title": str(a.get("title") or a["uid"]),
+                    "kind": _infer_entry_kind(a),
+                    "ts": str(a.get("ts") or ""),
+                    "role": str(a.get("role") or "attachment"),
+                    "is_private": bool(a.get("is_private", False)),
+                    "media_count": int(a.get("media_count", 1)),
+                    "primary_media_id": a.get("primary_media_id"),
+                    "primary_mime_type": str(a.get("primary_mime_type") or ""),
+                    "primary_rel_path": str(a.get("primary_rel_path") or ""),
+                }
+            )
+    elif isinstance(row.get("asset_links"), list):
+        for link in row["asset_links"]:
+            if isinstance(link, dict) and link.get("asset_uid"):
+                linked_assets.append(
+                    {
+                        "uid": str(link["asset_uid"]),
+                        "collection": "",
+                        "title": str(link["asset_uid"]),
+                        "kind": "other",
+                        "ts": str(link.get("created_at") or ""),
+                        "role": str(link.get("role") or "attachment"),
+                        "is_private": False,
+                        "media_count": 0,
+                        "primary_media_id": None,
+                        "primary_mime_type": "",
+                        "primary_rel_path": "",
+                    }
+                )
+
     return {
         "memory": {
             "uid": row["uid"],
             "ts": row["ts"],
             "scope": row["scope"],
             "is_private": bool(row.get("is_private", False)),
+            "status": str(row.get("status") or "active"),
+            "supersedes_uid": row.get("supersedes_uid") or None,
+            "superseded_by_uid": row.get("superseded_by_uid") or None,
+            "tags": [str(t) for t in (row.get("tags") or [])],
             "title": row["title"],
             "body": row["body"],
             "sha256": row.get("sha256", ""),
@@ -571,6 +944,7 @@ def memory_get(uid: str) -> dict[str, Any]:
             "next": next_item,
             "related": related_items,
             "related_source": related_source,
+            "assets": linked_assets,
         }
     }
 
@@ -675,58 +1049,101 @@ def memory_graph(scope: str = "all") -> dict[str, Any]:
 
 def asset_list(
     collection: str = "all",
+    kind: str = "all",
     tag: str = "",
     query: str = "",
     limit: int = 200,
 ) -> dict[str, Any]:
-    col_arg = collection if (collection and collection != "all") else None
-    tag_arg = tag if (tag and tag != "all") else None
+    col_arg = collection.strip() if (collection and collection != "all") else None
+    kind_arg = _normalize_kind_filter(kind)
+    tag_arg = _normalize_tag_filter(tag)
     req_limit = max(1, min(int(limit or 200), 250))
 
     degraded = None
+    remote_total: int | None = None
+    remote_collections: dict[str, int] | None = None
+    remote_kinds: dict[str, int] | None = None
+
     if query and query.strip():
-        res = _vault_call(
-            "asset_search",
-            {"query": query.strip(), "collection": col_arg, "limit": min(req_limit, 30)},
-        )
+        search_args: dict[str, Any] = {
+            "query": query.strip(),
+            "collection": col_arg,
+            "limit": min(req_limit, 30),
+        }
+        if kind_arg:
+            search_args["kind"] = kind_arg
+        if tag_arg:
+            search_args["tag"] = tag_arg
+        res, fell_back = _vault_call_compat("asset_search", search_args, ("kind", "tag"))
         degraded = res.get("degraded")
         raw_entries = res.get("results", [])
         entries = [
             {
                 "uid": r["uid"],
                 "collection": r["collection"],
+                "kind": _infer_entry_kind(r),
                 "is_private": bool(r.get("is_private", False)),
                 "ts": r["ts"],
                 "title": r["title"],
                 "excerpt": _excerpt(r.get("description", ""), 130),
                 "media_count": int(r.get("media_count", 1)),
+                "tags": [str(t) for t in (r.get("tags") or [])],
                 "matched_by": r.get("matched_by") or [],
                 "vector_similarity": r.get("vector_similarity"),
             }
             for r in raw_entries
         ]
+        if fell_back:
+            if kind_arg:
+                entries = [e for e in entries if e["kind"] == kind_arg]
+            if tag_arg:
+                entries = [e for e in entries if tag_arg in [t.lower() for t in e["tags"]]]
+        remote_total = len(entries)
     else:
-        raw_entries = _asset_list_all(collection=col_arg, tag=tag_arg, max_items=req_limit)
+        raw_entries, meta = _asset_list_all(
+            collection=col_arg,
+            tag=tag_arg,
+            kind=kind_arg,
+            max_items=req_limit,
+        )
+        remote_total = meta.get("total")
+        remote_collections = meta.get("collections")
+        remote_kinds = meta.get("kinds")
         entries = [
             {
                 "uid": r["uid"],
                 "collection": r["collection"],
+                "kind": _infer_entry_kind(r),
                 "is_private": bool(r.get("is_private", False)),
                 "ts": r["ts"],
                 "title": r["title"],
                 "excerpt": "",
                 "media_count": int(r.get("media_count", 1)),
+                "tags": [str(t) for t in (r.get("tags") or [])],
                 "matched_by": [],
                 "vector_similarity": None,
             }
             for r in raw_entries
         ]
+        if meta.get("fell_back") and kind_arg:
+            entries = [e for e in entries if e["kind"] == kind_arg]
+            remote_total = len(entries)
 
-    # Compute available collections from unfiltered list if we fetched all
-    collections: dict[str, int] = {}
-    for e in entries:
-        c = str(e.get("collection") or "default")
-        collections[c] = collections.get(c, 0) + 1
+    if remote_collections is not None:
+        collections = dict(remote_collections)
+    else:
+        collections = {}
+        for e in entries:
+            c = str(e.get("collection") or "default")
+            collections[c] = collections.get(c, 0) + 1
+
+    if remote_kinds is not None:
+        kinds_map = dict(remote_kinds)
+    else:
+        kinds_map = {}
+        for e in entries:
+            k = str(e.get("kind") or "other")
+            kinds_map[k] = kinds_map.get(k, 0) + 1
 
     return {
         "entries": entries,
@@ -734,39 +1151,72 @@ def asset_list(
             {"collection": k, "count": v}
             for k, v in sorted(collections.items(), key=lambda kv: (-kv[1], kv[0]))
         ],
-        "total": len(entries),
+        "kinds": [
+            {"kind": k, "count": v}
+            for k, v in sorted(kinds_map.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "total": int(remote_total) if remote_total is not None else len(entries),
         "degraded": degraded,
     }
 
 
 def asset_get(uid: str) -> dict[str, Any]:
-    row = _asset_get_cached(str(uid))
+    row = _vault_call("asset_get", {"uid": str(uid)})
+    with _VAULT_ENTRY_LOCK:
+        _VAULT_ENTRY_CACHE[str(uid)] = row
     media = []
     for m in row.get("media", []):
+        rel_path = str(m["rel_path"])
+        mime_type = str(m.get("mime_type") or "application/octet-stream")
+        m_kind = _classify_kind(mime_type, rel_path)
         media.append(
             {
                 "media_id": m["media_id"],
                 "role": m.get("role", "image"),
+                "kind": m_kind,
                 "label": m.get("label", ""),
-                "rel_path": m["rel_path"],
+                "rel_path": rel_path,
                 "sha256": m.get("sha256", ""),
-                "descriptor": f"vault_media:{m['media_id']}:{m.get('sha256', '')}:{m['rel_path']}",
-                "mime_type": m.get("mime_type", "application/octet-stream"),
+                "size_bytes": m.get("size_bytes"),
+                "descriptor": f"vault_media:{m['media_id']}:{m.get('sha256', '')}:{rel_path}",
+                "mime_type": mime_type,
+                "previewable_text": Path(rel_path).suffix.lower() in _TEXT_PREVIEW_EXTENSIONS
+                or Path(rel_path).name.lower() in ("dockerfile", "makefile"),
+                "is_active_type": Path(rel_path).suffix.lower() in ACTIVE_DOWNLOAD_EXTENSIONS,
             }
         )
-    has_video = any(m["role"] == "video" for m in media)
+    entry_kind = _infer_entry_kind(row)
+    linked_memories: list[dict[str, Any]] = []
+    raw_memories = row.get("memories")
+    if isinstance(raw_memories, list):
+        for m in raw_memories:
+            if not isinstance(m, dict) or not m.get("uid"):
+                continue
+            linked_memories.append(
+                {
+                    "uid": str(m["uid"]),
+                    "scope": str(m.get("scope") or "note"),
+                    "title": str(m.get("title") or m["uid"]),
+                    "ts": str(m.get("ts") or ""),
+                    "role": str(m.get("role") or "attachment"),
+                    "status": str(m.get("status") or "active"),
+                    "is_private": bool(m.get("is_private", False)),
+                }
+            )
     return {
         "entry": {
             "uid": row["uid"],
             "collection": row["collection"],
+            "kind": entry_kind,
             "is_private": bool(row.get("is_private", False)),
             "ts": row["ts"],
             "title": row["title"],
             "description": row.get("description", ""),
-            "media_type": "video" if has_video else "image",
+            "media_type": entry_kind if entry_kind in ("video", "audio", "image", "document", "code", "archive") else "other",
             "file_sha256": (row.get("media") or [{}])[0].get("sha256", ""),
             "media": media,
-            "tags": row.get("tags", []),
+            "tags": [str(t) for t in (row.get("tags") or [])],
+            "memories": linked_memories,
         }
     }
 
@@ -783,8 +1233,17 @@ def asset_thumbs(uids: list[str]) -> dict[str, Any]:
             if not media:
                 return uid, ""
             primary = media[0]
+            rel_path = str(primary.get("rel_path") or "")
+            mime_type = str(primary.get("mime_type") or "")
+            ext = Path(rel_path).suffix.lower()
+            # Never attempt raster thumbnailing of active/non-visual files (e.g., SVG, HTML, code, archives).
+            if ext in ACTIVE_DOWNLOAD_EXTENSIONS:
+                return uid, ""
+            kind = _classify_kind(mime_type, rel_path)
+            if kind not in ("image", "video"):
+                return uid, ""
             local_path = _ensure_media_local(
-                primary["media_id"], primary["rel_path"], primary.get("sha256", "")
+                primary["media_id"], rel_path, primary.get("sha256", "")
             )
             return uid, _make_thumb_data_uri(str(local_path), max_w=384, max_h=240, quality=76)
         except Exception:
@@ -796,6 +1255,71 @@ def asset_thumbs(uids: list[str]) -> dict[str, Any]:
             if uri:
                 thumbs[uid] = uri
     return {"thumbs": thumbs}
+
+
+def asset_preview_text(
+    media_id: int,
+    rel_path: str,
+    sha256: str = "",
+    max_bytes: int = 32768,
+) -> dict[str, Any]:
+    """Download a text/code asset to local cache and return a safe UTF-8 text preview."""
+    mid = int(media_id)
+    if mid <= 0:
+        raise ValueError("media_id must be a positive integer")
+    if not rel_path or not str(rel_path).strip():
+        raise ValueError("rel_path is required")
+    cap = max(256, min(int(max_bytes or 32768), 262144))
+    resolved = _ensure_media_local(mid, str(rel_path), str(sha256 or "")).resolve()
+    if not _is_media_allowed(resolved):
+        raise FileNotFoundError("Asset file not accessible")
+
+    size = resolved.stat().st_size
+    ext = resolved.suffix.lower()
+    is_active = ext in ACTIVE_DOWNLOAD_EXTENSIONS
+    lang = _language_for_path(resolved.name)
+
+    with open(resolved, "rb") as f:
+        raw = f.read(cap + 1)
+
+    truncated = len(raw) > cap or size > cap
+    chunk = raw[:cap]
+
+    if b"\x00" in chunk[:8192]:
+        return {
+            "ok": False,
+            "binary": True,
+            "text": "",
+            "size_bytes": size,
+            "bytes_read": 0,
+            "truncated": False,
+            "language": lang,
+            "filename": resolved.name,
+            "is_active_type": is_active,
+            "error": "Binary file cannot be previewed as text.",
+        }
+
+    # Trim any incomplete trailing UTF-8 sequence when truncated cleanly.
+    text = chunk.decode("utf-8", errors="replace")
+    if truncated and text.endswith("\ufffd") and len(chunk) >= 4:
+        for trim in range(1, 4):
+            try:
+                text = chunk[:-trim].decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                continue
+
+    return {
+        "ok": True,
+        "binary": False,
+        "text": text,
+        "size_bytes": size,
+        "bytes_read": len(chunk),
+        "truncated": truncated,
+        "language": lang,
+        "filename": resolved.name,
+        "is_active_type": is_active,
+    }
 
 
 def asset_media_data(
@@ -816,20 +1340,21 @@ def asset_media_data(
 
     ext = resolved.suffix.lower()
     size = resolved.stat().st_size
+    is_active = ext in ACTIVE_DOWNLOAD_EXTENSIONS
+    mime = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
 
-    if role == "video" or ext in (".mp4", ".webm", ".mov", ".mkv"):
+    if role == "video" or ext in _VIDEO_EXTENSIONS:
         stream_url = (
             f"{media_origin}/media?path={urllib.parse.quote(str(resolved))}"
             f"&token={urllib.parse.quote(media_token)}"
         )
         poster = _make_thumb_data_uri(str(resolved), max_w=960, max_h=600, quality=80)
-        return {"kind": "video", "url": stream_url, "poster": poster}
+        return {"kind": "video", "url": stream_url, "poster": poster, "size_bytes": size, "mime_type": mime}
 
-    if role == "audio" or ext in (".wav", ".mp3", ".ogg", ".m4a", ".flac"):
+    if role == "audio" or ext in _AUDIO_EXTENSIONS:
         if size <= 680 * 1024:
-            mime = mimetypes.guess_type(str(resolved))[0] or "audio/wav"
             b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
-            return {"kind": "audio", "data_uri": f"data:{mime};base64,{b64}"}
+            return {"kind": "audio", "data_uri": f"data:{mime};base64,{b64}", "size_bytes": size, "mime_type": mime}
         cache_key = hashlib.sha256(
             f"audio|{resolved}|{resolved.stat().st_mtime_ns}".encode()
         ).hexdigest()[:20]
@@ -842,19 +1367,34 @@ def asset_media_data(
             )
         if mp3_cache.exists() and mp3_cache.stat().st_size <= 680 * 1024:
             b64 = base64.b64encode(mp3_cache.read_bytes()).decode("ascii")
-            return {"kind": "audio", "data_uri": f"data:audio/mpeg;base64,{b64}"}
+            return {"kind": "audio", "data_uri": f"data:audio/mpeg;base64,{b64}", "size_bytes": size, "mime_type": "audio/mpeg"}
         stream_url = (
             f"{media_origin}/media?path={urllib.parse.quote(str(resolved))}"
             f"&token={urllib.parse.quote(media_token)}"
         )
-        return {"kind": "audio", "url": stream_url}
+        return {"kind": "audio", "url": stream_url, "size_bytes": size, "mime_type": mime}
 
-    uri = _make_thumb_data_uri(str(resolved), max_w=1600, max_h=1200, quality=86)
-    return {"kind": "image", "data_uri": uri}
+    if not is_active and ext in _RASTER_IMAGE_EXTENSIONS:
+        uri = _make_thumb_data_uri(str(resolved), max_w=1600, max_h=1200, quality=86)
+        return {"kind": "image", "data_uri": uri, "size_bytes": size, "mime_type": mime}
+
+    download_url = (
+        f"{media_origin}/media?path={urllib.parse.quote(str(resolved))}"
+        f"&token={urllib.parse.quote(media_token)}&download=1"
+    )
+    inferred_kind = _classify_kind(mime, resolved.name)
+    return {
+        "kind": inferred_kind,
+        "url": download_url,
+        "size_bytes": size,
+        "mime_type": "application/octet-stream" if is_active else mime,
+        "filename": resolved.name,
+        "is_active_type": is_active,
+    }
 
 
 # ============================================================================
-# MCP Tools & Protocol Server (Token-Zero: 1 public tool + 8 app-only tools)
+# MCP Tools & Protocol Server (Token-Zero: 1 public tool + 9 app-only tools)
 # ============================================================================
 
 MCP_TOOLS = [
@@ -899,6 +1439,9 @@ MCP_TOOLS = [
             "properties": {
                 "tab": {"type": "string"},
                 "collection": {"type": "string"},
+                "kind": {"type": "string"},
+                "tag": {"type": "string"},
+                "include_superseded": {"type": "boolean"},
                 "query": {"type": "string"},
                 "uid": {"type": "string"},
             },
@@ -915,6 +1458,8 @@ MCP_TOOLS = [
                 "query": {"type": "string"},
                 "limit": {"type": "integer"},
                 "exclude_private": {"type": "boolean"},
+                "include_superseded": {"type": "boolean"},
+                "tag": {"type": "string"},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -940,11 +1485,12 @@ MCP_TOOLS = [
     },
     {
         "name": "agent_vault_asset_list",
-        "description": "App-only: lists and searches multimedia asset entries.",
+        "description": "App-only: lists and searches unified asset entries across collections and kinds.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "collection": {"type": "string"},
+                "kind": {"type": "string"},
                 "tag": {"type": "string"},
                 "query": {"type": "string"},
                 "limit": {"type": "integer"},
@@ -974,11 +1520,26 @@ MCP_TOOLS = [
     },
     {
         "name": "agent_vault_asset_media",
-        "description": "App-only: returns high-res image/audio data URI or Range streaming URL for video.",
+        "description": "App-only: returns high-res image/audio data URI, Range streaming URL for video, or safe attachment download URL.",
         "inputSchema": {
             "type": "object",
             "required": ["descriptor"],
             "properties": {"descriptor": {"type": "string"}, "role": {"type": "string"}},
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_asset_preview_text",
+        "description": "App-only: downloads a code or text document asset to cache and returns a safe truncated UTF-8 text preview.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["media_id", "rel_path"],
+            "properties": {
+                "media_id": {"type": "integer"},
+                "rel_path": {"type": "string"},
+                "sha256": {"type": "string"},
+                "max_bytes": {"type": "integer"},
+            },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -1021,6 +1582,9 @@ class AgentVaultMCPAppServer:
         self,
         tab: str = "memory",
         collection: str = "all",
+        kind: str = "all",
+        tag: str = "",
+        include_superseded: bool = False,
         query: str = "",
         uid: str = "",
     ) -> dict[str, Any]:
@@ -1029,6 +1593,8 @@ class AgentVaultMCPAppServer:
             _VAULT_GRAPH_CACHE["data"] = None
         tab_clean = tab if tab in ("memory", "assets") else "memory"
         col_clean = collection.strip() if collection and collection.strip() else "all"
+        kind_clean = _normalize_kind_filter(kind) or "all"
+        tag_clean = _normalize_tag_filter(tag) or ""
 
         configured, config_error = _get_vault_config_status()
         if not configured:
@@ -1037,26 +1603,34 @@ class AgentVaultMCPAppServer:
                 "error": config_error,
                 "tab": tab_clean,
                 "collection": col_clean,
+                "kind": kind_clean,
+                "tag": tag_clean,
                 "query": query or "",
                 "uid": uid or "",
                 "media_origin": self.media_server.origin,
                 "media_token": self.media_server.token,
-                "overview": {"memory": {"total": 0}, "assets": {"total": 0, "collections": {}}},
-                "memory": {"memories": [], "scopes": [], "total": 0},
-                "assets": {"entries": [], "collections": [], "total": 0},
+                "overview": {"memory": {"total": 0}, "assets": {"total": 0, "collections": {}, "kinds": {}}},
+                "memory": {"memories": [], "scopes": [], "top_tags": [], "total": 0},
+                "assets": {"entries": [], "collections": [], "kinds": [], "total": 0},
             }
 
         ov = get_overview()
-        mem_data: dict[str, Any] = {"memories": [], "scopes": [], "total": 0}
-        asset_data: dict[str, Any] = {"entries": [], "collections": [], "total": 0}
+        mem_data: dict[str, Any] = {"memories": [], "scopes": [], "top_tags": [], "total": 0}
+        asset_data: dict[str, Any] = {"entries": [], "collections": [], "kinds": [], "total": 0}
         err_msg = ""
         try:
-            mem_data = memory_list(query=query if tab_clean == "memory" else "")
+            mem_data = memory_list(
+                query=query if tab_clean == "memory" else "",
+                tag=tag_clean if tab_clean == "memory" else "",
+                include_superseded=include_superseded,
+            )
         except Exception as exc:
             err_msg = str(exc)
         try:
             asset_data = asset_list(
                 collection=col_clean,
+                kind=kind_clean,
+                tag=tag_clean if tab_clean == "assets" else "",
                 query=query if tab_clean == "assets" else "",
             )
         except Exception as exc:
@@ -1068,6 +1642,8 @@ class AgentVaultMCPAppServer:
             "error": err_msg,
             "tab": tab_clean,
             "collection": col_clean,
+            "kind": kind_clean,
+            "tag": tag_clean,
             "query": query or "",
             "uid": uid or "",
             "media_origin": self.media_server.origin,
@@ -1100,6 +1676,9 @@ class AgentVaultMCPAppServer:
                 payload = self._bootstrap_payload(
                     tab=args.get("tab") or "memory",
                     collection=args.get("collection") or "all",
+                    kind=args.get("kind") or "all",
+                    tag=args.get("tag") or "",
+                    include_superseded=bool(args.get("include_superseded", False)),
                     query=args.get("query") or "",
                     uid=args.get("uid") or "",
                 )
@@ -1111,6 +1690,8 @@ class AgentVaultMCPAppServer:
                     query=args.get("query") or "",
                     limit=args.get("limit") or 200,
                     exclude_private=bool(args.get("exclude_private", False)),
+                    include_superseded=bool(args.get("include_superseded", False)),
+                    tag=args.get("tag") or "",
                 )
                 return json.dumps({"ok": True, "total": data["total"]}), False, data
 
@@ -1128,6 +1709,7 @@ class AgentVaultMCPAppServer:
             if name == "agent_vault_asset_list":
                 data = asset_list(
                     collection=args.get("collection") or "all",
+                    kind=args.get("kind") or "all",
                     tag=args.get("tag") or "",
                     query=args.get("query") or "",
                     limit=args.get("limit") or 200,
@@ -1152,6 +1734,18 @@ class AgentVaultMCPAppServer:
                     ),
                 )
 
+            if name == "agent_vault_asset_preview_text":
+                return (
+                    json.dumps({"ok": True}),
+                    False,
+                    asset_preview_text(
+                        media_id=args.get("media_id") or 0,
+                        rel_path=args.get("rel_path") or "",
+                        sha256=args.get("sha256") or "",
+                        max_bytes=args.get("max_bytes") or 32768,
+                    ),
+                )
+
             return f"Unknown tool: {name}", True, None
         except Exception as err:
             return str(err), True, None
@@ -1166,7 +1760,7 @@ class AgentVaultMCPAppServer:
                     "id": req_id,
                     "result": {
                         "protocolVersion": "2024-11-05",
-                        "serverInfo": {"name": "agent-vault-app", "version": "0.1.0"},
+                        "serverInfo": {"name": "agent-vault-app", "version": APP_VERSION},
                         "capabilities": {"tools": {}, "resources": {}},
                     },
                 }

@@ -1,0 +1,40 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agent-vault-backup
+  namespace: agent-vault
+spec:
+  schedule: "0 4 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+              command:
+                - /bin/sh
+                - -c
+                - >-
+                  agent-vault backup --out /data/backups &&
+                  find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +
+              env:
+                - name: AGENT_VAULT_DATA_DIR
+                  value: "/data"
+                - name: AGENT_VAULT_EMBEDDING_PROVIDER
+                  value: "none"
+                - name: AGENT_VAULT_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: agent-vault-secrets
+                      key: AGENT_VAULT_DATABASE_URL
+              volumeMounts:
+                - name: vault-data
+                  mountPath: /data
+          volumes:
+            - name: vault-data
+              persistentVolumeClaim:
+                claimName: agent-vault-data

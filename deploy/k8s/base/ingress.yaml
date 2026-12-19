@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-vault-mcp
+  namespace: agent-vault
+spec:
+  tls:
+    - hosts:
+        - mcp.example.com
+      secretName: agent-vault-mcp-tls
+  rules:
+    - host: mcp.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agent-vault-mcp
+                port:
+                  number: 80

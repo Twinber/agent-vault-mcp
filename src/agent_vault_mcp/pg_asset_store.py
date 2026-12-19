@@ -20,6 +20,7 @@ from psycopg.rows import dict_row
 from .asset_store import _sanitize_segment, _sha256_file
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
+from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     id              BIGSERIAL PRIMARY KEY,
     uid             TEXT UNIQUE NOT NULL,
     collection      TEXT NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'other',
     title           TEXT NOT NULL,
     description     TEXT NOT NULL DEFAULT '',
     tags_text       TEXT NOT NULL DEFAULT '',
@@ -47,8 +49,10 @@ CREATE TABLE IF NOT EXISTS asset_entry (
 );
 
 ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS embedding_model TEXT;
+ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'other';
 
 CREATE INDEX IF NOT EXISTS idx_pg_asset_collection ON asset_entry(collection);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_kind ON asset_entry(kind);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_ts ON asset_entry(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_tsv ON asset_entry USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_embedding ON asset_entry USING hnsw (embedding vector_cosine_ops);
@@ -101,11 +105,50 @@ class PostgresAssetStore:
             con.execute("CREATE EXTENSION IF NOT EXISTS vector")
         with self._connect() as con:
             con.execute(_asset_schema_sql(self.embedding_dim))
+            self._backfill_kinds(con)
+            con.commit()
 
     def _connect(self) -> psycopg.Connection[dict[str, Any]]:
         con = psycopg.connect(self.database_url, row_factory=dict_row)
         register_vector(con)
         return con
+
+    def _backfill_kinds(self, con: psycopg.Connection[dict[str, Any]]) -> None:
+        rows = con.execute(
+            """
+            SELECT e.id, m.mime_type, m.rel_path
+            FROM asset_entry e
+            JOIN LATERAL (
+                SELECT mime_type, rel_path
+                FROM asset_media
+                WHERE entry_id = e.id
+                ORDER BY id ASC
+                LIMIT 1
+            ) m ON true
+            WHERE e.kind = 'other'
+            """
+        ).fetchall()
+        for r in rows:
+            derived = classify_asset_kind(r["mime_type"], r["rel_path"])
+            if derived != "other":
+                con.execute(
+                    "UPDATE asset_entry SET kind = %s WHERE id = %s",
+                    (derived, r["id"]),
+                )
+
+    def _tags_for_entry_ids(
+        self, con: psycopg.Connection[dict[str, Any]], entry_ids: list[int]
+    ) -> dict[int, list[str]]:
+        if not entry_ids:
+            return {}
+        rows = con.execute(
+            "SELECT entry_id, tag FROM asset_tag WHERE entry_id = ANY(%s) ORDER BY tag ASC",
+            (entry_ids,),
+        ).fetchall()
+        out: dict[int, list[str]] = {}
+        for r in rows:
+            out.setdefault(int(r["entry_id"]), []).append(r["tag"])
+        return out
 
     def _embed_entry(self, title: str, description: str, tags_text: str) -> list[float] | None:
         if self.embedder is None:
@@ -130,13 +173,13 @@ class PostgresAssetStore:
         if not clean:
             raise ValueError("uid must not be empty")
         exact = con.execute(
-            "SELECT id, uid, collection, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid = %s",
+            "SELECT id, uid, collection, kind, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid = %s",
             (clean,),
         ).fetchone()
         if exact is not None:
             return exact
         matches = con.execute(
-            "SELECT id, uid, collection, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid LIKE %s LIMIT 5",
+            "SELECT id, uid, collection, kind, title, description, tags_text, ts, created_at FROM asset_entry WHERE uid LIKE %s LIMIT 5",
             (f"{clean}%",),
         ).fetchall()
         if not matches:
@@ -188,6 +231,7 @@ class PostgresAssetStore:
         description: str = "",
         tags: list[str] | None = None,
         ts: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
         """Register an asset entry and verify all referenced files exist inside assets_root."""
         clean_title = title.strip()
@@ -221,24 +265,36 @@ class PostgresAssetStore:
                 }
             )
 
-        clean_tags = sorted({t.strip().lower() for t in (tags or []) if t.strip()})
+        if kind is not None and kind.strip():
+            entry_kind = kind.strip().lower()
+            if entry_kind not in ASSET_KINDS:
+                raise ValueError(f"Invalid asset kind '{entry_kind}'. Allowed: {', '.join(ASSET_KINDS)}")
+        else:
+            entry_kind = classify_asset_kind(validated_media[0]["mime_type"], validated_media[0]["rel_path"])
+
+        clean_tags, _ = normalize_tags(tags, max_tags=32)
         tags_text = " ".join(clean_tags)
         clean_desc = description.strip()
 
         now_utc = datetime.now(timezone.utc)
         entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
         created_at = now_utc.isoformat(timespec="seconds")
-        seed = f"{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
-        uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+        base_seed = f"{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
 
         with self._connect() as con:
+            uid = hashlib.sha256(base_seed.encode("utf-8")).hexdigest()[:10]
+            counter = 1
+            while con.execute("SELECT 1 FROM asset_entry WHERE uid = %s", (uid,)).fetchone():
+                counter += 1
+                uid = hashlib.sha256(f"{base_seed}\n{counter}".encode("utf-8")).hexdigest()[:10]
+
             row = con.execute(
                 """
-                INSERT INTO asset_entry (uid, collection, title, description, tags_text, ts, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO asset_entry (uid, collection, kind, title, description, tags_text, ts, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (uid, clean_col, clean_title, clean_desc, tags_text, entry_ts, created_at),
+                (uid, clean_col, entry_kind, clean_title, clean_desc, tags_text, entry_ts, created_at),
             ).fetchone()
             entry_id = row["id"]
             for m in validated_media:
@@ -276,9 +332,11 @@ class PostgresAssetStore:
         return {
             "uid": uid,
             "collection": clean_col,
+            "kind": entry_kind,
             "title": clean_title,
             "ts": entry_ts,
             "media_count": len(validated_media),
+            "tags": clean_tags,
             "embedded": embedded,
         }
 
@@ -286,50 +344,83 @@ class PostgresAssetStore:
         self,
         collection: str | None = None,
         tag: str | None = None,
+        kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List asset entries filtered optionally by collection or tag."""
-        clamped_limit = max(1, min(int(limit), 50))
+        """List asset entries filtered optionally by collection, tag, or kind."""
+        clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
         where_clauses: list[str] = []
         params: list[Any] = []
-        join_tag = ""
 
         if collection and collection.strip():
             where_clauses.append("e.collection = %s")
             params.append(collection.strip().lower())
-        if tag and tag.strip():
-            join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
-            where_clauses.append("t.tag = %s")
-            params.append(tag.strip().lower())
+        if kind and kind.strip():
+            where_clauses.append("e.kind = %s")
+            params.append(kind.strip().lower())
+        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
+        if norm_tag:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = e.id AND t.tag = %s)"
+            )
+            params.append(norm_tag)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        count_sql = f"SELECT COUNT(*) AS c FROM asset_entry e {where_sql}"
         sql = f"""
-            SELECT e.uid, e.collection, e.title, e.ts,
+            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts,
                    (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count
             FROM asset_entry e
-            {join_tag}
             {where_sql}
             ORDER BY e.ts DESC, e.id DESC
             LIMIT %s OFFSET %s
         """
-        params.extend([clamped_limit, clamped_offset])
 
         with self._connect() as con:
-            rows = con.execute(sql, params).fetchall()
+            col_rows = con.execute(
+                "SELECT collection, COUNT(*) AS cnt FROM asset_entry GROUP BY collection ORDER BY cnt DESC, collection ASC"
+            ).fetchall()
+            kind_rows = con.execute(
+                "SELECT kind, COUNT(*) AS cnt FROM asset_entry GROUP BY kind ORDER BY cnt DESC, kind ASC"
+            ).fetchall()
+            total = int(con.execute(count_sql, params).fetchone()["c"])
+            rows = con.execute(sql, [*params, clamped_limit, clamped_offset]).fetchall()
+            tag_map = self._tags_for_entry_ids(con, [int(r["id"]) for r in rows])
 
+        collections_dict = {r["collection"]: int(r["cnt"]) for r in col_rows}
+        kinds_dict = {r["kind"]: int(r["cnt"]) for r in kind_rows}
         entries = [
-            {**r, "is_private": r["collection"].lower() in self.private_collections}
+            {
+                "uid": r["uid"],
+                "collection": r["collection"],
+                "kind": r["kind"],
+                "title": r["title"],
+                "ts": r["ts"],
+                "media_count": int(r["media_count"]),
+                "tags": tag_map.get(int(r["id"]), []),
+                "is_private": r["collection"].lower() in self.private_collections,
+            }
             for r in rows
         ]
-        return {"count": len(entries), "entries": entries}
+        return {
+            "total": total,
+            "count": len(entries),
+            "limit": clamped_limit,
+            "offset": clamped_offset,
+            "collections": collections_dict,
+            "kinds": kinds_dict,
+            "entries": entries,
+        }
 
     def search(
         self,
         query: str,
         collection: str | None = None,
+        kind: str | None = None,
+        tag: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
         """Search asset entries using hybrid RRF (tsvector + pgvector cosine)."""
@@ -339,25 +430,40 @@ class PostgresAssetStore:
         clamped_limit = max(1, min(int(limit), 30))
         cand_limit = max(clamped_limit * 4, 30)
 
-        col_sql = " AND collection = %s" if (collection and collection.strip()) else ""
-        col_params: list[Any] = [collection.strip().lower()] if (collection and collection.strip()) else []
+        filter_clauses: list[str] = []
+        filter_params: list[Any] = []
+        if collection and collection.strip():
+            filter_clauses.append(" AND collection = %s")
+            filter_params.append(collection.strip().lower())
+        if kind and kind.strip():
+            filter_clauses.append(" AND kind = %s")
+            filter_params.append(kind.strip().lower())
+        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
+        if norm_tag:
+            filter_clauses.append(
+                " AND EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = asset_entry.id AND t.tag = %s)"
+            )
+            filter_params.append(norm_tag)
+        filter_sql = "".join(filter_clauses)
 
         with self._connect() as con:
             raw_lex = con.execute(
                 f"""
-                SELECT uid, collection, title, description, ts,
+                SELECT id, uid, collection, kind, title, description, ts,
                        ts_rank_cd(tsv, plainto_tsquery('simple', %s)) AS lex_rank
                 FROM asset_entry
-                WHERE tsv @@ plainto_tsquery('simple', %s){col_sql}
+                WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
                 ORDER BY lex_rank DESC, ts DESC, id DESC
                 LIMIT %s
                 """,
-                [clean_query, clean_query, *col_params, cand_limit],
+                [clean_query, clean_query, *filter_params, cand_limit],
             ).fetchall()
             lex_rows = [
                 {
+                    "id": int(r["id"]),
                     "uid": r["uid"],
                     "collection": r["collection"],
+                    "kind": r["kind"],
                     "title": r["title"],
                     "description": r["description"],
                     "ts": r["ts"],
@@ -373,19 +479,21 @@ class PostgresAssetStore:
                     q_vec = normalize_vector(self.embedder.embed_query(clean_query))
                     raw_vec = con.execute(
                         f"""
-                        SELECT uid, collection, title, description, ts,
+                        SELECT id, uid, collection, kind, title, description, ts,
                                1.0 - (embedding <=> %s::vector) AS similarity
                         FROM asset_entry
-                        WHERE embedding IS NOT NULL{col_sql}
+                        WHERE embedding IS NOT NULL{filter_sql}
                         ORDER BY embedding <=> %s::vector ASC, ts DESC
                         LIMIT %s
                         """,
-                        [q_vec, *col_params, q_vec, cand_limit],
+                        [q_vec, *filter_params, q_vec, cand_limit],
                     ).fetchall()
                     vec_rows = [
                         {
+                            "id": int(r["id"]),
                             "uid": r["uid"],
                             "collection": r["collection"],
+                            "kind": r["kind"],
                             "title": r["title"],
                             "description": r["description"],
                             "ts": r["ts"],
@@ -398,10 +506,17 @@ class PostgresAssetStore:
                     logger.warning("Asset semantic search unavailable, falling back to lexical: %s", exc)
                     degraded = f"semantic search unavailable, lexical only: {exc}"
 
-        if self.embedder is not None and degraded is None:
-            results = fuse_rrf(lex_rows, vec_rows, limit=clamped_limit)
-        else:
-            results = [{**r, "matched_by": ["lexical"]} for r in lex_rows[:clamped_limit]]
+            if self.embedder is not None and degraded is None:
+                results = fuse_rrf(lex_rows, vec_rows, limit=clamped_limit)
+            else:
+                results = [{**r, "matched_by": ["lexical"]} for r in lex_rows[:clamped_limit]]
+
+            if results:
+                tag_map = self._tags_for_entry_ids(con, [int(r["id"]) for r in results])
+                for r in results:
+                    eid = int(r.pop("id"))
+                    r["tags"] = tag_map.get(eid, [])
+
         response: dict[str, Any] = {"query": clean_query, "count": len(results), "results": results}
         if degraded is not None:
             response["degraded"] = degraded
@@ -429,6 +544,7 @@ class PostgresAssetStore:
         return {
             "uid": entry["uid"],
             "collection": entry["collection"],
+            "kind": entry["kind"],
             "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
@@ -437,6 +553,102 @@ class PostgresAssetStore:
             "tags": [r["tag"] for r in tag_rows],
             "media": media_rows,
         }
+
+    def get_summaries_by_uids(self, uids: list[str]) -> dict[str, dict[str, Any]]:
+        """Return lightweight summaries with primary media metadata keyed by asset UID."""
+        clean_uids = sorted({u.strip() for u in uids if u and u.strip()})
+        if not clean_uids:
+            return {}
+        with self._connect() as con:
+            rows = con.execute(
+                """
+                SELECT e.uid, e.collection, e.title, e.kind, e.ts,
+                       (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count,
+                       pm.id AS primary_media_id,
+                       pm.mime_type AS primary_mime_type,
+                       pm.rel_path AS primary_rel_path
+                FROM asset_entry e
+                LEFT JOIN LATERAL (
+                    SELECT id, mime_type, rel_path
+                    FROM asset_media
+                    WHERE entry_id = e.id
+                    ORDER BY id ASC
+                    LIMIT 1
+                ) pm ON true
+                WHERE e.uid = ANY(%s)
+                """,
+                (clean_uids,),
+            ).fetchall()
+
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            out[r["uid"]] = {
+                "uid": r["uid"],
+                "collection": r["collection"],
+                "title": r["title"],
+                "kind": r["kind"],
+                "ts": r["ts"],
+                "media_count": int(r["media_count"]),
+                "is_private": r["collection"].lower() in self.private_collections,
+                "primary_media_id": r["primary_media_id"],
+                "primary_mime_type": r["primary_mime_type"],
+                "primary_rel_path": r["primary_rel_path"],
+            }
+        return out
+
+    def list_all_minimal(self) -> list[dict[str, Any]]:
+        """Return minimal metadata for all asset entries ordered chronologically."""
+        with self._connect() as con:
+            return con.execute(
+                """
+                SELECT uid, collection, title, description, kind, ts
+                FROM asset_entry
+                ORDER BY ts ASC, id ASC
+                """
+            ).fetchall()
+
+    def tag_counts(self) -> dict[str, int]:
+        """Return tag usage counts across asset_tag."""
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag"
+            ).fetchall()
+        return {r["tag"]: int(r["cnt"]) for r in rows}
+
+    def rename_tag(self, old_tag: str, new_tag: str) -> int:
+        """Rewrite asset_tag rows from normalized old_tag to normalized new_tag, avoiding PK conflicts."""
+        old = normalize_tag(old_tag)
+        new = normalize_tag(new_tag)
+        if not old or not new:
+            raise ValueError("old_tag and new_tag must not be empty")
+        if old == new:
+            return 0
+
+        with self._connect() as con:
+            entry_rows = con.execute(
+                "SELECT DISTINCT entry_id FROM asset_tag WHERE tag = %s",
+                (old,),
+            ).fetchall()
+            affected = len(entry_rows)
+            if entry_rows:
+                for r in entry_rows:
+                    con.execute(
+                        "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        (r["entry_id"], new),
+                    )
+                con.execute("DELETE FROM asset_tag WHERE tag = %s", (old,))
+                for r in entry_rows:
+                    tag_rows = con.execute(
+                        "SELECT tag FROM asset_tag WHERE entry_id = %s ORDER BY tag ASC",
+                        (r["entry_id"],),
+                    ).fetchall()
+                    tags_text = " ".join(tr["tag"] for tr in tag_rows)
+                    con.execute(
+                        "UPDATE asset_entry SET tags_text = %s WHERE id = %s",
+                        (tags_text, r["entry_id"]),
+                    )
+            con.commit()
+        return affected
 
     def create_signed_token(
         self,
@@ -549,18 +761,30 @@ class PostgresAssetStore:
         inserted_media = 0
         with self._connect() as con:
             for e in entries:
-                clean_tags = sorted({t.strip().lower() for t in e.get("tags", []) if t.strip()})
+                clean_tags, _ = normalize_tags(e.get("tags", []), max_tags=32)
                 tags_text = " ".join(clean_tags)
+                media_list = e.get("media", []) or []
+                raw_kind = str(e.get("kind") or "").strip().lower()
+                if raw_kind in ASSET_KINDS and raw_kind != "other":
+                    entry_kind = raw_kind
+                elif media_list:
+                    entry_kind = classify_asset_kind(
+                        media_list[0].get("mime_type"), media_list[0].get("rel_path")
+                    )
+                else:
+                    entry_kind = raw_kind if raw_kind in ASSET_KINDS else "other"
+
                 cur = con.execute(
                     """
-                    INSERT INTO asset_entry (uid, collection, title, description, tags_text, ts, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO asset_entry (uid, collection, kind, title, description, tags_text, ts, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (uid) DO NOTHING
                     RETURNING id
                     """,
                     (
                         e["uid"],
                         e["collection"].strip().lower(),
+                        entry_kind,
                         e["title"],
                         e.get("description", ""),
                         tags_text,
@@ -579,7 +803,7 @@ class PostgresAssetStore:
                     entry_id = row["id"]
                     inserted_entries += 1
 
-                for m in e.get("media", []):
+                for m in media_list:
                     mcur = con.execute(
                         """
                         INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
@@ -604,6 +828,7 @@ class PostgresAssetStore:
                         "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                         (entry_id, tag),
                     )
+            con.commit()
         return {
             "inserted_entries": inserted_entries,
             "skipped_entries": skipped_entries,
@@ -701,11 +926,11 @@ class PostgresAssetStore:
         }
 
     def export_snapshot(self) -> list[dict[str, Any]]:
-        """Export all asset entries, media, and tags inside a REPEATABLE READ transaction."""
+        """Export all asset entries, kind, media, and tags inside a REPEATABLE READ transaction."""
         with psycopg.connect(self.database_url, row_factory=dict_row) as con:
             con.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             entries = con.execute(
-                "SELECT id, uid, collection, title, description, ts, created_at FROM asset_entry ORDER BY ts ASC, id ASC"
+                "SELECT id, uid, collection, kind, title, description, ts, created_at FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
             media_rows = con.execute(
                 "SELECT entry_id, role, label, rel_path, mime_type, sha256, size_bytes FROM asset_media ORDER BY id ASC"

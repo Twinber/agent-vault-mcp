@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Placeholder overlay for future Google Kubernetes Engine (GKE) deployments.
+# See README.md in this directory before applying to a cluster.
+resources:
+  - ../../base
+
+# Example image override for GKE:
+# images:
+#   - name: ghcr.io/your-org/agent-vault-mcp
+#     newName: REGION-docker.pkg.dev/YOUR_PROJECT/agent-vault/agent-vault-mcp
+#     newTag: 0.4.0

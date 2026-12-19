@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import logging
 from datetime import datetime, timezone
@@ -14,6 +15,16 @@ from psycopg.rows import dict_row
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
 from .memory_store import DUPLICATE_POLICIES, SEARCH_MODES, _snippet
+from .taxonomy import (
+    DEFAULT_ALLOWED_SCOPES,
+    MEMORY_ASSET_ROLES,
+    SCOPE_POLICIES,
+    TAG_POLICIES,
+    normalize_scope,
+    normalize_tag,
+    normalize_tags,
+    suggest_similar_tags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,28 +34,35 @@ def _memory_schema_sql(dim: int) -> str:
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS memory (
-    id              BIGSERIAL PRIMARY KEY,
-    uid             TEXT UNIQUE NOT NULL,
-    ts              TEXT NOT NULL,
-    scope           TEXT NOT NULL,
-    title           TEXT NOT NULL,
-    body            TEXT NOT NULL,
-    sha256          TEXT UNIQUE NOT NULL,
-    idempotency_key TEXT UNIQUE,
-    src             TEXT NOT NULL DEFAULT 'mcp',
-    created_at      TEXT NOT NULL,
-    tsv             TSVECTOR GENERATED ALWAYS AS (
+    id                BIGSERIAL PRIMARY KEY,
+    uid               TEXT UNIQUE NOT NULL,
+    ts                TEXT NOT NULL,
+    scope             TEXT NOT NULL,
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    sha256            TEXT UNIQUE NOT NULL,
+    idempotency_key   TEXT UNIQUE,
+    src               TEXT NOT NULL DEFAULT 'mcp',
+    created_at        TEXT NOT NULL,
+    tsv               TSVECTOR GENERATED ALWAYS AS (
         setweight(to_tsvector('simple', coalesce(title, '')), 'A') ||
         setweight(to_tsvector('simple', coalesce(body, '')), 'B')
     ) STORED,
-    embedding       vector({int(dim)}),
-    embedding_model TEXT
+    embedding         vector({int(dim)}),
+    embedding_model   TEXT,
+    status            TEXT NOT NULL DEFAULT 'active',
+    supersedes_uid    TEXT,
+    superseded_by_uid TEXT
 );
 
 ALTER TABLE memory ADD COLUMN IF NOT EXISTS embedding_model TEXT;
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS supersedes_uid TEXT;
+ALTER TABLE memory ADD COLUMN IF NOT EXISTS superseded_by_uid TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_pg_memory_ts ON memory(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_scope ON memory(scope);
+CREATE INDEX IF NOT EXISTS idx_pg_memory_status ON memory(status);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_tsv ON memory USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_pg_memory_embedding ON memory USING hnsw (embedding vector_cosine_ops);
 
@@ -58,6 +76,32 @@ CREATE TABLE IF NOT EXISTS memory_link (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_memory_link_src ON memory_link(src_id, similarity DESC);
+
+CREATE TABLE IF NOT EXISTS memory_asset (
+    memory_uid TEXT NOT NULL,
+    asset_uid  TEXT NOT NULL,
+    role       TEXT NOT NULL DEFAULT 'attachment',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (memory_uid, asset_uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_memory_asset_asset ON memory_asset(asset_uid);
+
+CREATE TABLE IF NOT EXISTS tag_vocab (
+    tag           TEXT PRIMARY KEY,
+    canonical_tag TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'proposed',
+    description   TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_tag (
+    memory_uid TEXT NOT NULL,
+    tag        TEXT NOT NULL,
+    PRIMARY KEY (memory_uid, tag)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_memory_tag_tag ON memory_tag(tag);
 """
 
 
@@ -71,6 +115,10 @@ class PostgresMemoryStore:
         embedding_dim: int = 256,
         private_scopes: set[str] | None = None,
         dedup_threshold: float = 0.85,
+        allowed_scopes: set[str] | None = None,
+        scope_policy: str = "guided",
+        tag_policy: str = "guided",
+        max_tags: int = 8,
     ) -> None:
         self.database_url = database_url
         self.embedder = embedder
@@ -78,6 +126,16 @@ class PostgresMemoryStore:
         scopes = private_scopes if private_scopes is not None else {"private"}
         self.private_scopes = {s.strip().lower() for s in scopes if s.strip()}
         self.dedup_threshold = max(0.0, min(float(dedup_threshold), 1.0))
+
+        raw_allowed = allowed_scopes if allowed_scopes is not None else set(DEFAULT_ALLOWED_SCOPES)
+        norm_allowed = {s.strip().lower() for s in raw_allowed if s and s.strip()}
+        self.allowed_scopes = norm_allowed or set(DEFAULT_ALLOWED_SCOPES)
+
+        sp = (scope_policy or "guided").strip().lower()
+        self.scope_policy = sp if sp in SCOPE_POLICIES else "guided"
+        tp = (tag_policy or "guided").strip().lower()
+        self.tag_policy = tp if tp in TAG_POLICIES else "guided"
+        self.max_tags = max(1, int(max_tags))
 
         with psycopg.connect(self.database_url, autocommit=True) as con:
             con.execute("CREATE EXTENSION IF NOT EXISTS vector")
@@ -98,15 +156,164 @@ class PostgresMemoryStore:
         col = f"LOWER({alias}.scope)" if alias else "LOWER(scope)"
         return f" AND NOT ({col} = ANY(%s))", [sorted(self.private_scopes)]
 
-    def _result_item(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _status_sql(self, include_superseded: bool, alias: str = "") -> str:
+        if include_superseded:
+            return ""
+        col = f"{alias}.status" if alias else "status"
+        return f" AND {col} = 'active'"
+
+    def _result_item(self, row: dict[str, Any], tags: list[str] | None = None) -> dict[str, Any]:
         return {
             "uid": row["uid"],
             "ts": row["ts"],
             "scope": row["scope"],
             "is_private": self._is_private(row["scope"]),
+            "status": row.get("status", "active"),
             "title": row["title"],
             "snippet": _snippet(row["body"]),
+            "tags": list(tags) if tags is not None else [],
         }
+
+    def _tags_for_uids(
+        self, con: psycopg.Connection[dict[str, Any]], uids: list[str]
+    ) -> dict[str, list[str]]:
+        if not uids:
+            return {}
+        rows = con.execute(
+            "SELECT memory_uid, tag FROM memory_tag WHERE memory_uid = ANY(%s) ORDER BY tag ASC",
+            (uids,),
+        ).fetchall()
+        out: dict[str, list[str]] = {}
+        for r in rows:
+            out.setdefault(r["memory_uid"], []).append(r["tag"])
+        return out
+
+    def _asset_links_for_uid(
+        self, con: psycopg.Connection[dict[str, Any]], memory_uid: str
+    ) -> list[dict[str, Any]]:
+        return con.execute(
+            """
+            SELECT asset_uid, role, created_at
+            FROM memory_asset
+            WHERE memory_uid = %s
+            ORDER BY created_at ASC, asset_uid ASC
+            """,
+            (memory_uid,),
+        ).fetchall()
+
+    def _allocate_uid(self, con: psycopg.Connection[dict[str, Any]], digest_hex: str) -> str:
+        uid_len = 10
+        uid = digest_hex[:uid_len]
+        while con.execute("SELECT 1 FROM memory WHERE uid = %s", (uid,)).fetchone():
+            uid_len += 2
+            uid = digest_hex[:uid_len] if uid_len <= len(digest_hex) else f"{digest_hex[:10]}{uid_len}"
+        return uid
+
+    def _insert_memory_tags(
+        self, con: psycopg.Connection[dict[str, Any]], memory_uid: str, tags: list[str]
+    ) -> None:
+        for tag in tags:
+            con.execute(
+                "INSERT INTO memory_tag (memory_uid, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (memory_uid, tag),
+            )
+
+    def _resolve_tags_in_con(
+        self,
+        con: psycopg.Connection[dict[str, Any]],
+        raw_tags: list[str] | None,
+        *,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        norm_tags, truncated = normalize_tags(raw_tags, max_tags=self.max_tags)
+        if not norm_tags:
+            return {"tags": [], "warnings": [], "suggested_tags": {}, "truncated": truncated}
+
+        vocab_rows = con.execute(
+            "SELECT tag, canonical_tag, status FROM tag_vocab"
+        ).fetchall()
+        vocab: dict[str, dict[str, str]] = {
+            r["tag"]: {"canonical_tag": r["canonical_tag"], "status": r["status"]}
+            for r in vocab_rows
+        }
+        mem_tag_rows = con.execute("SELECT DISTINCT tag FROM memory_tag").fetchall()
+        known_candidates = sorted(
+            {
+                *vocab.keys(),
+                *(r["canonical_tag"] for r in vocab_rows if r["canonical_tag"]),
+                *(r["tag"] for r in mem_tag_rows),
+            }
+        )
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        warnings: list[str] = []
+        suggested_map: dict[str, list[str]] = {}
+        rejected: list[str] = []
+        resolved: list[str] = []
+        seen_resolved: set[str] = set()
+
+        for tag in norm_tags:
+            if tag in vocab:
+                target = tag
+                visited: set[str] = {target}
+                while target in vocab and vocab[target]["status"] == "alias":
+                    nxt = normalize_tag(vocab[target]["canonical_tag"])
+                    if not nxt or nxt in visited:
+                        break
+                    visited.add(nxt)
+                    target = nxt
+                if target not in seen_resolved:
+                    seen_resolved.add(target)
+                    resolved.append(target)
+                continue
+
+            suggested = suggest_similar_tags(tag, known_candidates, limit=3)
+            if suggested:
+                suggested_map[tag] = suggested
+            if self.tag_policy == "strict":
+                if suggested:
+                    rejected.append(f"{tag} (did you mean: {', '.join(suggested)}?)")
+                else:
+                    rejected.append(tag)
+                continue
+
+            if suggested:
+                warnings.append(
+                    f"New proposed tag '{tag}' added (similar existing: {', '.join(suggested)})."
+                )
+            else:
+                warnings.append(f"New proposed tag '{tag}' added to tag vocabulary.")
+
+            if persist:
+                con.execute(
+                    """
+                    INSERT INTO tag_vocab (tag, canonical_tag, status, description, created_at)
+                    VALUES (%s, %s, 'proposed', '', %s)
+                    ON CONFLICT (tag) DO NOTHING
+                    """,
+                    (tag, tag, now),
+                )
+            if tag not in seen_resolved:
+                seen_resolved.add(tag)
+                resolved.append(tag)
+
+        if self.tag_policy == "strict" and rejected:
+            raise ValueError(f"Unknown tag(s) rejected by strict tag policy: {', '.join(rejected)}")
+
+        return {
+            "tags": resolved,
+            "warnings": warnings,
+            "suggested_tags": suggested_map,
+            "truncated": truncated,
+        }
+
+    def resolve_tags(self, raw_tags: list[str] | None, *, persist: bool = True) -> dict[str, Any]:
+        """Normalize tags, rewrite aliases, validate against tag_vocab, and optionally propose new tags."""
+        with self._connect() as con:
+            result = self._resolve_tags_in_con(con, raw_tags, persist=persist)
+            if persist:
+                con.commit()
+        return result
 
     def _safe_embed_one(self, title: str, body: str) -> list[float] | None:
         if self.embedder is None:
@@ -123,13 +330,24 @@ class PostgresMemoryStore:
         if not clean:
             raise ValueError("uid must not be empty")
         exact = con.execute(
-            "SELECT id, uid, ts, scope, title, body, sha256, src, created_at FROM memory WHERE uid = %s",
+            """
+            SELECT id, uid, ts, scope, title, body, sha256, src, created_at,
+                   status, supersedes_uid, superseded_by_uid
+            FROM memory
+            WHERE uid = %s
+            """,
             (clean,),
         ).fetchone()
         if exact is not None:
             return exact
         matches = con.execute(
-            "SELECT id, uid, ts, scope, title, body, sha256, src, created_at FROM memory WHERE uid LIKE %s LIMIT 5",
+            """
+            SELECT id, uid, ts, scope, title, body, sha256, src, created_at,
+                   status, supersedes_uid, superseded_by_uid
+            FROM memory
+            WHERE uid LIKE %s
+            LIMIT 5
+            """,
             (f"{clean}%",),
         ).fetchall()
         if not matches:
@@ -150,7 +368,7 @@ class PostgresMemoryStore:
             """
             SELECT id, 1.0 - (embedding <=> %s::vector) AS similarity
             FROM memory
-            WHERE embedding IS NOT NULL AND id != %s
+            WHERE embedding IS NOT NULL AND id != %s AND status = 'active'
             ORDER BY embedding <=> %s::vector ASC
             LIMIT %s
             """,
@@ -184,6 +402,22 @@ class PostgresMemoryStore:
                 (other_id, memory_id, sim_val, now),
             )
 
+    def _apply_tag_metadata(
+        self,
+        result: dict[str, Any],
+        scope_warning: str | None,
+        tag_res: dict[str, Any],
+    ) -> dict[str, Any]:
+        if scope_warning:
+            result["scope_warning"] = scope_warning
+        if tag_res["warnings"]:
+            result["tag_warnings"] = tag_res["warnings"]
+        if tag_res["suggested_tags"]:
+            result["suggested_tags"] = tag_res["suggested_tags"]
+        if tag_res["truncated"]:
+            result["tags_truncated"] = True
+        return result
+
     def append(
         self,
         title: str,
@@ -194,13 +428,15 @@ class PostgresMemoryStore:
         src: str = "mcp",
         dedup_threshold: float | None = None,
         on_duplicate: str = "warn",
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Insert a memory entry idempotently with resilient embedding & semantic dedup."""
+        """Insert a memory entry idempotently with taxonomy control, resilient embedding & semantic dedup."""
         clean_title = title.strip()
         clean_body = body.strip()
-        clean_scope = (scope or "note").strip()
         if not clean_title or not clean_body:
             raise ValueError("title and body must not be empty")
+
+        clean_scope, scope_warning = normalize_scope(scope, self.allowed_scopes, self.scope_policy)
 
         dup_policy = (on_duplicate or "warn").strip().lower()
         if dup_policy not in DUPLICATE_POLICIES:
@@ -232,6 +468,9 @@ class PostgresMemoryStore:
             if existing_hash is not None:
                 return {"created": False, "reason": "sha256", **existing_hash}
 
+            # Validate tags before semantic dedup / embedding (defer persistence until row commit).
+            tag_res = self._resolve_tags_in_con(con, tags, persist=False)
+
         vec = self._safe_embed_one(clean_title, clean_body)
         similar_memories: list[dict[str, Any]] = []
         if vec is not None and eff_threshold > 0.0 and dup_policy in ("warn", "skip"):
@@ -241,7 +480,7 @@ class PostgresMemoryStore:
                     SELECT uid, ts, scope, title,
                            1.0 - (embedding <=> %s::vector) AS similarity
                     FROM memory
-                    WHERE embedding IS NOT NULL
+                    WHERE embedding IS NOT NULL AND status = 'active'
                     ORDER BY embedding <=> %s::vector ASC
                     LIMIT 3
                     """,
@@ -270,21 +509,19 @@ class PostgresMemoryStore:
 
         # Commit the memory row first so an embedder failure never loses a write.
         with self._connect() as con:
-            uid_len = 10
-            uid = digest_hex[:uid_len]
-            while con.execute("SELECT 1 FROM memory WHERE uid = %s", (uid,)).fetchone():
-                uid_len += 2
-                uid = digest_hex[:uid_len] if uid_len <= len(digest_hex) else f"{digest_hex[:10]}{uid_len}"
-
+            tag_res = self._resolve_tags_in_con(con, tags, persist=True)
+            final_tags = tag_res["tags"]
+            uid = self._allocate_uid(con, digest_hex)
             row = con.execute(
                 """
-                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, created_at, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active')
                 RETURNING id
                 """,
                 (uid, entry_ts, clean_scope, clean_title, clean_body, digest_hex, clean_idem, src, created_at),
             ).fetchone()
             memory_id = int(row["id"])
+            self._insert_memory_tags(con, uid, final_tags)
             con.commit()
 
         embedded = False
@@ -307,13 +544,166 @@ class PostgresMemoryStore:
             "ts": entry_ts,
             "scope": clean_scope,
             "is_private": self._is_private(clean_scope),
+            "status": "active",
             "title": clean_title,
+            "tags": final_tags,
             "sha256": digest_hex,
             "embedded": embedded,
         }
         if similar_memories:
             result["similar_memories"] = similar_memories
-        return result
+        return self._apply_tag_metadata(result, scope_warning, tag_res)
+
+    def supersede(
+        self,
+        target_uid: str,
+        title: str | None = None,
+        body: str | None = None,
+        scope: str | None = None,
+        ts: str | None = None,
+        tags: list[str] | None = None,
+        attach_asset_uids: list[str] | None = None,
+        detach_asset_uids: list[str] | None = None,
+        replace_assets: bool = False,
+        src: str = "mcp",
+    ) -> dict[str, Any]:
+        """Create a new active memory that supersedes target_uid while preserving immutable history."""
+        now_utc = datetime.now(timezone.utc)
+        created_at = now_utc.isoformat(timespec="seconds")
+
+        with self._connect() as con:
+            target = self._resolve_uid_row(con, target_uid)
+            if target["status"] == "superseded":
+                raise ValueError(
+                    f"Memory '{target['uid']}' is already superseded by '{target['superseded_by_uid']}'."
+                )
+
+            new_title = target["title"] if title is None else title.strip()
+            new_body = target["body"] if body is None else body.strip()
+            if not new_title or not new_body:
+                raise ValueError("title and body must not be empty")
+
+            raw_scope = target["scope"] if scope is None else scope
+            clean_scope, scope_warning = normalize_scope(raw_scope, self.allowed_scopes, self.scope_policy)
+            entry_ts = target["ts"] if (ts is None or not ts.strip()) else ts.strip()
+
+            if tags is None:
+                inherited_tags = self._tags_for_uids(con, [target["uid"]]).get(target["uid"], [])
+                tag_res: dict[str, Any] = {
+                    "tags": inherited_tags,
+                    "warnings": [],
+                    "suggested_tags": {},
+                    "truncated": False,
+                }
+            else:
+                tag_res = self._resolve_tags_in_con(con, tags, persist=True)
+            final_tags = tag_res["tags"]
+
+            digest_hex = hashlib.sha256(
+                f"{clean_scope}\n{new_title}\n{new_body}".encode("utf-8")
+            ).hexdigest()
+            if con.execute("SELECT 1 FROM memory WHERE sha256 = %s", (digest_hex,)).fetchone():
+                digest_hex = hashlib.sha256(
+                    f"{digest_hex}\nsupersedes:{target['uid']}".encode("utf-8")
+                ).hexdigest()
+                salt = 1
+                while con.execute("SELECT 1 FROM memory WHERE sha256 = %s", (digest_hex,)).fetchone():
+                    salt += 1
+                    digest_hex = hashlib.sha256(
+                        f"{digest_hex}\n{salt}".encode("utf-8")
+                    ).hexdigest()
+
+            new_uid = self._allocate_uid(con, digest_hex)
+            row = con.execute(
+                """
+                INSERT INTO memory (
+                    uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
+                    status, supersedes_uid, superseded_by_uid
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, 'active', %s, NULL)
+                RETURNING id
+                """,
+                (new_uid, entry_ts, clean_scope, new_title, new_body, digest_hex, src, created_at, target["uid"]),
+            ).fetchone()
+            new_id = int(row["id"])
+
+            con.execute(
+                "UPDATE memory SET status = 'superseded', superseded_by_uid = %s WHERE id = %s",
+                (new_uid, target["id"]),
+            )
+            self._insert_memory_tags(con, new_uid, final_tags)
+
+            if not replace_assets:
+                con.execute(
+                    """
+                    INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at)
+                    SELECT %s, asset_uid, role, %s
+                    FROM memory_asset
+                    WHERE memory_uid = %s
+                    ON CONFLICT (memory_uid, asset_uid) DO NOTHING
+                    """,
+                    (new_uid, created_at, target["uid"]),
+                )
+
+            detach_list = [u.strip() for u in (detach_asset_uids or []) if u and u.strip()]
+            if detach_list:
+                con.execute(
+                    "DELETE FROM memory_asset WHERE memory_uid = %s AND asset_uid = ANY(%s)",
+                    (new_uid, detach_list),
+                )
+
+            for a_uid in attach_asset_uids or []:
+                clean_a = a_uid.strip() if isinstance(a_uid, str) else ""
+                if not clean_a:
+                    continue
+                con.execute(
+                    """
+                    INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at)
+                    VALUES (%s, %s, 'attachment', %s)
+                    ON CONFLICT (memory_uid, asset_uid) DO NOTHING
+                    """,
+                    (new_uid, clean_a, created_at),
+                )
+
+            final_asset_uids = [
+                r["asset_uid"]
+                for r in con.execute(
+                    "SELECT asset_uid FROM memory_asset WHERE memory_uid = %s ORDER BY created_at ASC, asset_uid ASC",
+                    (new_uid,),
+                ).fetchall()
+            ]
+            con.commit()
+
+        vec = self._safe_embed_one(new_title, new_body)
+        embedded = False
+        if vec is not None and self.embedder is not None:
+            try:
+                with self._connect() as con:
+                    con.execute(
+                        "UPDATE memory SET embedding = %s, embedding_model = %s WHERE id = %s",
+                        (vec, self.embedder.model_name, new_id),
+                    )
+                    self._auto_weave_one(con, new_id, vec)
+                    con.commit()
+                embedded = True
+            except Exception as exc:
+                logger.warning("Post-commit pgvector update failed for superseded %s: %s", new_uid, exc)
+
+        result: dict[str, Any] = {
+            "created": True,
+            "uid": new_uid,
+            "supersedes_uid": target["uid"],
+            "ts": entry_ts,
+            "scope": clean_scope,
+            "is_private": self._is_private(clean_scope),
+            "status": "active",
+            "title": new_title,
+            "tags": final_tags,
+            "asset_uids": final_asset_uids,
+            "sha256": digest_hex,
+            "embedded": embedded,
+        }
+        return self._apply_tag_metadata(result, scope_warning, tag_res)
 
     def search(
         self,
@@ -322,6 +712,8 @@ class PostgresMemoryStore:
         mode: str = "hybrid",
         scope: str | None = None,
         exclude_private: bool = False,
+        include_superseded: bool = False,
+        tag: str | None = None,
     ) -> dict[str, Any]:
         """Search memories using hybrid RRF (tsvector + pgvector), semantic, lexical, or recent mode."""
         clean_mode = (mode or "hybrid").strip().lower()
@@ -341,15 +733,24 @@ class PostgresMemoryStore:
         scope_sql = " AND scope = %s" if (scope and scope.strip()) else ""
         scope_params: list[Any] = [scope.strip()] if (scope and scope.strip()) else []
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
-        filter_sql = scope_sql + priv_sql
-        filter_params = [*scope_params, *priv_params]
+        status_sql = self._status_sql(include_superseded, alias="")
+        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
+        tag_sql = (
+            " AND EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
+            if norm_tag
+            else ""
+        )
+        tag_params: list[Any] = [norm_tag] if norm_tag else []
+
+        filter_sql = scope_sql + priv_sql + status_sql + tag_sql
+        filter_params = [*scope_params, *priv_params, *tag_params]
         cand_limit = max(clamped_limit * 5, 50)
 
         if strategy == "recent":
             with self._connect() as con:
                 rows = con.execute(
                     f"""
-                    SELECT uid, ts, scope, title, body
+                    SELECT uid, ts, scope, status, title, body
                     FROM memory
                     WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
                     ORDER BY ts DESC, id DESC
@@ -357,7 +758,11 @@ class PostgresMemoryStore:
                     """,
                     [clean_query, *filter_params, clamped_limit],
                 ).fetchall()
-            results = [{**self._result_item(r), "matched_by": ["lexical"]} for r in rows]
+                tag_map = self._tags_for_uids(con, [r["uid"] for r in rows])
+            results = [
+                {**self._result_item(r, tag_map.get(r["uid"], [])), "matched_by": ["lexical"]}
+                for r in rows
+            ]
             return {"query": clean_query, "mode": clean_mode, "count": len(results), "results": results}
 
         lex_rows: list[dict[str, Any]] = []
@@ -365,7 +770,7 @@ class PostgresMemoryStore:
             with self._connect() as con:
                 raw_lex = con.execute(
                     f"""
-                    SELECT uid, ts, scope, title, body,
+                    SELECT uid, ts, scope, status, title, body,
                            ts_rank_cd(tsv, plainto_tsquery('simple', %s)) AS lex_rank
                     FROM memory
                     WHERE tsv @@ plainto_tsquery('simple', %s){filter_sql}
@@ -384,7 +789,7 @@ class PostgresMemoryStore:
                 with self._connect() as con:
                     raw_vec = con.execute(
                         f"""
-                        SELECT uid, ts, scope, title, body,
+                        SELECT uid, ts, scope, status, title, body,
                                1.0 - (embedding <=> %s::vector) AS similarity
                         FROM memory
                         WHERE embedding IS NOT NULL{filter_sql}
@@ -415,6 +820,12 @@ class PostgresMemoryStore:
         else:
             results = fuse_rrf(lex_rows, vec_rows, limit=clamped_limit)
 
+        if results:
+            with self._connect() as con:
+                tag_map = self._tags_for_uids(con, [r["uid"] for r in results])
+            for item in results:
+                item["tags"] = tag_map.get(item["uid"], [])
+
         response: dict[str, Any] = {
             "query": clean_query,
             "mode": clean_mode,
@@ -430,13 +841,20 @@ class PostgresMemoryStore:
         """Return the complete memory entry for a uid or unique prefix."""
         with self._connect() as con:
             row = self._resolve_uid_row(con, uid)
+            tags = self._tags_for_uids(con, [row["uid"]]).get(row["uid"], [])
+            asset_links = self._asset_links_for_uid(con, row["uid"])
         return {
             "uid": row["uid"],
             "ts": row["ts"],
             "scope": row["scope"],
             "is_private": self._is_private(row["scope"]),
+            "status": row["status"],
+            "supersedes_uid": row["supersedes_uid"],
+            "superseded_by_uid": row["superseded_by_uid"],
             "title": row["title"],
             "body": row["body"],
+            "tags": tags,
+            "asset_links": asset_links,
             "sha256": row["sha256"],
             "src": row["src"],
             "created_at": row["created_at"],
@@ -448,85 +866,162 @@ class PostgresMemoryStore:
         offset: int = 0,
         scope: str | None = None,
         exclude_private: bool = False,
+        include_superseded: bool = False,
+        tag: str | None = None,
     ) -> dict[str, Any]:
-        """Return a compact low-token overview (total, scopes breakdown, and titles only)."""
+        """Return a compact low-token overview (total, scopes, top_tags, and titles only)."""
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
+        status_sql = self._status_sql(include_superseded, alias="")
+        base_where = f"WHERE 1=1{priv_sql}{status_sql}"
+
         where_parts = ["1=1"]
         params: list[Any] = []
+        if not include_superseded:
+            where_parts.append("status = 'active'")
         if scope and scope.strip():
             where_parts.append("scope = %s")
             params.append(scope.strip())
         if exclude_private and self.private_scopes:
             where_parts.append("NOT (LOWER(scope) = ANY(%s))")
             params.append(sorted(self.private_scopes))
+        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
+        if norm_tag:
+            where_parts.append(
+                "EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
+            )
+            params.append(norm_tag)
+
+        priv_sql_m, priv_params_m = self._private_sql(exclude_private, alias="m")
+        status_sql_m = self._status_sql(include_superseded, alias="m")
 
         with self._connect() as con:
             total = int(
-                con.execute(f"SELECT COUNT(*) AS c FROM memory WHERE 1=1{priv_sql}", priv_params).fetchone()["c"]
+                con.execute(f"SELECT COUNT(*) AS c FROM memory {base_where}", priv_params).fetchone()["c"]
             )
             scope_rows = con.execute(
-                f"SELECT scope, COUNT(*) AS cnt FROM memory WHERE 1=1{priv_sql} GROUP BY scope ORDER BY cnt DESC, scope ASC",
+                f"SELECT scope, COUNT(*) AS cnt FROM memory {base_where} GROUP BY scope ORDER BY cnt DESC, scope ASC",
                 priv_params,
             ).fetchall()
             scopes_dict = {r["scope"]: int(r["cnt"]) for r in scope_rows}
 
+            top_tag_rows = con.execute(
+                f"""
+                SELECT mt.tag, COUNT(*) AS cnt
+                FROM memory_tag mt
+                JOIN memory m ON m.uid = mt.memory_uid
+                WHERE 1=1{priv_sql_m}{status_sql_m}
+                GROUP BY mt.tag
+                ORDER BY cnt DESC, mt.tag ASC
+                LIMIT 15
+                """,
+                priv_params_m,
+            ).fetchall()
+            top_tags = [{"tag": r["tag"], "count": int(r["cnt"])} for r in top_tag_rows]
+
             params.extend([clamped_limit, clamped_offset])
             rows = con.execute(
-                f"SELECT uid, ts, scope, title FROM memory WHERE {' AND '.join(where_parts)} ORDER BY ts DESC, id DESC LIMIT %s OFFSET %s",
+                f"""
+                SELECT uid, ts, scope, status, title
+                FROM memory
+                WHERE {' AND '.join(where_parts)}
+                ORDER BY ts DESC, id DESC
+                LIMIT %s OFFSET %s
+                """,
                 params,
             ).fetchall()
+            tag_map = self._tags_for_uids(con, [r["uid"] for r in rows])
 
-        entries = [{**r, "is_private": self._is_private(r["scope"])} for r in rows]
+        entries = [
+            {**r, "is_private": self._is_private(r["scope"]), "tags": tag_map.get(r["uid"], [])}
+            for r in rows
+        ]
         return {
             "total": total,
             "scopes": scopes_dict,
+            "top_tags": top_tags,
             "count": len(entries),
             "offset": clamped_offset,
             "entries": entries,
         }
 
-    def around(self, uid: str, window: int = 2) -> dict[str, Any]:
+    def around(
+        self,
+        uid: str,
+        window: int = 2,
+        include_superseded: bool = False,
+    ) -> dict[str, Any]:
         """Return chronological context entries before and after a target memory."""
         clamped_window = max(1, min(int(window), 10))
         with self._connect() as con:
             target = self._resolve_uid_row(con, uid)
-            ordered = con.execute(
-                "SELECT id, uid, ts, scope, title, body FROM memory ORDER BY ts ASC, id ASC"
-            ).fetchall()
+            if include_superseded:
+                ordered = con.execute(
+                    "SELECT id, uid, ts, scope, status, title, body FROM memory ORDER BY ts ASC, id ASC"
+                ).fetchall()
+            else:
+                ordered = con.execute(
+                    """
+                    SELECT id, uid, ts, scope, status, title, body
+                    FROM memory
+                    WHERE status = 'active' OR id = %s
+                    ORDER BY ts ASC, id ASC
+                    """,
+                    (target["id"],),
+                ).fetchall()
 
-        idx = next(i for i, r in enumerate(ordered) if r["id"] == target["id"])
-        start = max(0, idx - clamped_window)
-        end = min(len(ordered), idx + clamped_window + 1)
+            idx = next(i for i, r in enumerate(ordered) if r["id"] == target["id"])
+            start = max(0, idx - clamped_window)
+            end = min(len(ordered), idx + clamped_window + 1)
+            slice_rows = ordered[start:end]
+            tag_map = self._tags_for_uids(con, [r["uid"] for r in slice_rows])
+
         items = [
             {
-                **self._result_item(r),
+                **self._result_item(r, tag_map.get(r["uid"], [])),
                 "is_target": r["id"] == target["id"],
             }
-            for r in ordered[start:end]
+            for r in slice_rows
         ]
         return {"target_uid": target["uid"], "window": clamped_window, "entries": items}
 
     def digest(self, budget: int = 400, exclude_private: bool = False) -> dict[str, Any]:
-        """Return 1 random older memory (serendipity) + up to 3 recent memories within char budget."""
+        """Return 1 random older active memory (serendipity) + up to 3 recent active memories within char budget."""
         clamped_budget = max(100, min(int(budget), 1500))
         char_limit = clamped_budget * 4
 
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
         with self._connect() as con:
             recent_rows = con.execute(
-                f"SELECT id, uid, ts, scope, title, body FROM memory WHERE 1=1{priv_sql} ORDER BY ts DESC, id DESC LIMIT 3",
+                f"""
+                SELECT id, uid, ts, scope, status, title, body
+                FROM memory
+                WHERE status = 'active'{priv_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT 3
+                """,
                 priv_params,
             ).fetchall()
             recent_ids = [r["id"] for r in recent_rows]
             serendipity = None
             if recent_ids:
                 serendipity = con.execute(
-                    f"SELECT id, uid, ts, scope, title, body FROM memory WHERE NOT (id = ANY(%s)){priv_sql} ORDER BY RANDOM() LIMIT 1",
+                    f"""
+                    SELECT id, uid, ts, scope, status, title, body
+                    FROM memory
+                    WHERE status = 'active' AND NOT (id = ANY(%s)){priv_sql}
+                    ORDER BY RANDOM()
+                    LIMIT 1
+                    """,
                     [recent_ids, *priv_params],
                 ).fetchone()
+
+            uids = [r["uid"] for r in recent_rows]
+            if serendipity is not None:
+                uids.append(serendipity["uid"])
+            tag_map = self._tags_for_uids(con, uids)
 
         items: list[dict[str, Any]] = []
         used_chars = 0
@@ -542,6 +1037,7 @@ class PostgresMemoryStore:
                 "is_private": self._is_private(row["scope"]),
                 "title": row["title"],
                 "snippet": text,
+                "tags": tag_map.get(row["uid"], []),
             }
             cost = len(row["title"]) + len(text) + 32
             if not items or used_chars + cost <= char_limit:
@@ -555,16 +1051,299 @@ class PostgresMemoryStore:
 
         return {"budget": clamped_budget, "count": len(items), "digest": items}
 
+    def link_asset(self, memory_uid: str, asset_uid: str, role: str = "attachment") -> dict[str, Any]:
+        """Link a memory and an asset by stable UIDs."""
+        clean_asset_uid = (asset_uid or "").strip()
+        if not clean_asset_uid:
+            raise ValueError("asset_uid must not be empty")
+        clean_role = (role or "attachment").strip().lower()
+        if clean_role not in MEMORY_ASSET_ROLES:
+            raise ValueError(f"role must be one of: {', '.join(MEMORY_ASSET_ROLES)}")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        with self._connect() as con:
+            mem = self._resolve_uid_row(con, memory_uid)
+            con.execute(
+                """
+                INSERT INTO memory_asset (memory_uid, asset_uid, role, created_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (memory_uid, asset_uid) DO UPDATE SET
+                    role = EXCLUDED.role,
+                    created_at = EXCLUDED.created_at
+                """,
+                (mem["uid"], clean_asset_uid, clean_role, now),
+            )
+            con.commit()
+        return {
+            "linked": True,
+            "memory_uid": mem["uid"],
+            "asset_uid": clean_asset_uid,
+            "role": clean_role,
+            "created_at": now,
+        }
+
+    def unlink_asset(self, memory_uid: str, asset_uid: str) -> dict[str, Any]:
+        """Remove a memory-to-asset link."""
+        clean_asset_uid = (asset_uid or "").strip()
+        if not clean_asset_uid:
+            raise ValueError("asset_uid must not be empty")
+        with self._connect() as con:
+            mem = self._resolve_uid_row(con, memory_uid)
+            cur = con.execute(
+                "DELETE FROM memory_asset WHERE memory_uid = %s AND asset_uid = %s",
+                (mem["uid"], clean_asset_uid),
+            )
+            con.commit()
+        return {
+            "unlinked": bool(cur.rowcount and cur.rowcount > 0),
+            "memory_uid": mem["uid"],
+            "asset_uid": clean_asset_uid,
+        }
+
+    def get_asset_links(self, memory_uid: str) -> list[dict[str, Any]]:
+        """Return asset links for a memory UID or unique prefix."""
+        with self._connect() as con:
+            mem = self._resolve_uid_row(con, memory_uid)
+            return self._asset_links_for_uid(con, mem["uid"])
+
+    def get_memory_links_for_asset(self, asset_uid: str) -> list[dict[str, Any]]:
+        """Return all memories linked to a given asset UID."""
+        clean_asset_uid = (asset_uid or "").strip()
+        if not clean_asset_uid:
+            return []
+        with self._connect() as con:
+            rows = con.execute(
+                """
+                SELECT m.uid, m.scope, m.title, m.ts, ma.role, m.status
+                FROM memory_asset ma
+                JOIN memory m ON m.uid = ma.memory_uid
+                WHERE ma.asset_uid = %s
+                ORDER BY m.ts DESC, m.id DESC
+                """,
+                (clean_asset_uid,),
+            ).fetchall()
+        return [{**r, "is_private": self._is_private(r["scope"])} for r in rows]
+
+    def get_linked_asset_uids(self) -> set[str]:
+        """Return the set of distinct asset UIDs linked to any memory."""
+        with self._connect() as con:
+            rows = con.execute("SELECT DISTINCT asset_uid FROM memory_asset").fetchall()
+        return {r["asset_uid"] for r in rows}
+
+    def list_tags(self, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+        """List tags from tag_vocab merged with any tags present in memory_tag."""
+        clamped_limit = max(1, min(int(limit), 500))
+        filter_status = status.strip().lower() if (status and status.strip()) else None
+
+        with self._connect() as con:
+            vocab_rows = con.execute(
+                "SELECT tag, canonical_tag, status, description, created_at FROM tag_vocab"
+            ).fetchall()
+            count_rows = con.execute(
+                "SELECT tag, COUNT(*) AS cnt FROM memory_tag GROUP BY tag"
+            ).fetchall()
+
+        counts = {r["tag"]: int(r["cnt"]) for r in count_rows}
+        merged: dict[str, dict[str, Any]] = {}
+        for v in vocab_rows:
+            t = v["tag"]
+            merged[t] = {
+                "tag": t,
+                "canonical_tag": v["canonical_tag"],
+                "status": v["status"],
+                "description": v["description"],
+                "memory_count": counts.get(t, 0),
+                "created_at": v["created_at"],
+            }
+        for t, cnt in counts.items():
+            if t not in merged:
+                merged[t] = {
+                    "tag": t,
+                    "canonical_tag": t,
+                    "status": "proposed",
+                    "description": "",
+                    "memory_count": cnt,
+                    "created_at": "",
+                }
+
+        items = list(merged.values())
+        if filter_status is not None:
+            items = [item for item in items if item["status"].lower() == filter_status]
+        items.sort(key=lambda item: (-item["memory_count"], item["tag"]))
+        items = items[:clamped_limit]
+        return {"count": len(items), "tags": items}
+
+    def audit_tags(self, extra_tag_counts: dict[str, int] | None = None) -> dict[str, Any]:
+        """Audit governed tag vocabulary across memories and optional external asset tag counts."""
+        with self._connect() as con:
+            vocab_rows = con.execute(
+                "SELECT tag, canonical_tag, status, description, created_at FROM tag_vocab"
+            ).fetchall()
+            mem_rows = con.execute(
+                "SELECT tag, COUNT(*) AS cnt FROM memory_tag GROUP BY tag"
+            ).fetchall()
+
+        vocab = {r["tag"]: r for r in vocab_rows}
+        mem_counts = {r["tag"]: int(r["cnt"]) for r in mem_rows}
+        asset_counts: dict[str, int] = {}
+        for raw_tag, cnt in (extra_tag_counts or {}).items():
+            norm = normalize_tag(raw_tag)
+            if norm:
+                asset_counts[norm] = asset_counts.get(norm, 0) + int(cnt)
+
+        all_tags = sorted({*vocab.keys(), *mem_counts.keys(), *asset_counts.keys()})
+        entries: list[dict[str, Any]] = []
+        proposed = 0
+        singletons = 0
+        comparable: list[str] = []
+
+        for t in all_tags:
+            v = vocab.get(t)
+            st = v["status"] if v else "proposed"
+            canon = v["canonical_tag"] if v else t
+            mc = mem_counts.get(t, 0)
+            ac = asset_counts.get(t, 0)
+            tc = mc + ac
+            if st == "proposed":
+                proposed += 1
+            if tc == 1:
+                singletons += 1
+            if st != "alias":
+                comparable.append(t)
+            entries.append(
+                {
+                    "tag": t,
+                    "canonical_tag": canon,
+                    "status": st,
+                    "memory_count": mc,
+                    "asset_count": ac,
+                    "total_count": tc,
+                }
+            )
+
+        entries.sort(key=lambda e: (-e["total_count"], e["tag"]))
+
+        similar_pairs: list[dict[str, Any]] = []
+        for i, a in enumerate(comparable):
+            for b in comparable[i + 1 :]:
+                ratio = difflib.SequenceMatcher(None, a, b).ratio()
+                if ratio >= 0.72:
+                    similar_pairs.append(
+                        {"tag_a": a, "tag_b": b, "similarity": round(ratio, 3)}
+                    )
+        similar_pairs.sort(key=lambda p: (-p["similarity"], p["tag_a"], p["tag_b"]))
+
+        return {
+            "total_tags": len(entries),
+            "proposed": proposed,
+            "singletons": singletons,
+            "similar_pairs": similar_pairs,
+            "tags": entries,
+        }
+
+    def merge_tag(self, old_tag: str, new_tag: str) -> dict[str, Any]:
+        """Merge old_tag into canonical new_tag across memory_tag and tag_vocab."""
+        old = normalize_tag(old_tag)
+        new = normalize_tag(new_tag)
+        if not old or not new:
+            raise ValueError("old_tag and new_tag must not be empty")
+        if old == new:
+            raise ValueError("old_tag and new_tag must be different")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        with self._connect() as con:
+            affected_rows = con.execute(
+                "SELECT memory_uid FROM memory_tag WHERE tag = %s",
+                (old,),
+            ).fetchall()
+            memories_updated = len(affected_rows)
+            if affected_rows:
+                for r in affected_rows:
+                    con.execute(
+                        "INSERT INTO memory_tag (memory_uid, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        (r["memory_uid"], new),
+                    )
+                con.execute("DELETE FROM memory_tag WHERE tag = %s", (old,))
+
+            con.execute(
+                """
+                INSERT INTO tag_vocab (tag, canonical_tag, status, description, created_at)
+                VALUES (%s, %s, 'canonical', '', %s)
+                ON CONFLICT (tag) DO UPDATE SET
+                    canonical_tag = EXCLUDED.canonical_tag,
+                    status = 'canonical'
+                """,
+                (new, new, now),
+            )
+            con.execute(
+                """
+                INSERT INTO tag_vocab (tag, canonical_tag, status, description, created_at)
+                VALUES (%s, %s, 'alias', '', %s)
+                ON CONFLICT (tag) DO UPDATE SET
+                    canonical_tag = EXCLUDED.canonical_tag,
+                    status = 'alias'
+                """,
+                (old, new, now),
+            )
+            con.execute(
+                "UPDATE tag_vocab SET canonical_tag = %s WHERE status = 'alias' AND canonical_tag = %s",
+                (new, old),
+            )
+            con.commit()
+
+        return {"old_tag": old, "new_tag": new, "memories_updated": memories_updated}
+
+    def alias_tag(self, old_tag: str, canonical_tag: str) -> dict[str, Any]:
+        """Declare old_tag as an alias of canonical_tag in tag_vocab."""
+        old = normalize_tag(old_tag)
+        canon = normalize_tag(canonical_tag)
+        if not old or not canon:
+            raise ValueError("old_tag and canonical_tag must not be empty")
+        if old == canon:
+            raise ValueError("old_tag and canonical_tag must be different")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        with self._connect() as con:
+            con.execute(
+                """
+                INSERT INTO tag_vocab (tag, canonical_tag, status, description, created_at)
+                VALUES (%s, %s, 'canonical', '', %s)
+                ON CONFLICT (tag) DO UPDATE SET
+                    canonical_tag = EXCLUDED.canonical_tag,
+                    status = 'canonical'
+                """,
+                (canon, canon, now),
+            )
+            con.execute(
+                """
+                INSERT INTO tag_vocab (tag, canonical_tag, status, description, created_at)
+                VALUES (%s, %s, 'alias', '', %s)
+                ON CONFLICT (tag) DO UPDATE SET
+                    canonical_tag = EXCLUDED.canonical_tag,
+                    status = 'alias'
+                """,
+                (old, canon, now),
+            )
+            con.commit()
+
+        return {"alias": old, "canonical_tag": canon, "status": "alias"}
+
     def import_rows(self, rows: list[dict[str, Any]]) -> dict[str, int]:
         """Idempotently import raw memory rows (used for SQLite -> PostgreSQL migration)."""
         inserted = 0
         skipped = 0
         with self._connect() as con:
             for r in rows:
+                status = str(r.get("status") or "active").strip().lower()
+                if status not in ("active", "superseded"):
+                    status = "active"
                 cur = con.execute(
                     """
-                    INSERT INTO memory (uid, ts, scope, title, body, sha256, idempotency_key, src, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO memory (
+                        uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
+                        status, supersedes_uid, superseded_by_uid
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT DO NOTHING
                     """,
                     (
@@ -577,12 +1356,29 @@ class PostgresMemoryStore:
                         r.get("idempotency_key"),
                         r.get("src", "migration"),
                         r["created_at"],
+                        status,
+                        r.get("supersedes_uid"),
+                        r.get("superseded_by_uid"),
                     ),
                 )
                 if cur.rowcount:
                     inserted += 1
                 else:
                     skipped += 1
+
+                raw_tags = r.get("tags") or []
+                if isinstance(raw_tags, list):
+                    for raw_tag in raw_tags:
+                        if not isinstance(raw_tag, str):
+                            continue
+                        norm = normalize_tag(raw_tag)
+                        if not norm:
+                            continue
+                        con.execute(
+                            "INSERT INTO memory_tag (memory_uid, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                            (r["uid"], norm),
+                        )
+            con.commit()
         return {"inserted": inserted, "skipped": skipped}
 
     def pending_embeddings(self) -> int:
@@ -661,13 +1457,18 @@ class PostgresMemoryStore:
         return int(report["embedded"])
 
     def weave(self, top_k: int = 5, min_similarity: float = 0.45) -> dict[str, Any]:
-        """Compute top-k semantic links across embedded memories via pgvector and upsert memory_link."""
+        """Compute top-k semantic links across active embedded memories via pgvector and upsert memory_link."""
         clamped_k = max(1, min(int(top_k), 20))
         thresh = max(0.0, min(float(min_similarity), 1.0))
 
         with self._connect() as con:
             rows = con.execute(
-                "SELECT id, embedding FROM memory WHERE embedding IS NOT NULL ORDER BY id ASC"
+                """
+                SELECT id, embedding
+                FROM memory
+                WHERE embedding IS NOT NULL AND status = 'active'
+                ORDER BY id ASC
+                """
             ).fetchall()
             con.execute("DELETE FROM memory_link WHERE kind = 'semantic'")
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -677,7 +1478,7 @@ class PostgresMemoryStore:
                     """
                     SELECT id, 1.0 - (embedding <=> %s::vector) AS similarity
                     FROM memory
-                    WHERE embedding IS NOT NULL AND id != %s
+                    WHERE embedding IS NOT NULL AND id != %s AND status = 'active'
                     ORDER BY embedding <=> %s::vector ASC
                     LIMIT %s
                     """,
@@ -716,6 +1517,7 @@ class PostgresMemoryStore:
         limit: int = 5,
         min_similarity: float = 0.35,
         exclude_private: bool = False,
+        include_superseded: bool = False,
     ) -> dict[str, Any]:
         """Return semantically linked memories from memory_link, falling back to live pgvector kNN."""
         clamped_limit = max(1, min(int(limit), 20))
@@ -724,12 +1526,13 @@ class PostgresMemoryStore:
         with self._connect() as con:
             target = self._resolve_uid_row(con, uid)
             priv_sql, priv_params = self._private_sql(exclude_private, alias="m")
+            status_sql = self._status_sql(include_superseded, alias="m")
             rows = con.execute(
                 f"""
-                SELECT m.uid, m.ts, m.scope, m.title, m.body, l.similarity, l.kind
+                SELECT m.uid, m.ts, m.scope, m.status, m.title, m.body, l.similarity, l.kind
                 FROM memory_link l
                 JOIN memory m ON m.id = l.dst_id
-                WHERE l.src_id = %s AND l.similarity >= %s{priv_sql}
+                WHERE l.src_id = %s AND l.similarity >= %s{priv_sql}{status_sql}
                 ORDER BY l.similarity DESC, m.ts DESC
                 LIMIT %s
                 """,
@@ -753,10 +1556,10 @@ class PostgresMemoryStore:
                 if emb_row and emb_row["embedding"] is not None:
                     live_rows = con.execute(
                         f"""
-                        SELECT m.uid, m.ts, m.scope, m.title, m.body,
+                        SELECT m.uid, m.ts, m.scope, m.status, m.title, m.body,
                                1.0 - (m.embedding <=> %s::vector) AS similarity
                         FROM memory m
-                        WHERE m.embedding IS NOT NULL AND m.id != %s{priv_sql}
+                        WHERE m.embedding IS NOT NULL AND m.id != %s{priv_sql}{status_sql}
                         ORDER BY m.embedding <=> %s::vector ASC
                         LIMIT %s
                         """,
@@ -775,6 +1578,11 @@ class PostgresMemoryStore:
                 else:
                     source = "empty"
 
+            if items:
+                tag_map = self._tags_for_uids(con, [item["uid"] for item in items])
+                for item in items:
+                    item["tags"] = tag_map.get(item["uid"], [])
+
         return {
             "target_uid": target["uid"],
             "target_title": target["title"],
@@ -784,31 +1592,86 @@ class PostgresMemoryStore:
         }
 
     def stats(self) -> dict[str, Any]:
-        """Return total, embedded, pending, and semantic link counts."""
+        """Return total, active, superseded, embedded, pending, link, and asset_link counts."""
         with self._connect() as con:
             row = con.execute(
-                "SELECT COUNT(*) AS total, COUNT(embedding) AS embedded FROM memory"
+                """
+                SELECT COUNT(*) AS total,
+                       COUNT(embedding) AS embedded,
+                       COUNT(*) FILTER (WHERE status = 'active') AS active,
+                       COUNT(*) FILTER (WHERE status = 'superseded') AS superseded
+                FROM memory
+                """
             ).fetchone()
             links_row = con.execute("SELECT COUNT(*) AS links FROM memory_link").fetchone()
+            asset_links_row = con.execute("SELECT COUNT(*) AS c FROM memory_asset").fetchone()
         return {
             "total": int(row["total"]),
+            "active": int(row["active"]),
+            "superseded": int(row["superseded"]),
             "embedded": int(row["embedded"]),
             "pending": self.pending_embeddings(),
             "links": int(links_row["links"]),
+            "asset_links": int(asset_links_row["c"]),
             "embedding_model": self.embedder.model_name if self.embedder is not None else None,
         }
 
     def export_snapshot(self, exclude_private: bool = False) -> list[dict[str, Any]]:
-        """Export memory rows inside a REPEATABLE READ transaction for backups."""
+        """Export memory rows (including status, chain, tags, and asset_links) inside a REPEATABLE READ transaction."""
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
         with psycopg.connect(self.database_url, row_factory=dict_row) as con:
             con.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = con.execute(
-                f"SELECT uid, ts, scope, title, body, sha256, idempotency_key, src, created_at FROM memory WHERE 1=1{priv_sql} ORDER BY ts ASC, id ASC",
+                f"""
+                SELECT uid, ts, scope, title, body, sha256, idempotency_key, src, created_at,
+                       status, supersedes_uid, superseded_by_uid
+                FROM memory
+                WHERE 1=1{priv_sql}
+                ORDER BY ts ASC, id ASC
+                """,
                 priv_params,
             ).fetchall()
+            uids = [r["uid"] for r in rows]
+            tag_map: dict[str, list[str]] = {}
+            asset_map: dict[str, list[dict[str, Any]]] = {}
+            if uids:
+                tag_rows = con.execute(
+                    "SELECT memory_uid, tag FROM memory_tag WHERE memory_uid = ANY(%s) ORDER BY tag ASC",
+                    (uids,),
+                ).fetchall()
+                for t in tag_rows:
+                    tag_map.setdefault(t["memory_uid"], []).append(t["tag"])
+                asset_rows = con.execute(
+                    """
+                    SELECT memory_uid, asset_uid, role, created_at
+                    FROM memory_asset
+                    WHERE memory_uid = ANY(%s)
+                    ORDER BY created_at ASC, asset_uid ASC
+                    """,
+                    (uids,),
+                ).fetchall()
+                for a in asset_rows:
+                    muid = a.pop("memory_uid")
+                    asset_map.setdefault(muid, []).append(a)
             con.commit()
+
+        for r in rows:
+            r["tags"] = tag_map.get(r["uid"], [])
+            r["asset_links"] = asset_map.get(r["uid"], [])
         return rows
+
+    def export_metadata(self) -> dict[str, list[dict[str, Any]]]:
+        """Export memory_asset and tag_vocab metadata inside a REPEATABLE READ transaction."""
+        with psycopg.connect(self.database_url, row_factory=dict_row) as con:
+            con.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            memory_asset = con.execute(
+                "SELECT memory_uid, asset_uid, role, created_at FROM memory_asset ORDER BY memory_uid ASC, asset_uid ASC"
+            ).fetchall()
+            tag_vocab = con.execute(
+                "SELECT tag, canonical_tag, status, description, created_at FROM tag_vocab ORDER BY tag ASC"
+            ).fetchall()
+            con.commit()
+        return {"memory_asset": memory_asset, "tag_vocab": tag_vocab}
 
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity and pgvector extension presence."""

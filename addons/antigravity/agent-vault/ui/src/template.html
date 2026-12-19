@@ -46,6 +46,7 @@
         <select id="mem-scope" class="select-ui" title="Scope">
           <option value="all">All scopes</option>
         </select>
+        <button id="btn-mem-include-history" class="toggle-btn" title="Include superseded memory versions">🕘 History</button>
         <button id="btn-mem-hide-private" class="toggle-btn" title="Hide private memories">🔒 Discreet</button>
         <button id="btn-mem-constellation" class="toggle-btn" title="View 3D semantic constellation graph">🌌 Constellation</button>
       </div>
@@ -58,6 +59,11 @@
         <button id="btn-blur-private" class="toggle-btn" title="Blur private asset thumbnails">👁️ Discreet</button>
       </div>
     </section>
+
+    <!-- Secondary facets ribbons -->
+    <div id="memory-tags-ribbon" class="facets-ribbon hidden"></div>
+    <div id="asset-kind-ribbon" class="facets-ribbon hidden"></div>
+    <div id="asset-tag-ribbon" class="facets-ribbon hidden"></div>
 
     <!-- Split Content: List + Reader (Memory) -->
     <main class="split-view" id="split-view">

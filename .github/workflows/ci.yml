@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-sqlite:
+    name: Test (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --frozen
+
+      - name: Compile-check server modules
+        run: uv run python -m py_compile src/agent_vault_mcp/*.py
+
+      - name: Run pytest (SQLite)
+        run: uv run pytest -v
+
+  test-postgres:
+    name: Test (PostgreSQL + pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: vault
+          POSTGRES_PASSWORD: vault
+          POSTGRES_DB: agent_vault_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vault -d agent_vault_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --frozen
+
+      - name: Run pytest (PostgreSQL + pgvector)
+        env:
+          AGENT_VAULT_TEST_DATABASE_URL: postgresql://vault:vault@localhost:5432/agent_vault_test
+        run: uv run pytest -v
+
+  test-addon:
+    name: Test (Antigravity Addon)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate plugin.json, mcp_config.json, and bundle
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          addon_dir = Path("addons/antigravity/agent-vault")
+          plugin_path = addon_dir / "plugin.json"
+          mcp_cfg_path = addon_dir / "mcp_config.json"
+          bundle_path = addon_dir / "ui" / "dist" / "agent-vault.html"
+
+          allowed_keys = {
+              "name",
+              "displayName",
+              "version",
+              "description",
+              "logo",
+              "suggestedPrompts",
+              "author",
+              "homepage",
+              "repository",
+              "disabled",
+          }
+
+          plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+          unknown = set(plugin.keys()) - allowed_keys
+          assert not unknown, f"Unrecognized plugin.json keys: {sorted(unknown)}"
+          for required in ("name", "displayName", "version", "description"):
+              assert plugin.get(required), f"Missing required plugin.json key: {required}"
+
+          mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+          servers = mcp_cfg.get("mcpServers")
+          assert isinstance(servers, dict) and servers, "mcp_config.json must define mcpServers"
+          for srv_name, srv in servers.items():
+              assert srv.get("command"), f"mcpServers.{srv_name} missing command"
+              variables = srv.get("variables")
+              assert isinstance(variables, list) and variables, (
+                  f"mcpServers.{srv_name} must declare variables"
+              )
+
+          assert bundle_path.is_file(), f"Missing UI bundle: {bundle_path}"
+          assert bundle_path.stat().st_size > 0, f"Empty UI bundle: {bundle_path}"
+          print(f"Validated {plugin['name']} v{plugin['version']} (bundle {bundle_path.stat().st_size} bytes)")
+          PY
+
+      - name: Compile-check addon server
+        run: python3 -m py_compile addons/antigravity/agent-vault/mcp_server/*.py
+
+      - name: Run stdio JSON-RPC smoke test
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+
+          server = "addons/antigravity/agent-vault/mcp_server/server.py"
+          with tempfile.TemporaryDirectory() as tmpdir:
+              requests = [
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 1,
+                      "method": "initialize",
+                      "params": {
+                          "protocolVersion": "2024-11-05",
+                          "capabilities": {},
+                          "clientInfo": {"name": "ci-smoke", "version": "1.0.0"},
+                      },
+                  },
+                  {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+              ]
+              payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+              proc = subprocess.run(
+                  [sys.executable, server, f"--data-dir={tmpdir}"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  timeout=15,
+                  check=True,
+              )
+              responses = {}
+              for line in proc.stdout.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  msg = json.loads(line)
+                  if "id" in msg:
+                      responses[msg["id"]] = msg
+
+              assert 1 in responses and "result" in responses[1], "Missing initialize response"
+              assert 2 in responses and "result" in responses[2], "Missing tools/list response"
+              tools = responses[2]["result"]["tools"]
+              assert isinstance(tools, list) and tools, "Expected non-empty tools list"
+
+              model_visible = []
+              for tool in tools:
+                  vis = (tool.get("_meta") or {}).get("ui", {}).get("visibility")
+                  if vis != ["app"]:
+                      model_visible.append(tool["name"])
+
+              assert model_visible == ["agent_vault_open"], (
+                  f"Expected only ['agent_vault_open'] visible to model, got {model_visible}"
+              )
+              print(f"Smoke test passed: {len(tools)} total tools, model-visible={model_visible}")
+          PY
+
+  hygiene-and-secrets:
+    name: Hygiene & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        run: |
+          docker run --rm \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
+            -v "${{ github.workspace }}:/repo" \
+            -w /repo \
+            ghcr.io/gitleaks/gitleaks:latest \
+            detect --source . --redact --no-banner --exit-code 1
+
+      - name: Check agnosticism and forbidden tracked files
+        run: |
+          set -euo pipefail
+          failed=0
+
+          if git grep -nE '/home/[a-zA-Z0-9._-]+' -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "::error::Found hardcoded /home/<user> path in tracked files."
+            failed=1
+          fi
+
+          if git grep -nE 'BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY' -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "::error::Found private key material in tracked files."
+            failed=1
+          fi
+
+          if git ls-files | grep -E '(^|/)\.env(\.[^/]+)?$' | grep -vE '(^|/)\.env\.example$'; then
+            echo "::error::Found committed .env file (only .env.example is allowed)."
+            failed=1
+          fi
+
+          if git ls-files | grep -E '\.db(-wal|-shm|-journal)?$'; then
+            echo "::error::Found committed SQLite database file."
+            failed=1
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Hygiene and agnosticism checks passed."
+
+  docker-build:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: agent-vault-mcp:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
