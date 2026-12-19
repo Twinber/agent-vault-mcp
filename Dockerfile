@@ -5,14 +5,15 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 WORKDIR /app
 
 RUN useradd --create-home --uid 10001 vault \
-    && mkdir -p /data/db /data/assets \
+    && mkdir -p /data/db /data/assets /data/models \
     && chown -R vault:vault /data
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 
-RUN uv sync --no-dev --no-editable \
-    && chown -R vault:vault /app
+RUN uv sync --no-dev --no-editable --frozen \
+    && chown -R vault:vault /app \
+    && chmod -R a+rX /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     AGENT_VAULT_DATA_DIR="/data" \

@@ -1,0 +1,17 @@
+.git/
+.github/
+.env*
+data/
+addons/
+plan/
+tests/
+*.db
+*.db-*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+node_modules/
+.DS_Store

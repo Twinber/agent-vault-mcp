@@ -1,0 +1,392 @@
+name: Deploy
+
+# Variable- and secret-driven deployment workflow.
+# Disabled by default unless repository/environment variable DEPLOY_ENABLED == 'true'
+# so forks stay green and untouched.
+#
+# Recommended GitHub Environment ('production') setup:
+#   Variables:
+#     DEPLOY_ENABLED                = "true"
+#     DEPLOY_TARGET                 = "k3s" | "gke" | "compose" | "webhook"
+#     DEPLOY_IMAGE                  = optional override (default: ghcr.io/<repo>)
+#     DEPLOY_HEALTH_URL             = optional HTTPS URL to /healthz
+#     DEPLOY_BACKUP_BEFORE_ROLLOUT  = "true" (default) | "false"
+#     K8S_NAMESPACE                 = e.g. "agent-vault" (k3s/gke)
+#     K8S_DEPLOYMENT                = e.g. "agent-vault-mcp" (k3s/gke)
+#     K8S_CONTAINER                 = e.g. "agent-vault-mcp" (k3s/gke)
+#     K8S_TRANSPORT                 = "ssh" | "kubeconfig" (k3s; auto-detects SSH if DEPLOY_SSH_HOST set)
+#     DEPLOY_SSH_PORT               = optional SSH port (default: 22)
+#     DEPLOY_PATH                   = remote compose directory (compose)
+#     GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, GKE_CLUSTER, GKE_LOCATION, GCP_PROJECT_ID (gke)
+#   Secrets:
+#     DEPLOY_SSH_HOST, DEPLOY_SSH_USER, DEPLOY_SSH_KEY (k3s over SSH / compose)
+#     KUBECONFIG_DATA               = base64-encoded kubeconfig (k3s kubeconfig transport)
+#     DEPLOY_WEBHOOK_URL            = target URL (webhook)
+#     DEPLOY_WEBHOOK_SECRET         = optional HMAC-SHA256 signing secret (webhook)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Container image tag to deploy (for example: v0.4.0)"
+        required: true
+        type: string
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    environment: production
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    steps:
+      - name: Resolve image and target
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          WF_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+          DEPLOY_IMAGE_OVERRIDE: ${{ vars.DEPLOY_IMAGE }}
+          DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET }}
+          K8S_TRANSPORT_VAR: ${{ vars.K8S_TRANSPORT }}
+          SSH_HOST_SET: ${{ (secrets.DEPLOY_SSH_HOST != '' || vars.DEPLOY_SSH_HOST != '') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          case "$DEPLOY_TARGET" in
+            k3s|gke|compose|webhook) ;;
+            *)
+              echo "::error::DEPLOY_TARGET must be one of: k3s, gke, compose, webhook."
+              exit 1
+              ;;
+          esac
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            IMAGE_TAG="$INPUT_TAG"
+          elif [[ "$WF_BRANCH" == v* ]]; then
+            IMAGE_TAG="$WF_BRANCH"
+          elif [ -n "$WF_SHA" ]; then
+            IMAGE_TAG="sha-${WF_SHA:0:7}"
+          else
+            echo "::error::Unable to determine image tag from trigger event."
+            exit 1
+          fi
+
+          if ! [[ "$IMAGE_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid image tag format."
+            exit 1
+          fi
+
+          if [ -n "$DEPLOY_IMAGE_OVERRIDE" ]; then
+            IMAGE_BASE="${DEPLOY_IMAGE_OVERRIDE%:*}"
+          else
+            IMAGE_BASE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          fi
+          IMAGE="${IMAGE_BASE}:${IMAGE_TAG}"
+
+          if [ -n "$K8S_TRANSPORT_VAR" ]; then
+            K8S_TRANSPORT="$K8S_TRANSPORT_VAR"
+          elif [ "$SSH_HOST_SET" = "true" ]; then
+            K8S_TRANSPORT="ssh"
+          else
+            K8S_TRANSPORT="kubeconfig"
+          fi
+
+          case "$K8S_TRANSPORT" in
+            ssh|kubeconfig) ;;
+            *)
+              echo "::error::K8S_TRANSPORT must be 'ssh' or 'kubeconfig'."
+              exit 1
+              ;;
+          esac
+
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "target=${DEPLOY_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "k8s_transport=${K8S_TRANSPORT}" >> "$GITHUB_OUTPUT"
+          echo "Resolved deploy target=${DEPLOY_TARGET}, tag=${IMAGE_TAG}"
+
+      - name: Configure SSH client
+        if: >-
+          (vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh') ||
+          vars.DEPLOY_TARGET == 'compose'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_PORT: ${{ vars.DEPLOY_SSH_PORT || secrets.DEPLOY_SSH_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::DEPLOY_SSH_HOST, DEPLOY_SSH_USER, and DEPLOY_SSH_KEY are required for SSH transport."
+            exit 1
+          fi
+          if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::DEPLOY_SSH_PORT must be numeric."
+            exit 1
+          fi
+
+          KEY_FILE="$RUNNER_TEMP/deploy_ssh_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/deploy_known_hosts"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$SSH_KEY" > "$KEY_FILE"
+          ssh-keyscan -p "$SSH_PORT" -T 10 "$SSH_HOST" > "$KNOWN_HOSTS" 2>/dev/null
+          chmod 600 "$KNOWN_HOSTS"
+
+          echo "SSH_KEY_FILE=${KEY_FILE}" >> "$GITHUB_ENV"
+          echo "SSH_KNOWN_HOSTS=${KNOWN_HOSTS}" >> "$GITHUB_ENV"
+          echo "SSH_PORT_NUM=${SSH_PORT}" >> "$GITHUB_ENV"
+
+      - name: Configure kubeconfig (k3s kubeconfig transport)
+        if: vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig'
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG_DATA }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBECONFIG_DATA" ]; then
+            echo "::error::KUBECONFIG_DATA secret is required when K8S_TRANSPORT=kubeconfig."
+            exit 1
+          fi
+          KCFG="$RUNNER_TEMP/kubeconfig"
+          install -m 600 /dev/null "$KCFG"
+          printf '%s' "$KUBECONFIG_DATA" | base64 --decode > "$KCFG"
+          echo "KUBECONFIG=${KCFG}" >> "$GITHUB_ENV"
+
+      - name: Authenticate to Google Cloud (GKE keyless OIDC)
+        if: vars.DEPLOY_TARGET == 'gke'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Fetch GKE credentials
+        if: vars.DEPLOY_TARGET == 'gke'
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Rollout on k3s over SSH (with backup and auto-rollback)
+        if: vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'ssh'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
+          K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+          K8S_DEPLOYMENT: ${{ vars.K8S_DEPLOYMENT }}
+          K8S_CONTAINER: ${{ vars.K8S_CONTAINER }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+          BACKUP_BEFORE: ${{ vars.DEPLOY_BACKUP_BEFORE_ROLLOUT || 'true' }}
+          HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          for val in "$K8S_NAMESPACE" "$K8S_DEPLOYMENT" "$K8S_CONTAINER"; do
+            if ! [[ "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+              echo "::error::K8S_NAMESPACE, K8S_DEPLOYMENT, and K8S_CONTAINER must be valid Kubernetes names."
+              exit 1
+            fi
+          done
+
+          SSH_OPTS=(-i "$SSH_KEY_FILE" -p "$SSH_PORT_NUM" -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+
+          if [ "$BACKUP_BEFORE" != "false" ]; then
+            echo "Running pre-rollout backup..."
+            ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+              "kubectl -n $(printf '%q' "$K8S_NAMESPACE") exec deploy/$(printf '%q' "$K8S_DEPLOYMENT") -- agent-vault backup --out /data/backups"
+          fi
+
+          rollback() {
+            echo "::warning::Deployment failed; rolling back ${K8S_DEPLOYMENT} in ${K8S_NAMESPACE}..."
+            ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+              "kubectl -n $(printf '%q' "$K8S_NAMESPACE") rollout undo deployment/$(printf '%q' "$K8S_DEPLOYMENT") && kubectl -n $(printf '%q' "$K8S_NAMESPACE") rollout status deployment/$(printf '%q' "$K8S_DEPLOYMENT") --timeout=180s" || true
+          }
+
+          echo "Updating image and waiting for rollout..."
+          if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "kubectl -n $(printf '%q' "$K8S_NAMESPACE") set image deployment/$(printf '%q' "$K8S_DEPLOYMENT") $(printf '%q' "${K8S_CONTAINER}=${IMAGE}") && kubectl -n $(printf '%q' "$K8S_NAMESPACE") rollout status deployment/$(printf '%q' "$K8S_DEPLOYMENT") --timeout=180s"; then
+            rollback
+            exit 1
+          fi
+
+          if [ -n "$HEALTH_URL" ]; then
+            echo "Checking health endpoint..."
+            ok=0
+            for attempt in $(seq 1 12); do
+              if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Health check failed after rollout."
+              rollback
+              exit 1
+            fi
+            echo "Health check succeeded."
+          fi
+
+      - name: Rollout on Kubernetes via kubeconfig (k3s/gke, with backup and auto-rollback)
+        if: >-
+          (vars.DEPLOY_TARGET == 'k3s' && steps.cfg.outputs.k8s_transport == 'kubeconfig') ||
+          vars.DEPLOY_TARGET == 'gke'
+        env:
+          K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+          K8S_DEPLOYMENT: ${{ vars.K8S_DEPLOYMENT }}
+          K8S_CONTAINER: ${{ vars.K8S_CONTAINER }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+          BACKUP_BEFORE: ${{ vars.DEPLOY_BACKUP_BEFORE_ROLLOUT || 'true' }}
+          HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          for val in "$K8S_NAMESPACE" "$K8S_DEPLOYMENT" "$K8S_CONTAINER"; do
+            if ! [[ "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+              echo "::error::K8S_NAMESPACE, K8S_DEPLOYMENT, and K8S_CONTAINER must be valid Kubernetes names."
+              exit 1
+            fi
+          done
+
+          if [ "$BACKUP_BEFORE" != "false" ]; then
+            echo "Running pre-rollout backup..."
+            kubectl -n "$K8S_NAMESPACE" exec "deploy/${K8S_DEPLOYMENT}" -- agent-vault backup --out /data/backups
+          fi
+
+          rollback() {
+            echo "::warning::Deployment failed; rolling back ${K8S_DEPLOYMENT} in ${K8S_NAMESPACE}..."
+            kubectl -n "$K8S_NAMESPACE" rollout undo "deployment/${K8S_DEPLOYMENT}" || true
+            kubectl -n "$K8S_NAMESPACE" rollout status "deployment/${K8S_DEPLOYMENT}" --timeout=180s || true
+          }
+
+          echo "Updating image and waiting for rollout..."
+          if ! (kubectl -n "$K8S_NAMESPACE" set image "deployment/${K8S_DEPLOYMENT}" "${K8S_CONTAINER}=${IMAGE}" \
+            && kubectl -n "$K8S_NAMESPACE" rollout status "deployment/${K8S_DEPLOYMENT}" --timeout=180s); then
+            rollback
+            exit 1
+          fi
+
+          if [ -n "$HEALTH_URL" ]; then
+            echo "Checking health endpoint..."
+            ok=0
+            for attempt in $(seq 1 12); do
+              if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Health check failed after rollout."
+              rollback
+              exit 1
+            fi
+            echo "Health check succeeded."
+          fi
+
+      - name: Deploy via Docker Compose over SSH
+        if: vars.DEPLOY_TARGET == 'compose'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+          BACKUP_BEFORE: ${{ vars.DEPLOY_BACKUP_BEFORE_ROLLOUT || 'true' }}
+          HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_PATH" ]; then
+            echo "::error::DEPLOY_PATH variable is required for DEPLOY_TARGET=compose."
+            exit 1
+          fi
+
+          SSH_OPTS=(-i "$SSH_KEY_FILE" -p "$SSH_PORT_NUM" -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+
+          if [ "$BACKUP_BEFORE" != "false" ]; then
+            echo "Running pre-rollout backup..."
+            ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+              "cd $(printf '%q' "$DEPLOY_PATH") && docker compose exec -T agent-vault-mcp agent-vault backup --out /data/backups"
+          fi
+
+          echo "Pulling image and recreating containers..."
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose pull && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose up -d"
+
+          if [ -n "$HEALTH_URL" ]; then
+            echo "Checking health endpoint..."
+            ok=0
+            for attempt in $(seq 1 12); do
+              if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Health check failed after Docker Compose rollout."
+              exit 1
+            fi
+            echo "Health check succeeded."
+          fi
+
+      - name: Trigger webhook deployment
+        if: vars.DEPLOY_TARGET == 'webhook'
+        env:
+          WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+          IMAGE_TAG: ${{ steps.cfg.outputs.image_tag }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "::error::DEPLOY_WEBHOOK_URL secret is required for DEPLOY_TARGET=webhook."
+            exit 1
+          fi
+
+          PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"image": os.environ["IMAGE"], "tag": os.environ["IMAGE_TAG"], "repository": os.environ["REPO"], "sha": os.environ["SHA"]}))')"
+
+          CURL_ARGS=(-fsS --max-time 30 -X POST -H "Content-Type: application/json")
+          if [ -n "$WEBHOOK_SECRET" ]; then
+            SIG="$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')"
+            CURL_ARGS+=(-H "X-Hub-Signature-256: sha256=${SIG}")
+          fi
+
+          curl "${CURL_ARGS[@]}" --data "$PAYLOAD" "$WEBHOOK_URL" >/dev/null
+          echo "Webhook deployment triggered."
+
+          if [ -n "$HEALTH_URL" ]; then
+            echo "Checking health endpoint..."
+            ok=0
+            for attempt in $(seq 1 12); do
+              if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Health check failed after webhook trigger."
+              exit 1
+            fi
+            echo "Health check succeeded."
+          fi
+
+      - name: Clean up temporary credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/deploy_ssh_key" "$RUNNER_TEMP/deploy_known_hosts" "$RUNNER_TEMP/kubeconfig"
