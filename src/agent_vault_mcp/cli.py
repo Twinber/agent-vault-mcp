@@ -16,7 +16,7 @@ from .config import Settings
 from .memory_store import MemoryStore
 from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
-from .server import build_app, build_stores
+from .server import _create_origin_memory, build_app, build_stores
 
 
 def _cmd_serve(_args: argparse.Namespace) -> int:
@@ -93,11 +93,15 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
 
     with sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True) as con:
         con.row_factory = sqlite3.Row
+        mem_cols = {row["name"] for row in con.execute("PRAGMA table_info(memory)").fetchall()}
+        select_cols = ["uid", "ts", "scope", "title", "body", "sha256", "idempotency_key", "src", "created_at"]
+        for opt_col in ("status", "supersedes_uid", "superseded_by_uid"):
+            if opt_col in mem_cols:
+                select_cols.append(opt_col)
+        cols_sql = ", ".join(select_cols)
         mem_rows = [
             dict(r)
-            for r in con.execute(
-                "SELECT uid, ts, scope, title, body, sha256, idempotency_key, src, created_at FROM memory ORDER BY ts ASC, id ASC"
-            ).fetchall()
+            for r in con.execute(f"SELECT {cols_sql} FROM memory ORDER BY ts ASC, id ASC").fetchall()
         ]
     mem_import = memory.import_rows(mem_rows)
 
@@ -187,6 +191,86 @@ def _cmd_weave(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backfill_asset_origins(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    all_assets = assets.list_all_minimal()
+    linked_uids = memory.get_linked_asset_uids()
+    orphans = [entry for entry in all_assets if entry["uid"] not in linked_uids]
+
+    if args.dry_run:
+        report: dict[str, object] = {
+            "dry_run": True,
+            "backend": backend,
+            "total_assets": len(all_assets),
+            "orphan_count": len(orphans),
+            "created": 0,
+            "orphans": [
+                {
+                    "uid": o["uid"],
+                    "collection": o.get("collection"),
+                    "kind": o.get("kind"),
+                    "title": o.get("title"),
+                    "ts": o.get("ts"),
+                }
+                for o in orphans
+            ],
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    created = 0
+    for entry in orphans:
+        mem = _create_origin_memory(memory, entry, entry.get("description", ""))
+        if mem.get("created", True):
+            created += 1
+
+    remaining_linked = memory.get_linked_asset_uids()
+    remaining_orphans = sum(1 for entry in all_assets if entry["uid"] not in remaining_linked)
+    report = {
+        "dry_run": False,
+        "backend": backend,
+        "total_assets": len(all_assets),
+        "orphan_count": len(orphans),
+        "created": created,
+        "remaining_orphans": remaining_orphans,
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_audit(_args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    report = memory.audit_tags(extra_tag_counts=assets.tag_counts())
+    print(json.dumps({"backend": backend, **report}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_merge(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    mem_res = memory.merge_tag(args.old, args.new)
+    ast_updated = assets.rename_tag(args.old, args.new)
+    payload = {
+        "backend": backend,
+        "old_tag": args.old,
+        "new_tag": args.new,
+        "memory": mem_res,
+        "assets_updated": ast_updated,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_alias(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    res = memory.alias_tag(args.old, args.canonical)
+    print(json.dumps({"backend": backend, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_verify(_args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, assets, backend = build_stores(settings)
@@ -250,6 +334,36 @@ def main(argv: list[str] | None = None) -> int:
     p_weave.add_argument("--top-k", type=int, default=5, help="Maximum neighbors per memory")
     p_weave.add_argument("--min-similarity", type=float, default=0.45, help="Minimum cosine similarity (0..1)")
     p_weave.set_defaults(func=_cmd_weave)
+
+    p_backfill_origins = sub.add_parser(
+        "backfill-asset-origins",
+        help="Create lightweight origin memories for assets that have no linked memory",
+    )
+    p_backfill_origins.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report orphan assets without creating memories or links",
+    )
+    p_backfill_origins.set_defaults(func=_cmd_backfill_asset_origins)
+
+    p_tags = sub.add_parser("tags", help="Audit and govern shared tag vocabulary")
+    tags_sub = p_tags.add_subparsers(dest="tags_command", required=True)
+
+    p_tags_audit = tags_sub.add_parser("audit", help="Audit tag usage across memories and assets")
+    p_tags_audit.set_defaults(func=_cmd_tags_audit)
+
+    p_tags_merge = tags_sub.add_parser(
+        "merge",
+        help="Merge an old tag into a target tag across both memories and assets",
+    )
+    p_tags_merge.add_argument("old", help="Source tag to merge from")
+    p_tags_merge.add_argument("new", help="Target tag to merge into")
+    p_tags_merge.set_defaults(func=_cmd_tags_merge)
+
+    p_tags_alias = tags_sub.add_parser("alias", help="Register an alias mapping to a canonical tag")
+    p_tags_alias.add_argument("old", help="Alias tag")
+    p_tags_alias.add_argument("canonical", help="Canonical tag")
+    p_tags_alias.set_defaults(func=_cmd_tags_alias)
 
     p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)

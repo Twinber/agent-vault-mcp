@@ -255,11 +255,16 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "memory_around",
                 "memory_related",
                 "memory_append",
+                "memory_supersede",
+                "memory_link_asset",
+                "memory_unlink_asset",
+                "vault_tags",
                 "asset_list",
                 "asset_search",
                 "asset_get",
                 "asset_signed_url",
                 "asset_register",
+                "asset_upload",
             }
 
             # 4. Call memory_append & memory_search
