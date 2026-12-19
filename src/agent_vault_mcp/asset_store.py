@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from .memory_store import _connect_wal, _sanitize_fts_query
+from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
 
 ASSET_SCHEMA = """
 CREATE TABLE IF NOT EXISTS asset_entry (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     uid         TEXT UNIQUE NOT NULL,
     collection  TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'other',
     title       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     ts          TEXT NOT NULL,
@@ -68,7 +70,7 @@ CREATE TRIGGER IF NOT EXISTS asset_ad AFTER DELETE ON asset_entry BEGIN
     VALUES('delete', old.id, old.title, old.description, old.collection);
 END;
 
-CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE ON asset_entry BEGIN
+CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description, collection ON asset_entry BEGIN
     INSERT INTO asset_fts(asset_fts, rowid, title, description, collection)
     VALUES('delete', old.id, old.title, old.description, old.collection);
     INSERT INTO asset_fts(rowid, title, description, collection)
@@ -109,6 +111,62 @@ class AssetStore:
         self.signed_url_ttl = max(30, int(signed_url_ttl))
         with self._connect() as con:
             con.executescript(ASSET_SCHEMA)
+            self._migrate_schema(con)
+
+    def _migrate_schema(self, con: sqlite3.Connection) -> None:
+        """Apply idempotent v0.4.0 schema migrations and backfill asset kinds."""
+        cols = {str(r["name"]) for r in con.execute("PRAGMA table_info(asset_entry)").fetchall()}
+        if "kind" not in cols:
+            con.execute("ALTER TABLE asset_entry ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_kind ON asset_entry(kind)")
+
+        rows = con.execute(
+            """
+            SELECT e.id, m.mime_type, m.rel_path
+            FROM asset_entry e
+            JOIN asset_media m ON m.id = (
+                SELECT MIN(m2.id) FROM asset_media m2 WHERE m2.entry_id = e.id
+            )
+            WHERE e.kind = 'other'
+            """
+        ).fetchall()
+        updates: list[tuple[str, int]] = []
+        for r in rows:
+            inferred = classify_asset_kind(r["mime_type"], r["rel_path"])
+            if inferred != "other":
+                updates.append((inferred, int(r["id"])))
+        if updates:
+            # Avoid churning asset_fts when only updating the non-indexed kind column.
+            con.execute("DROP TRIGGER IF EXISTS asset_au")
+            try:
+                con.executemany("UPDATE asset_entry SET kind = ? WHERE id = ?", updates)
+            finally:
+                con.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description, collection ON asset_entry BEGIN
+                        INSERT INTO asset_fts(asset_fts, rowid, title, description, collection)
+                        VALUES('delete', old.id, old.title, old.description, old.collection);
+                        INSERT INTO asset_fts(rowid, title, description, collection)
+                        VALUES (new.id, new.title, new.description, new.collection);
+                    END;
+                    """
+                )
+
+    def _fetch_tags_map(self, con: sqlite3.Connection, entry_ids: list[int]) -> dict[int, list[str]]:
+        if not entry_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(entry_ids))
+        tags_map: dict[int, list[str]] = {eid: [] for eid in unique_ids}
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = con.execute(
+                f"SELECT entry_id, tag FROM asset_tag WHERE entry_id IN ({placeholders}) ORDER BY tag ASC",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                tags_map.setdefault(int(r["entry_id"]), []).append(str(r["tag"]))
+        return tags_map
 
     def _connect(self) -> sqlite3.Connection:
         return _connect_wal(self.db_path)
@@ -184,6 +242,7 @@ class AssetStore:
         description: str = "",
         tags: list[str] | None = None,
         ts: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
         """Register an asset entry and verify all referenced files exist inside assets_root."""
         clean_title = title.strip()
@@ -217,6 +276,19 @@ class AssetStore:
                 }
             )
 
+        if kind is not None and str(kind).strip():
+            entry_kind = str(kind).strip().lower()
+            if entry_kind not in ASSET_KINDS:
+                raise ValueError(
+                    f"Invalid asset kind '{entry_kind}'. Allowed kinds: {', '.join(ASSET_KINDS)}"
+                )
+        else:
+            entry_kind = classify_asset_kind(
+                validated_media[0]["mime_type"], validated_media[0]["rel_path"]
+            )
+
+        clean_tags, _ = normalize_tags(tags, max_tags=32)
+
         now_utc = datetime.now(timezone.utc)
         entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
         created_at = now_utc.isoformat(timespec="seconds")
@@ -224,12 +296,17 @@ class AssetStore:
         uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
 
         with self._connect() as con:
+            counter = 0
+            while con.execute("SELECT 1 FROM asset_entry WHERE uid = ?", (uid,)).fetchone():
+                counter += 1
+                uid = hashlib.sha256(f"{seed}\n{counter}".encode("utf-8")).hexdigest()[:10]
+
             cur = con.execute(
                 """
-                INSERT INTO asset_entry (uid, collection, title, description, ts, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO asset_entry (uid, collection, kind, title, description, ts, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uid, clean_col, clean_title, description.strip(), entry_ts, created_at),
+                (uid, clean_col, entry_kind, clean_title, description.strip(), entry_ts, created_at),
             )
             entry_id = cur.lastrowid
             for m in validated_media:
@@ -248,31 +325,32 @@ class AssetStore:
                         m["size_bytes"],
                     ),
                 )
-            for tag in tags or []:
-                clean_tag = tag.strip().lower()
-                if clean_tag:
-                    con.execute(
-                        "INSERT OR IGNORE INTO asset_tag (entry_id, tag) VALUES (?, ?)",
-                        (entry_id, clean_tag),
-                    )
+            for clean_tag in clean_tags:
+                con.execute(
+                    "INSERT OR IGNORE INTO asset_tag (entry_id, tag) VALUES (?, ?)",
+                    (entry_id, clean_tag),
+                )
 
         return {
             "uid": uid,
             "collection": clean_col,
+            "kind": entry_kind,
             "title": clean_title,
             "ts": entry_ts,
             "media_count": len(validated_media),
+            "tags": clean_tags,
         }
 
     def list_entries(
         self,
         collection: str | None = None,
         tag: str | None = None,
+        kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List asset entries filtered optionally by collection or tag."""
-        clamped_limit = max(1, min(int(limit), 50))
+        """List asset entries filtered optionally by collection, kind, or tag."""
+        clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
         where_clauses: list[str] = []
@@ -282,14 +360,20 @@ class AssetStore:
         if collection and collection.strip():
             where_clauses.append("e.collection = ?")
             params.append(collection.strip().lower())
+        if kind and kind.strip():
+            where_clauses.append("e.kind = ?")
+            params.append(kind.strip().lower())
         if tag and tag.strip():
-            join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
-            where_clauses.append("t.tag = ?")
-            params.append(tag.strip().lower())
+            clean_tag = normalize_tag(tag)
+            if clean_tag:
+                join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
+                where_clauses.append("t.tag = ?")
+                params.append(clean_tag)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        count_sql = f"SELECT COUNT(DISTINCT e.id) FROM asset_entry e {join_tag} {where_sql}"
         sql = f"""
-            SELECT e.uid, e.collection, e.title, e.ts,
+            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts,
                    (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count
             FROM asset_entry e
             {join_tag}
@@ -297,24 +381,52 @@ class AssetStore:
             ORDER BY e.ts DESC, e.id DESC
             LIMIT ? OFFSET ?
         """
-        params.extend([clamped_limit, clamped_offset])
+        query_params = [*params, clamped_limit, clamped_offset]
 
         with self._connect() as con:
-            rows = con.execute(sql, params).fetchall()
+            col_rows = con.execute(
+                "SELECT collection, COUNT(*) AS cnt FROM asset_entry GROUP BY collection ORDER BY cnt DESC, collection ASC"
+            ).fetchall()
+            collections_dict = {str(r["collection"]): int(r["cnt"]) for r in col_rows}
+
+            kind_rows = con.execute(
+                "SELECT kind, COUNT(*) AS cnt FROM asset_entry GROUP BY kind ORDER BY cnt DESC, kind ASC"
+            ).fetchall()
+            kinds_dict = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
+
+            total = int(con.execute(count_sql, params).fetchone()[0])
+            rows = con.execute(sql, query_params).fetchall()
+            tags_map = self._fetch_tags_map(con, [int(r["id"]) for r in rows])
 
         entries = [
             {
-                **dict(r),
+                "uid": r["uid"],
+                "collection": r["collection"],
+                "kind": r["kind"],
+                "title": r["title"],
+                "ts": r["ts"],
+                "media_count": int(r["media_count"]),
+                "tags": tags_map.get(int(r["id"]), []),
                 "is_private": r["collection"].lower() in self.private_collections,
             }
             for r in rows
         ]
-        return {"count": len(entries), "entries": entries}
+        return {
+            "total": total,
+            "count": len(entries),
+            "limit": clamped_limit,
+            "offset": clamped_offset,
+            "collections": collections_dict,
+            "kinds": kinds_dict,
+            "entries": entries,
+        }
 
     def search(
         self,
         query: str,
         collection: str | None = None,
+        kind: str | None = None,
+        tag: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
         """Search asset entries by title, description, or collection using FTS5."""
@@ -323,27 +435,45 @@ class AssetStore:
             raise ValueError("query must contain searchable terms")
         clamped_limit = max(1, min(int(limit), 30))
 
+        join_tag = ""
         params: list[Any] = [fts_expr]
-        col_filter = ""
+        filters = ""
         if collection and collection.strip():
-            col_filter = "AND e.collection = ?"
+            filters += " AND e.collection = ?"
             params.append(collection.strip().lower())
+        if kind and kind.strip():
+            filters += " AND e.kind = ?"
+            params.append(kind.strip().lower())
+        if tag and tag.strip():
+            clean_tag = normalize_tag(tag)
+            if clean_tag:
+                join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
+                filters += " AND t.tag = ?"
+                params.append(clean_tag)
         params.append(clamped_limit)
 
         sql = f"""
-            SELECT e.uid, e.collection, e.title, e.description, e.ts
+            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.description, e.ts
             FROM asset_fts
             JOIN asset_entry e ON e.id = asset_fts.rowid
-            WHERE asset_fts MATCH ? {col_filter}
+            {join_tag}
+            WHERE asset_fts MATCH ?{filters}
             ORDER BY bm25(asset_fts) ASC, e.ts DESC
             LIMIT ?
         """
         with self._connect() as con:
             rows = con.execute(sql, params).fetchall()
+            tags_map = self._fetch_tags_map(con, [int(r["id"]) for r in rows])
 
         results = [
             {
-                **dict(r),
+                "uid": r["uid"],
+                "collection": r["collection"],
+                "kind": r["kind"],
+                "title": r["title"],
+                "description": r["description"],
+                "ts": r["ts"],
+                "tags": tags_map.get(int(r["id"]), []),
                 "is_private": r["collection"].lower() in self.private_collections,
             }
             for r in rows
@@ -351,7 +481,7 @@ class AssetStore:
         return {"query": query.strip(), "count": len(results), "results": results}
 
     def get(self, uid: str) -> dict[str, Any]:
-        """Return full metadata, tags, and attached media descriptors for an asset entry."""
+        """Return full metadata, kind, tags, and attached media descriptors for an asset entry."""
         with self._connect() as con:
             entry = self._resolve_uid_row(con, uid)
             media_rows = con.execute(
@@ -372,6 +502,7 @@ class AssetStore:
         return {
             "uid": entry["uid"],
             "collection": entry["collection"],
+            "kind": entry["kind"],
             "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
@@ -380,6 +511,97 @@ class AssetStore:
             "tags": [r["tag"] for r in tag_rows],
             "media": [dict(r) for r in media_rows],
         }
+
+    def get_summaries_by_uids(self, uids: list[str]) -> dict[str, dict[str, Any]]:
+        """Return compact summaries and primary media metadata keyed by asset uid."""
+        clean_uids = list(dict.fromkeys(str(u).strip() for u in uids if str(u).strip()))
+        if not clean_uids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as con:
+            for start in range(0, len(clean_uids), 500):
+                chunk = clean_uids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"""
+                    SELECT e.uid, e.collection, e.title, e.kind, e.ts,
+                           (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count,
+                           pm.id AS primary_media_id,
+                           pm.mime_type AS primary_mime_type,
+                           pm.rel_path AS primary_rel_path
+                    FROM asset_entry e
+                    LEFT JOIN asset_media pm ON pm.id = (
+                        SELECT MIN(m2.id) FROM asset_media m2 WHERE m2.entry_id = e.id
+                    )
+                    WHERE e.uid IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out[str(r["uid"])] = {
+                        "uid": str(r["uid"]),
+                        "collection": str(r["collection"]),
+                        "title": str(r["title"]),
+                        "kind": str(r["kind"]),
+                        "ts": str(r["ts"]),
+                        "media_count": int(r["media_count"]),
+                        "is_private": str(r["collection"]).lower() in self.private_collections,
+                        "primary_media_id": int(r["primary_media_id"])
+                        if r["primary_media_id"] is not None
+                        else None,
+                        "primary_mime_type": str(r["primary_mime_type"])
+                        if r["primary_mime_type"] is not None
+                        else None,
+                        "primary_rel_path": str(r["primary_rel_path"])
+                        if r["primary_rel_path"] is not None
+                        else None,
+                    }
+        return out
+
+    def list_all_minimal(self) -> list[dict[str, Any]]:
+        """Return minimal metadata for all asset entries ordered chronologically."""
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT uid, collection, title, description, kind, ts FROM asset_entry ORDER BY ts ASC, id ASC"
+            ).fetchall()
+        return [
+            {
+                "uid": str(r["uid"]),
+                "collection": str(r["collection"]),
+                "title": str(r["title"]),
+                "description": str(r["description"]),
+                "kind": str(r["kind"]),
+                "ts": str(r["ts"]),
+            }
+            for r in rows
+        ]
+
+    def tag_counts(self) -> dict[str, int]:
+        """Return tag usage counts across asset_tag."""
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
+            ).fetchall()
+        return {str(r["tag"]): int(r["cnt"]) for r in rows}
+
+    def rename_tag(self, old_tag: str, new_tag: str) -> int:
+        """Rewrite asset_tag rows from old_tag to new_tag avoiding PK conflicts."""
+        old = normalize_tag(old_tag)
+        new = normalize_tag(new_tag)
+        if not old or not new:
+            raise ValueError("old_tag and new_tag must not be empty")
+        if old == new:
+            return 0
+        with self._connect() as con:
+            affected = int(
+                con.execute("SELECT COUNT(*) FROM asset_tag WHERE tag = ?", (old,)).fetchone()[0]
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO asset_tag (entry_id, tag) SELECT entry_id, ? FROM asset_tag WHERE tag = ?",
+                (new, old),
+            )
+            con.execute("DELETE FROM asset_tag WHERE tag = ?", (old,))
+        return affected
 
     def create_signed_token(
         self,
