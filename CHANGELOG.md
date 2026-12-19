@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - Unreleased
+
+### Added
+- **Multi-user isolation primitives (`src/agent_vault_mcp/multiuser.py`):**
+  - Added `VISIBILITIES` (`private`, `shared`, `public`), `GRANT_PERMISSIONS` (`read`, `write`), `RESOURCE_TYPES` (`memory`, `asset`), `DEFAULT_OWNER_ID = "legacy"`, `can_read` / `can_write` access checks, and async/thread-safe active `AuthContext` binding via `contextvars.ContextVar`.
+- **Dual-backend multi-user schema & idempotent migrations (`memory_store.py`, `asset_store.py`, `pg_memory_store.py`, `pg_asset_store.py`):**
+  - Added `owner_id` (default `'legacy'`), `visibility` (default `'private'`), indexes, and UID-keyed `resource_grant` table across SQLite and PostgreSQL.
+  - Migrated `memory` `sha256` uniqueness from global `UNIQUE(sha256)` to composite `UNIQUE(owner_id, sha256)` — rebuilding legacy SQLite `memory` tables safely with `PRAGMA foreign_keys=OFF` (preserving IDs, FTS, `memory_vec`, and `memory_link`) and dropping legacy single-column unique constraints dynamically via `pg_constraint` on PostgreSQL.
+  - Enforced strict caller visibility scoping across `index`, `digest`, `search`, `get`, `around`, `related`, `supersede`, `list_entries`, `asset_search`, `asset_get`, `get_summaries_by_uids`, `get_memory_links_for_asset`, and `create_signed_token`, while keeping legacy/admin tokens unrestricted.
+  - Added `grant_access`, `revoke_access`, and `list_grants` methods on all four stores.
+  - Inherited `resource_grant` rows across `memory_supersede` chains and scoped semantic dedup and graph weaving per owner.
+- **Active principal wiring & grant MCP tools (`src/agent_vault_mcp/server.py`, `src/agent_vault_mcp/auth.py`):**
+  - Bound active `AuthContext` in both `BearerAuthMiddleware` and MCP `_ScopeEnforcementMiddleware` for safe per-request isolation over stateful Streamable HTTP sessions.
+  - Added optional `visibility` parameter to `memory_append`, `memory_supersede`, `asset_register`, and `asset_upload`, automatically recording `owner_id` from the authenticated caller (or `'legacy'`).
+  - Added owner/admin-only MCP tools: `resource_grant`, `resource_revoke`, and `resource_grants`.
+- **Agnostic stdlib-only remote CLI (`src/agent_vault_mcp/remote_cli.py`, wired into `src/agent_vault_mcp/cli.py`):**
+  - Added `agent-vault remote` supporting `--profile` (`~/.config/agent-vault/profiles.json` or `AGENT_VAULT_PROFILES_FILE`), `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` overrides, and subcommands `profile set|list|use`, `health`, `pair`, `tags`, `memory index|digest|search|get|append|supersede`, and `asset list|search|get|upload`.
+
+### Changed
+- Bumped package version to `0.6.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
+- Updated `agent-vault migrate-sqlite-to-pg` and `backfill-asset-origins` to preserve `owner_id` and `visibility`.
+
 ## [0.5.0] - Unreleased
 
 ### Added

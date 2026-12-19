@@ -19,6 +19,7 @@ from .config import Settings
 from .memory_store import MemoryStore
 from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
+from .remote_cli import register_remote_parser
 from .server import _create_origin_memory, build_app, build_auth_store, build_stores
 
 
@@ -102,7 +103,7 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
         con.row_factory = sqlite3.Row
         mem_cols = {row["name"] for row in con.execute("PRAGMA table_info(memory)").fetchall()}
         select_cols = ["uid", "ts", "scope", "title", "body", "sha256", "idempotency_key", "src", "created_at"]
-        for opt_col in ("status", "supersedes_uid", "superseded_by_uid"):
+        for opt_col in ("status", "supersedes_uid", "superseded_by_uid", "owner_id", "visibility"):
             if opt_col in mem_cols:
                 select_cols.append(opt_col)
         cols_sql = ", ".join(select_cols)
@@ -228,7 +229,13 @@ def _cmd_backfill_asset_origins(args: argparse.Namespace) -> int:
 
     created = 0
     for entry in orphans:
-        mem = _create_origin_memory(memory, entry, entry.get("description", ""))
+        mem = _create_origin_memory(
+            memory,
+            entry,
+            entry.get("description", ""),
+            owner_id=str(entry.get("owner_id") or "legacy"),
+            visibility=str(entry.get("visibility") or "private"),
+        )
         if mem.get("created", True):
             created += 1
 
@@ -526,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_verify = sub.add_parser("verify", help="Verify database integrity, vector stats, and asset SHA-256 hashes")
     p_verify.set_defaults(func=_cmd_verify)
+
+    register_remote_parser(sub)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

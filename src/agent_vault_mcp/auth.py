@@ -28,6 +28,7 @@ TOOL_REQUIRED_SCOPES: dict[str, str] = {
     "asset_search": "read",
     "asset_get": "read",
     "asset_signed_url": "read",
+    "resource_grants": "read",
     # Write MCP tools
     "memory_append": "write",
     "memory_supersede": "write",
@@ -35,6 +36,8 @@ TOOL_REQUIRED_SCOPES: dict[str, str] = {
     "memory_unlink_asset": "write",
     "asset_register": "write",
     "asset_upload": "write",
+    "resource_grant": "write",
+    "resource_revoke": "write",
 }
 
 ENDPOINT_REQUIRED_SCOPES: dict[tuple[str, str], str] = {

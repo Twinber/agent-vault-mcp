@@ -51,6 +51,8 @@ class FakeMemoryStore:
         dedup_threshold: float | None = None,
         on_duplicate: str = "warn",
         tags: list[str] | None = None,
+        owner_id: str = "legacy",
+        visibility: str = "private",
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -107,6 +109,9 @@ class FakeMemoryStore:
         detach_asset_uids: list[str] | None = None,
         replace_assets: bool = False,
         src: str = "mcp",
+        visibility: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -153,6 +158,8 @@ class FakeMemoryStore:
         exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -177,7 +184,14 @@ class FakeMemoryStore:
         ]
         return {"total": len(rows), "entries": rows[offset : offset + limit], "scopes": {}}
 
-    def digest(self, budget: int = 400, exclude_private: bool = False) -> dict[str, Any]:
+    def digest(
+        self,
+        budget: int = 400,
+        exclude_private: bool = False,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         self.calls.append(("digest", {"budget": budget, "exclude_private": exclude_private}))
         return {"count": 0, "digest": []}
 
@@ -190,6 +204,8 @@ class FakeMemoryStore:
         exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -207,7 +223,13 @@ class FakeMemoryStore:
         )
         return {"query": query, "mode": mode, "count": 0, "results": []}
 
-    def get(self, uid: str) -> dict[str, Any]:
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         if uid not in self.entries:
             raise KeyError(f"Unknown memory uid: {uid}")
         e = dict(self.entries[uid])
@@ -218,7 +240,15 @@ class FakeMemoryStore:
         ]
         return e
 
-    def around(self, uid: str, window: int = 2, include_superseded: bool = False) -> dict[str, Any]:
+    def around(
+        self,
+        uid: str,
+        window: int = 2,
+        include_superseded: bool = False,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         self.calls.append(("around", {"uid": uid, "window": window, "include_superseded": include_superseded}))
         return {"uid": uid, "entries": [self.entries[uid]] if uid in self.entries else []}
 
@@ -229,6 +259,8 @@ class FakeMemoryStore:
         min_similarity: float = 0.35,
         exclude_private: bool = False,
         include_superseded: bool = False,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -244,7 +276,15 @@ class FakeMemoryStore:
         )
         return {"uid": uid, "count": 0, "results": []}
 
-    def link_asset(self, memory_uid: str, asset_uid: str, role: str = "attachment") -> dict[str, Any]:
+    def link_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        role: str = "attachment",
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         self.calls.append(("link_asset", {"memory_uid": memory_uid, "asset_uid": asset_uid, "role": role}))
         if memory_uid not in self.entries:
             raise KeyError(f"Unknown memory uid: {memory_uid}")
@@ -261,13 +301,26 @@ class FakeMemoryStore:
         self.links.append(rec)
         return {"linked": True, "memory_uid": memory_uid, "asset_uid": asset_uid, "role": role}
 
-    def unlink_asset(self, memory_uid: str, asset_uid: str) -> dict[str, Any]:
+    def unlink_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         self.calls.append(("unlink_asset", {"memory_uid": memory_uid, "asset_uid": asset_uid}))
         before = len(self.links)
         self.links = [lk for lk in self.links if not (lk["memory_uid"] == memory_uid and lk["asset_uid"] == asset_uid)]
         return {"removed": before - len(self.links), "memory_uid": memory_uid, "asset_uid": asset_uid}
 
-    def get_memory_links_for_asset(self, asset_uid: str) -> list[dict[str, Any]]:
+    def get_memory_links_for_asset(
+        self,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for lk in self.links:
             if lk["asset_uid"] == asset_uid and lk["memory_uid"] in self.entries:
@@ -355,6 +408,8 @@ class FakeAssetStore:
         tags: list[str] | None = None,
         ts: str | None = None,
         kind: str | None = None,
+        owner_id: str = "legacy",
+        visibility: str = "private",
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -397,6 +452,8 @@ class FakeAssetStore:
             "uid": uid,
             "collection": collection,
             "kind": resolved_kind,
+            "owner_id": owner_id,
+            "visibility": visibility,
             "title": title,
             "ts": entry["ts"],
             "media_count": len(media_items),
@@ -410,6 +467,8 @@ class FakeAssetStore:
         kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             ("list_entries", {"collection": collection, "tag": tag, "kind": kind, "limit": limit, "offset": offset})
@@ -438,18 +497,32 @@ class FakeAssetStore:
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
+        principal_id: str | None = None,
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             ("search", {"query": query, "collection": collection, "kind": kind, "tag": tag, "limit": limit})
         )
         return {"query": query, "count": 0, "results": []}
 
-    def get(self, uid: str) -> dict[str, Any]:
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         if uid not in self.entries:
             raise KeyError(f"Unknown asset uid: {uid}")
         return dict(self.entries[uid])
 
-    def get_summaries_by_uids(self, uids: list[str]) -> dict[str, dict[str, Any]]:
+    def get_summaries_by_uids(
+        self,
+        uids: list[str],
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for uid in uids:
             if uid in self.entries:
@@ -498,7 +571,15 @@ class FakeAssetStore:
                 updated += 1
         return updated
 
-    def create_signed_token(self, media_id: int, public_only: bool = False, ttl: int | None = None) -> dict[str, Any]:
+    def create_signed_token(
+        self,
+        media_id: int,
+        public_only: bool = False,
+        ttl: int | None = None,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         return {"token": f"tok-{media_id}", "media_id": media_id, "expires_at": int(time.time()) + (ttl or 300)}
 
     def verify_signed_token(self, token: str) -> tuple[Path, str]:
@@ -700,7 +781,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             )
             tools = _parse_sse_or_json(list_resp)["result"]["tools"]
             by_name = {t["name"]: t for t in tools}
-            assert len(by_name) == 17
+            assert len(by_name) == 20
             append_scope = by_name["memory_append"]["inputSchema"]["properties"]["scope"]
             assert append_scope["enum"] == ["asset", "decision", "note"]
             supersede_scope = by_name["memory_supersede"]["inputSchema"]["properties"]["scope"]
