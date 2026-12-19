@@ -201,7 +201,7 @@ jobs:
             -e GIT_CONFIG_VALUE_0=/repo \
             -v "${{ github.workspace }}:/repo" \
             -w /repo \
-            zricethezrd/gitleaks:latest \
+            ghcr.io/gitleaks/gitleaks:latest \
             detect --source . --redact --no-banner --exit-code 1
 
       - name: Check agnosticism and forbidden tracked files
