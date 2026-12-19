@@ -52,7 +52,7 @@ from .taxonomy import is_active_download
 logger = logging.getLogger(__name__)
 
 _PUBLIC_EXACT_PATHS = frozenset(
-    {"/healthz", "/auth/pair", "/login", "/logout", "/device", "/devices", "/devices/revoke"}
+    {"/healthz", "/auth/pair", "/login", "/logout", "/device", "/devices", "/devices/token", "/devices/revoke"}
 )
 _PUBLIC_PREFIXES = ("/assets/signed/", "/.well-known/", "/oauth/")
 
@@ -1347,7 +1347,8 @@ def build_app(settings: Settings) -> Starlette:
                 status_code=302,
                 headers=_no_store,
             )
-        target_principal = None if sess.get("role") == "admin" else str(sess["principal_id"])
+        is_admin = sess.get("role") == "admin"
+        target_principal = None if is_admin else str(sess["principal_id"])
         tokens = auth_store.list_tokens(principal_slug_or_id=target_principal, include_revoked=False)
         refresh = auth_store.list_refresh_tokens(principal_slug_or_id=target_principal, include_revoked=False)
         return HTMLResponse(
@@ -1356,8 +1357,95 @@ def build_app(settings: Settings) -> Starlette:
                 csrf=str(sess["csrf"]),
                 tokens=tokens,
                 refresh_tokens=refresh,
+                is_admin=is_admin,
                 message=request.query_params.get("msg", ""),
             ),
+            headers=_no_store,
+        )
+
+    async def devices_token_post(request: Request) -> Any:
+        sess = _read_session(request)
+        if sess is None:
+            return HTMLResponse(
+                render_status_page("Session Expired", "Please sign in again.", is_error=True),
+                status_code=401,
+                headers=_no_store,
+            )
+        form = await _parse_request_params(request)
+        csrf = str(form.get("csrf") or "")
+        if not csrf or not hmac.compare_digest(csrf, str(sess.get("csrf") or "")):
+            return HTMLResponse(
+                render_status_page("Forbidden", "Invalid CSRF token.", is_error=True),
+                status_code=403,
+                headers=_no_store,
+            )
+        is_admin = sess.get("role") == "admin"
+        target_principal = None if is_admin else str(sess["principal_id"])
+        label = str(form.get("label") or "").strip()
+        raw_scopes = str(form.get("scopes") or "read write")
+        raw_days = str(form.get("expires_days") or "").strip()
+
+        def _render_err(msg: str) -> HTMLResponse:
+            tokens = auth_store.list_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+            refresh = auth_store.list_refresh_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+            return HTMLResponse(
+                render_devices_page(
+                    principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                    csrf=str(sess["csrf"]),
+                    tokens=tokens,
+                    refresh_tokens=refresh,
+                    is_admin=is_admin,
+                    error=msg,
+                ),
+                status_code=400,
+                headers=_no_store,
+            )
+
+        if not label or len(label) > 100:
+            return _render_err("Please enter a token label (1–100 characters).")
+
+        scope_parts = [p for p in raw_scopes.replace(",", " ").split() if p]
+        try:
+            scopes_set = normalize_scopes(scope_parts or ["read", "write"])
+        except ValueError as exc:
+            return _render_err(str(exc))
+
+        if not is_admin and "admin" in scopes_set:
+            return HTMLResponse(
+                render_status_page("Forbidden", "Only admins can create admin-scoped tokens.", is_error=True),
+                status_code=403,
+                headers=_no_store,
+            )
+
+        ttl_seconds: int | None = None
+        if raw_days:
+            try:
+                days = int(raw_days)
+            except ValueError:
+                return _render_err("Invalid expiration value.")
+            if days < 1 or days > 3650:
+                return _render_err("Expiration must be between 1 and 3650 days.")
+            ttl_seconds = days * 86400
+
+        created = auth_store.create_token(
+            str(sess["principal_id"]),
+            label,
+            scopes=sorted(scopes_set),
+            ttl_seconds=ttl_seconds,
+        )
+        tokens = auth_store.list_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+        refresh = auth_store.list_refresh_tokens(principal_slug_or_id=target_principal, include_revoked=False)
+        return HTMLResponse(
+            render_devices_page(
+                principal_label=f"{sess['display_name']} ({sess['principal_slug']})",
+                csrf=str(sess["csrf"]),
+                tokens=tokens,
+                refresh_tokens=refresh,
+                is_admin=is_admin,
+                created_token=created,
+                message=f"Token '{created['label']}' created.",
+            ),
+            status_code=200,
             headers=_no_store,
         )
 
@@ -1415,6 +1503,7 @@ def build_app(settings: Settings) -> Starlette:
                 Route("/device", device_get, methods=["GET"]),
                 Route("/device", device_post, methods=["POST"]),
                 Route("/devices", devices_get, methods=["GET"]),
+                Route("/devices/token", devices_token_post, methods=["POST"]),
                 Route("/devices/revoke", devices_revoke_post, methods=["POST"]),
             ]
         )

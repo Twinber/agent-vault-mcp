@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added Authorization Code + mandatory PKCE (`S256`) flow (`/oauth/authorize` + `/oauth/token`), rotating refresh tokens (`avmr_`) with replay-family revocation, and RFC 7009 token revocation (`POST /oauth/revoke`).
   - Added OAuth 2.0 Device Authorization Grant (`POST /oauth/device/code` + `/device`) for headless CLI, mobile, and remote agents.
   - Added Google OIDC sign-in (`/oauth/google/start`, `/oauth/google/callback`) using stdlib HTTP with fail-closed `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS` / `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, admin role promotion via `AGENT_VAULT_GOOGLE_ADMIN_EMAILS`, and optional principal auto-provisioning.
-  - Added local `scrypt` password sign-in (`/login`, `/logout`) and CSRF-protected self-service `/devices` console to inspect and revoke access tokens and refresh sessions without SSH.
+  - Added local `scrypt` password sign-in (`/login`, `/logout`) and CSRF-protected self-service `/devices` console to create one-time API tokens (`POST /devices/token`, with server-side admin-scope enforcement), inspect sessions, and revoke access tokens and refresh sessions without SSH.
   - Extended dual-backend `AuthStore` / `PostgresAuthStore` with idempotent migrations (`email`, `external_provider`, `external_subject`, `password_hash` on `principals`, plus `oauth_clients`, `oauth_codes`, `oauth_refresh_tokens`, and `oauth_device_codes`).
   - Added `tests/test_v05_oauth_oidc.py` verifying OAuth 2.1, Google OIDC, Device Flow, CSRF, open-redirect protection, and zero-data-loss preservation of pre-existing memories/assets/links across token issuance on both SQLite and PostgreSQL.
 

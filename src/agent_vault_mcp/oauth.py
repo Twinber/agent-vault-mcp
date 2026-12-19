@@ -324,7 +324,7 @@ h1 { margin: 0 0 8px; font-size: 1.25rem; }
 p { margin: 0 0 16px; color: var(--muted); font-size: 0.94rem; line-height: 1.45; }
 .brand { font-weight: 700; font-size: 0.85rem; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); margin-bottom: 10px; }
 label { display: block; font-size: 0.85rem; font-weight: 600; margin: 12px 0 6px; }
-input[type=text], input[type=password] {
+input[type=text], input[type=password], select {
   width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
   background: transparent; color: var(--fg); font-size: 0.95rem;
 }
@@ -467,6 +467,9 @@ def render_devices_page(
     csrf: str,
     tokens: list[dict[str, Any]],
     refresh_tokens: list[dict[str, Any]],
+    is_admin: bool = False,
+    created_token: dict[str, Any] | None = None,
+    error: str = "",
     message: str = "",
 ) -> str:
     parts = [
@@ -476,10 +479,56 @@ def render_devices_page(
         f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
         "<button class='btn secondary inline' type='submit'>Sign out</button></form></div>"
     ]
+    if error:
+        parts.append(f"<div class='alert'>{_esc(error)}</div>")
     if message:
         parts.append(f"<div class='alert ok'>{_esc(message)}</div>")
+    if created_token:
+        tok_plain = str(created_token.get("token") or "")
+        tok_label = str(created_token.get("label") or "")
+        tok_scopes = "".join(f"<span class='pill'>{_esc(s)}</span>" for s in created_token.get("scopes", []))
+        parts.append(
+            "<div class='alert ok'>"
+            f"<div><strong>API Token created:</strong> {_esc(tok_label)} {tok_scopes}</div>"
+            "<div style='margin:8px 0'><code id='new-api-token' style='word-break:break-all'>"
+            f"{_esc(tok_plain)}</code></div>"
+            f"<input type='text' readonly value='{_esc(tok_plain)}' onclick='this.select()' aria-label='New API token'>"
+            "<div class='meta' style='margin-top:6px'>Copy this token now — it will not be shown again.</div>"
+            "</div>"
+        )
 
-    parts.append("<h2>Access Tokens</h2>")
+    admin_opt = (
+        "<option value='read write admin'>Admin (Read, Write &amp; Admin)</option>"
+        if is_admin
+        else ""
+    )
+    parts.append(
+        "<h2 style='margin-top:18px'>Create API Token</h2>"
+        "<p class='meta'>For CLI tools, IDE addons, or automation clients that accept a Bearer token instead of OAuth.</p>"
+        "<form method='post' action='/devices/token'>"
+        f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+        "<label for='tok-label'>Device / client label</label>"
+        "<input id='tok-label' name='label' type='text' maxlength='100' placeholder='e.g. Laptop CLI, IDE Addon, Automation' required>"
+        "<div class='row'>"
+        "<div style='flex:1'><label for='tok-scopes'>Scopes</label>"
+        "<select id='tok-scopes' name='scopes'>"
+        "<option value='read write' selected>Read &amp; Write</option>"
+        "<option value='read'>Read only</option>"
+        f"{admin_opt}"
+        "</select></div>"
+        "<div style='flex:1'><label for='tok-expires'>Expiration</label>"
+        "<select id='tok-expires' name='expires_days'>"
+        "<option value=''>Never expires</option>"
+        "<option value='30'>30 days</option>"
+        "<option value='90'>90 days</option>"
+        "<option value='365'>1 year</option>"
+        "</select></div>"
+        "</div>"
+        "<button class='btn' type='submit'>Create token</button>"
+        "</form>"
+    )
+
+    parts.append("<h2 style='margin-top:24px'>Access Tokens</h2>")
     if not tokens:
         parts.append("<p class='meta'>No active access tokens.</p>")
     else:

@@ -168,7 +168,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 - **Human identity providers for interactive consent & `/devices` management UI:**
   - **Google OIDC** (`AGENT_VAULT_GOOGLE_CLIENT_ID`, `AGENT_VAULT_GOOGLE_CLIENT_SECRET`, fail-closed `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS` / `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, optional `AGENT_VAULT_GOOGLE_AUTO_PROVISION`).
   - **Self-hosted local login** (`AGENT_VAULT_ADMIN_PASSWORD` / `scrypt`-hashed principal passwords via `agent-vault principal set-password`) for offline or air-gapped deployments.
-- **Browser-based device console (`/devices`):** inspect active tokens & refresh sessions and revoke devices with one click (CSRF-protected, no SSH required).
+- **Browser-based device console (`/devices`):** create one-time API tokens (`POST /devices/token`, CSRF-protected, server-side admin-scope check), inspect active tokens & refresh sessions, and revoke devices with one click (no SSH required).
 - CLI token lifecycle commands (`agent-vault principal create|list|set-password`, `agent-vault token create|list|revoke|pair`).
 - Hash-only storage (never persist plaintext tokens, pairing codes, auth codes, or refresh tokens after issuance).
 - Optional static admin token (`AGENT_VAULT_TOKEN`; leave unset to enforce OAuth 2.1 and device tokens only).

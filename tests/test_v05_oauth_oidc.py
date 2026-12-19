@@ -545,12 +545,65 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                         a_got = _mcp_call(client, tok, "asset_get", {"uid": a1["uid"]})
                         assert a_got["memories"] and a_got["memories"][0]["uid"] == m1_v2["uid"]
 
-                    # 9. /devices console + CSRF check + /oauth/revoke
+                    # 9. /devices console + self-service token creation + CSRF + escalation guard + /oauth/revoke
                     r_devices = g_client.get("/devices")
                     assert r_devices.status_code == 200
                     assert "Remote CLI" in r_devices.text
+                    assert "Create API Token" in r_devices.text
+                    dev_list_csrf = _extract_csrf(r_devices.text)
                     bad_csrf = g_client.post("/devices/revoke", data={"csrf": "bad", "kind": "access", "id": "x"})
                     assert bad_csrf.status_code == 403
+                    bad_tok_csrf = g_client.post(
+                        "/devices/token",
+                        data={"csrf": "bad", "label": "Blocked", "scopes": "read write"},
+                    )
+                    assert bad_tok_csrf.status_code == 403
+
+                    r_created = g_client.post(
+                        "/devices/token",
+                        data={
+                            "csrf": dev_list_csrf,
+                            "label": "IDE Addon",
+                            "scopes": "read write",
+                            "expires_days": "30",
+                        },
+                    )
+                    assert r_created.status_code == 200
+                    assert "no-store" in r_created.headers.get("cache-control", "")
+                    m_tok = re.search(r"id='new-api-token'[^>]*>(avm_[^<]+)</code>", r_created.text)
+                    assert m_tok, f"Issued token not found in HTML: {r_created.text[:600]}"
+                    issued_tok = m_tok.group(1)
+                    idx_issued = _mcp_call(client, issued_tok, "memory_index", {"include_superseded": True})
+                    assert idx_issued["total"] == 2
+
+                    # Non-admin session cannot mint admin-scoped tokens, but can mint read/write tokens.
+                    member_p = auth_seed.create_principal("member-ui", display_name="Member UI", role="agent")
+                    auth_seed.set_principal_password(member_p["slug"], hash_password("member-pass-1234"))
+                    with httpx.Client(base_url=base, timeout=15.0, follow_redirects=False) as m_client:
+                        m_login = m_client.post(
+                            "/login",
+                            data={"username": "member-ui", "password": "member-pass-1234", "next": "/devices"},
+                        )
+                        assert m_login.status_code == 302
+                        m_page = m_client.get("/devices")
+                        assert m_page.status_code == 200
+                        m_csrf = _extract_csrf(m_page.text)
+                        m_esc = m_client.post(
+                            "/devices/token",
+                            data={"csrf": m_csrf, "label": "Try Admin", "scopes": "read write admin"},
+                        )
+                        assert m_esc.status_code == 403
+                        m_ok = m_client.post(
+                            "/devices/token",
+                            data={"csrf": m_csrf, "label": "Member CLI", "scopes": "read write"},
+                        )
+                        assert m_ok.status_code == 200
+                        m_tok_match = re.search(r"id='new-api-token'[^>]*>(avm_[^<]+)</code>", m_ok.text)
+                        assert m_tok_match
+                        m_tok = m_tok_match.group(1)
+                        # Verify non-admin token authenticates cleanly against /mcp (works in both v0.5 & v0.6 isolation).
+                        m_idx = _mcp_call(client, m_tok, "memory_index", {})
+                        assert "total" in m_idx
 
                     rev = client.post("/oauth/revoke", data={"token": device_access})
                     assert rev.status_code == 200
