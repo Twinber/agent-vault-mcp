@@ -281,7 +281,6 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             host="127.0.0.1",
             port=port,
             database_url=db_url,
-            allow_legacy_token=True,
             oauth_enabled=True,
             oauth_access_ttl=3600,
             oauth_refresh_ttl=86400,

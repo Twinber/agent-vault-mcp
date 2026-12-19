@@ -21,7 +21,7 @@ from starlette.routing import Mount, Route
 
 from . import __version__
 from .asset_store import AssetStore
-from .auth import AuthContext, legacy_auth_context, normalize_scopes, required_scope_for_tool
+from .auth import AuthContext, normalize_scopes, required_scope_for_tool, static_token_auth_context
 from .auth_store import AuthStore, PostgresAuthStore
 from .config import Settings
 from .embeddings import build_embedding_provider
@@ -65,17 +65,14 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         app: Any,
         token: str,
         auth_store: Any | None = None,
-        allow_legacy_token: bool = True,
         public_url: str = "",
         oauth_enabled: bool = True,
     ) -> None:
         super().__init__(app)
         self._token = token
         self._auth_store = auth_store
-        self._allow_legacy_token = allow_legacy_token
         self._public_url = public_url.rstrip("/")
         self._oauth_enabled = oauth_enabled
-        self._legacy_warning_logged = False
 
     def _www_auth_header(self) -> str:
         if self._oauth_enabled and self._public_url:
@@ -107,20 +104,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         if self._auth_store is not None:
             auth_ctx = self._auth_store.authenticate_token(provided)
 
-        if (
-            auth_ctx is None
-            and self._allow_legacy_token
-            and self._token
-            and hmac.compare_digest(provided, self._token)
-        ):
-            if not self._legacy_warning_logged:
-                self._legacy_warning_logged = True
-                logger.warning(
-                    "Authenticated with legacy static AGENT_VAULT_TOKEN fallback. "
-                    "Migrate clients to device-scoped tokens ('agent-vault token create') "
-                    "or OAuth 2.1 sign-in and set AGENT_VAULT_ALLOW_LEGACY_TOKEN=false once complete."
-                )
-            auth_ctx = legacy_auth_context()
+        if auth_ctx is None and self._token and hmac.compare_digest(provided, self._token):
+            auth_ctx = static_token_auth_context()
 
         if auth_ctx is None:
             return JSONResponse(
@@ -710,7 +695,7 @@ def build_app(settings: Settings) -> Starlette:
             "scope_policy": settings.scope_policy,
             "tag_policy": settings.tag_policy,
             "allowed_scopes": sorted(settings.allowed_scopes),
-            "legacy_token_fallback": settings.allow_legacy_token,
+            "static_token_enabled": bool(settings.token),
             "oauth_enabled": settings.oauth_enabled,
             "google_oidc_enabled": settings.google_oidc_configured,
         }
@@ -1447,7 +1432,6 @@ def build_app(settings: Settings) -> Starlette:
         BearerAuthMiddleware,
         token=settings.token,
         auth_store=auth_store,
-        allow_legacy_token=settings.allow_legacy_token,
         public_url=settings.public_url,
         oauth_enabled=settings.oauth_enabled,
     )

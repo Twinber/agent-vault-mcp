@@ -171,7 +171,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 - **Browser-based device console (`/devices`):** inspect active tokens & refresh sessions and revoke devices with one click (CSRF-protected, no SSH required).
 - CLI token lifecycle commands (`agent-vault principal create|list|set-password`, `agent-vault token create|list|revoke|pair`).
 - Hash-only storage (never persist plaintext tokens, pairing codes, auth codes, or refresh tokens after issuance).
-- Preserve optional fallback to legacy `AGENT_VAULT_TOKEN` during transition (`AGENT_VAULT_ALLOW_LEGACY_TOKEN=true` by default, explicitly flagged in logs).
+- Optional static admin token (`AGENT_VAULT_TOKEN`; leave unset to enforce OAuth 2.1 and device tokens only).
 - Scope enforcement (`read`, `write`, `admin`) across MCP tools and HTTP endpoints.
 
 ---
@@ -184,7 +184,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 - Change hash uniqueness constraints to `(owner_id, sha256)`.
 - Apply strict query scoping (and evaluate PostgreSQL Row-Level Security where beneficial).
 - Ship an **agnostic remote CLI** (e.g. `agent-vault remote ...` or `vault-remote`) supporting profile/env selection (`--profile`, `AGENT_VAULT_URL`, `AGENT_VAULT_TOKEN`) and RFC 8628 browser sign-in (`agent-vault remote login`) so multi-agent setups need zero custom wrapper scripts.
-- Safe ownership migration CLI (`agent-vault migrate-owner --to <principal-slug> [--from legacy] [--dry-run]`) transferring `'legacy'` rows to a principal without losing embeddings, links, tags, or hashes.
+- Safe ownership transfer CLI (`agent-vault transfer-owner --to <principal-slug> [--from default] [--dry-run]`) transferring `'default'` rows to a principal without losing embeddings, links, tags, or hashes.
 - Update the Antigravity addon to reflect active principal / shared visibility indicators.
 
 ---

@@ -45,8 +45,7 @@ class Settings:
     max_upload_bytes: int = 50 * 1024 * 1024
     max_mcp_upload_bytes: int = 10 * 1024 * 1024
 
-    # Device-scoped auth, OAuth 2.1 & Google OIDC (v0.5.0)
-    allow_legacy_token: bool = True
+    # Auth, OAuth 2.1 & Google OIDC (v0.5.0)
     oauth_enabled: bool = True
     oauth_access_ttl: int = 3600
     oauth_refresh_ttl: int = 30 * 24 * 3600
@@ -64,11 +63,14 @@ class Settings:
     google_userinfo_endpoint: str = "https://openidconnect.googleapis.com/v1/userinfo"
 
     def __post_init__(self) -> None:
-        if not self.token:
-            raise ValueError("AGENT_VAULT_TOKEN must not be empty")
         if not self.signing_secret:
+            anchor = self.token or self.google_client_secret or self.admin_password
+            if not anchor:
+                raise ValueError(
+                    "Set AGENT_VAULT_SIGNING_SECRET, AGENT_VAULT_TOKEN, Google OIDC, or AGENT_VAULT_ADMIN_PASSWORD"
+                )
             derived = hmac.new(
-                self.token.encode("utf-8"),
+                anchor.encode("utf-8"),
                 b"agent-vault-signing-key-v1",
                 hashlib.sha256,
             ).hexdigest()
@@ -138,17 +140,22 @@ class Settings:
     def from_env(cls, *, require_token: bool = True) -> Settings:
         """Load configuration from AGENT_VAULT_* environment variables."""
         token = os.environ.get("AGENT_VAULT_TOKEN", "").strip()
-        if not token:
-            if require_token:
-                raise RuntimeError("AGENT_VAULT_TOKEN environment variable is required")
-            token = "local-cli-placeholder"
+        signing_secret = os.environ.get("AGENT_VAULT_SIGNING_SECRET", "").strip()
+        admin_password = os.environ.get("AGENT_VAULT_ADMIN_PASSWORD", "")
+        google_client_id = os.environ.get("AGENT_VAULT_GOOGLE_CLIENT_ID", "").strip()
+        google_client_secret = os.environ.get("AGENT_VAULT_GOOGLE_CLIENT_SECRET", "").strip()
+        if require_token and not token and not (google_client_id and google_client_secret) and not admin_password:
+            raise RuntimeError(
+                "Configure AGENT_VAULT_TOKEN, Google OIDC credentials, or AGENT_VAULT_ADMIN_PASSWORD"
+            )
+        if not require_token and not token and not signing_secret:
+            signing_secret = "local-cli-placeholder"
 
         data_dir = Path(os.environ.get("AGENT_VAULT_DATA_DIR", "./data"))
         public_url = os.environ.get("AGENT_VAULT_PUBLIC_URL", "http://127.0.0.1:8765").strip()
         hosts_raw = os.environ.get("AGENT_VAULT_ALLOWED_HOSTS", "127.0.0.1:*,localhost:*")
         allowed_hosts = [h.strip() for h in hosts_raw.split(",") if h.strip()]
 
-        signing_secret = os.environ.get("AGENT_VAULT_SIGNING_SECRET", "").strip()
         signed_url_ttl = int(os.environ.get("AGENT_VAULT_SIGNED_URL_TTL", "300"))
         private_raw = os.environ.get("AGENT_VAULT_PRIVATE_COLLECTIONS", "private")
         private_collections = {c.strip().lower() for c in private_raw.split(",") if c.strip()}
@@ -206,17 +213,12 @@ class Settings:
         max_mcp_upload_bytes = int(
             os.environ.get("AGENT_VAULT_MAX_MCP_UPLOAD_BYTES", str(10 * 1024 * 1024))
         )
-        legacy_raw = os.environ.get("AGENT_VAULT_ALLOW_LEGACY_TOKEN", "true").strip().lower()
-        allow_legacy_token = legacy_raw not in ("0", "false", "no", "off")
         oauth_raw = os.environ.get("AGENT_VAULT_OAUTH_ENABLED", "true").strip().lower()
         oauth_enabled = oauth_raw not in ("0", "false", "no", "off")
         oauth_access_ttl = int(os.environ.get("AGENT_VAULT_OAUTH_ACCESS_TTL", "3600"))
         oauth_refresh_ttl = int(os.environ.get("AGENT_VAULT_OAUTH_REFRESH_TTL", str(30 * 24 * 3600)))
         oauth_device_ttl = int(os.environ.get("AGENT_VAULT_OAUTH_DEVICE_TTL", "600"))
         admin_username = os.environ.get("AGENT_VAULT_ADMIN_USERNAME", "admin").strip().lower() or "admin"
-        admin_password = os.environ.get("AGENT_VAULT_ADMIN_PASSWORD", "")
-        google_client_id = os.environ.get("AGENT_VAULT_GOOGLE_CLIENT_ID", "").strip()
-        google_client_secret = os.environ.get("AGENT_VAULT_GOOGLE_CLIENT_SECRET", "").strip()
         google_emails_raw = os.environ.get("AGENT_VAULT_GOOGLE_ALLOWED_EMAILS", "")
         google_allowed_emails = {e.strip().lower() for e in google_emails_raw.split(",") if e.strip()}
         google_domains_raw = os.environ.get("AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS", "")
@@ -266,7 +268,6 @@ class Settings:
             max_tags=max_tags,
             max_upload_bytes=max_upload_bytes,
             max_mcp_upload_bytes=max_mcp_upload_bytes,
-            allow_legacy_token=allow_legacy_token,
             oauth_enabled=oauth_enabled,
             oauth_access_ttl=oauth_access_ttl,
             oauth_refresh_ttl=oauth_refresh_ttl,

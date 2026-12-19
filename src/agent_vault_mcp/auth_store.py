@@ -531,7 +531,7 @@ class AuthStore:
             token_id=str(row["token_id"]),
             token_label=str(row["token_label"]),
             scopes=scopes,
-            is_legacy=False,
+            is_static_token=False,
         )
 
     def create_pairing_code(
@@ -1500,7 +1500,7 @@ class PostgresAuthStore:
             token_id=str(row["token_id"]),
             token_label=str(row["token_label"]),
             scopes=scopes,
-            is_legacy=False,
+            is_static_token=False,
         )
 
     def create_pairing_code(

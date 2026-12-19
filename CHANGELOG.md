@@ -16,7 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Hash-only persistence (plaintext tokens and pairing codes are returned once on issuance and never stored).
   - Supports principal create/list/disable, token create/list/revoke/expiry/last-used tracking, and atomic single-use pairing code creation and redemption.
 - **Device auth middleware, pairing endpoint & scope enforcement (`src/agent_vault_mcp/server.py`):**
-  - Updated `BearerAuthMiddleware` to accept `Authorization: Bearer <token>` or `X-API-Key: <token>`, verify hashed device tokens first, fall back to static `AGENT_VAULT_TOKEN` when `AGENT_VAULT_ALLOW_LEGACY_TOKEN=true` (default) with a one-time deprecation warning, and attach `AuthContext` to `request.state.auth`.
+  - Updated `BearerAuthMiddleware` to accept `Authorization: Bearer <token>` or `X-API-Key: <token>`, verify hashed device tokens first, accept an optional static admin `AGENT_VAULT_TOKEN` when configured (leave unset to enforce OAuth 2.1 and device tokens only), and attach `AuthContext` to `request.state.auth`.
   - Added MCP `ServerMiddleware` enforcing `read`/`write`/`admin` scopes on `tools/call` requests, plus `write` scope enforcement on `POST /assets/upload`.
   - Added unauthenticated `POST /auth/pair` endpoint for single-use pairing code redemption.
 - **Auth & token CLI commands (`src/agent_vault_mcp/cli.py`):**
@@ -34,8 +34,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `tests/test_v05_oauth_oidc.py` verifying OAuth 2.1, Google OIDC, Device Flow, CSRF, open-redirect protection, and zero-data-loss preservation of pre-existing memories/assets/links across token issuance on both SQLite and PostgreSQL.
 
 ### Changed
-- Added `allow_legacy_token` (`AGENT_VAULT_ALLOW_LEGACY_TOKEN`, default `true`) and `auth_db_path` (`<data_dir>/db/auth.db`) to `Settings`.
-- Extended `/healthz` with `legacy_token_fallback`, `oauth_enabled`, and `google_oidc_enabled`.
+- Made `AGENT_VAULT_TOKEN` optional when Google OIDC, `AGENT_VAULT_ADMIN_PASSWORD`, or `AGENT_VAULT_SIGNING_SECRET` is configured; added `auth_db_path` (`<data_dir>/db/auth.db`) to `Settings`.
+- Extended `/healthz` with `static_token_enabled`, `oauth_enabled`, and `google_oidc_enabled`.
 - Bumped package version to `0.5.0-dev` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`).
 
 ## [0.4.0] - 2026-12-19

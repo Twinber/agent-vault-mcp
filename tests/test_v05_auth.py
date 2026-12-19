@@ -29,7 +29,7 @@ from agent_vault_mcp.auth import (
     generate_pairing_code,
     generate_token,
     hash_token,
-    legacy_auth_context,
+    static_token_auth_context,
     normalize_pairing_code,
     normalize_principal_slug,
     normalize_scopes,
@@ -116,20 +116,20 @@ def _init_mcp_session(client: httpx.Client, token: str) -> dict[str, str]:
 def _start_server(
     tmp_path: Path,
     *,
-    allow_legacy_token: bool = True,
     database_url: str = "",
-    legacy_token: str = "legacy-static-token",
+    static_token: str = "static-admin-token",
+    signing_secret: str = "",
 ) -> tuple[uvicorn.Server, threading.Thread, str, Settings]:
     port = _free_port()
     settings = Settings(
-        token=legacy_token,
+        token=static_token,
+        signing_secret=signing_secret,
         data_dir=tmp_path / "data",
         public_url=f"http://127.0.0.1:{port}",
         allowed_hosts=["127.0.0.1:*", "localhost:*"],
         host="127.0.0.1",
         port=port,
         database_url=database_url,
-        allow_legacy_token=allow_legacy_token,
     )
     app = server_mod.build_app(settings)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
@@ -191,9 +191,9 @@ def test_auth_primitives() -> None:
     assert admin_ctx.has_scope("write") is True
     assert admin_ctx.has_scope("admin") is True
 
-    leg = legacy_auth_context()
-    assert leg.is_legacy is True
-    assert leg.has_scope("admin") is True
+    static_ctx = static_token_auth_context()
+    assert static_ctx.is_static_token is True
+    assert static_ctx.has_scope("admin") is True
 
     assert required_scope_for_tool("memory_search") == "read"
     assert required_scope_for_tool("memory_index") == "read"
@@ -261,7 +261,7 @@ def test_auth_store_hash_only_and_lifecycle(auth_backend: tuple[str, Any, dict[s
     assert ctx.principal_slug == "agent-alpha"
     assert ctx.token_label == "laptop-main"
     assert ctx.scopes == frozenset({"read", "write"})
-    assert ctx.is_legacy is False
+    assert ctx.is_static_token is False
 
     listed_after = store.list_tokens("agent-alpha")
     assert listed_after[0]["last_used_at"] is not None
@@ -357,16 +357,14 @@ def test_auth_store_pairing_code_single_use_and_expiry(
 
 
 # ---------------------------------------------------------------------------
-# End-to-end HTTP / MCP tests (scopes, legacy fallback, /auth/pair)
+# End-to-end HTTP / MCP tests (scopes, static admin token, /auth/pair)
 # ---------------------------------------------------------------------------
 
 
-def test_http_auth_scopes_pairing_and_legacy_fallback(
+def test_http_auth_scopes_pairing_and_static_token(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.WARNING, logger="agent_vault_mcp.server")
-    server, thread, base, settings = _start_server(tmp_path, allow_legacy_token=True)
+    server, thread, base, settings = _start_server(tmp_path)
     try:
         auth = AuthStore(settings.auth_db_path)
         auth.create_principal("agent-a", display_name="Agent A")
@@ -375,10 +373,10 @@ def test_http_auth_scopes_pairing_and_legacy_fallback(
         temp_tok_info = auth.create_token("agent-a", "temp", scopes=["read"])
 
         with httpx.Client(base_url=base, timeout=10.0) as client:
-            # /healthz is unauthenticated and reports legacy fallback status
+            # /healthz is unauthenticated and reports static token status
             hz = client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["legacy_token_fallback"] is True
+            assert hz.json()["static_token_enabled"] is True
 
             # Unauthenticated protected endpoints return 401
             assert client.post("/assets/upload", files={"file": ("a.txt", b"hi", "text/plain")}).status_code == 401
@@ -483,11 +481,11 @@ def test_http_auth_scopes_pairing_and_legacy_fallback(
             # Paired token works for read
             _init_mcp_session(client, paired_token)
 
-            # Legacy fallback works twice, emits deprecation warning ONCE
-            leg_headers = _init_mcp_session(client, settings.token)
+            # Optional static admin token works across MCP calls
+            admin_headers = _init_mcp_session(client, settings.token)
             assert client.post(
                 "/mcp",
-                headers=leg_headers,
+                headers=admin_headers,
                 json={
                     "jsonrpc": "2.0",
                     "id": 6,
@@ -495,14 +493,28 @@ def test_http_auth_scopes_pairing_and_legacy_fallback(
                     "params": {"name": "memory_index", "arguments": {}},
                 },
             ).status_code == 200
-            warnings = [r for r in caplog.records if "AGENT_VAULT_TOKEN" in r.getMessage()]
-            assert len(warnings) == 1
     finally:
         _stop_server(server, thread)
 
 
-def test_http_legacy_token_disabled_blocks_static_token(tmp_path: Path) -> None:
-    server, thread, base, settings = _start_server(tmp_path, allow_legacy_token=False)
+def test_http_without_static_token_requires_device_or_oauth_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Settings.from_env(require_token=True) succeeds with Google OIDC and empty AGENT_VAULT_TOKEN.
+    monkeypatch.delenv("AGENT_VAULT_TOKEN", raising=False)
+    monkeypatch.delenv("AGENT_VAULT_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setenv("AGENT_VAULT_GOOGLE_CLIENT_ID", "test-client-id")
+    monkeypatch.setenv("AGENT_VAULT_GOOGLE_CLIENT_SECRET", "test-client-secret")
+    env_settings = Settings.from_env(require_token=True)
+    assert env_settings.token == ""
+    assert env_settings.google_oidc_configured is True
+
+    server, thread, base, settings = _start_server(
+        tmp_path,
+        static_token="",
+        signing_secret="oauth-only-signing-secret",
+    )
     try:
         auth = AuthStore(settings.auth_db_path)
         auth.create_principal("agent-b")
@@ -511,13 +523,13 @@ def test_http_legacy_token_disabled_blocks_static_token(tmp_path: Path) -> None:
         with httpx.Client(base_url=base, timeout=10.0) as client:
             hz = client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["legacy_token_fallback"] is False
+            assert hz.json()["static_token_enabled"] is False
 
-            # Legacy static token rejected
+            # Arbitrary static token rejected
             assert (
                 client.post(
                     "/assets/upload",
-                    headers={"Authorization": f"Bearer {settings.token}"},
+                    headers={"Authorization": "Bearer static-admin-token"},
                     data={"collection": "public"},
                     files={"file": ("no.txt", b"x", "text/plain")},
                 ).status_code

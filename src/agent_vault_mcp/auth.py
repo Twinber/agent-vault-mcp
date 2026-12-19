@@ -149,21 +149,21 @@ class AuthContext:
     token_id: str
     token_label: str
     scopes: frozenset[str]
-    is_legacy: bool = False
+    is_static_token: bool = False
 
     def has_scope(self, scope: str) -> bool:
         """Return True if this context holds the requested scope (or 'admin')."""
         return "admin" in self.scopes or scope in self.scopes
 
 
-def legacy_auth_context() -> AuthContext:
-    """Build the synthetic AuthContext granted to the legacy static AGENT_VAULT_TOKEN fallback."""
+def static_token_auth_context() -> AuthContext:
+    """Build the synthetic AuthContext granted to the optional static AGENT_VAULT_TOKEN."""
     return AuthContext(
-        principal_id="legacy",
-        principal_slug="legacy",
+        principal_id="admin",
+        principal_slug="admin",
         role="admin",
-        token_id="legacy",
+        token_id="static-admin",
         token_label="AGENT_VAULT_TOKEN",
         scopes=SCOPE_SET,
-        is_legacy=True,
+        is_static_token=True,
     )
