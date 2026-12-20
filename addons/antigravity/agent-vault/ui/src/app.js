@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Agent Vault', version: '0.2.1' }, {});
+const app = new App({ name: 'Agent Vault', version: '0.2.2' }, {});
 
 let hostCaps = {};
 let activeTab = 'memory'; // 'memory' | 'assets'
@@ -1423,6 +1423,7 @@ const constState = {
   hoverUid: null,
   selectedUid: null,
   highlightScope: null,
+  layoutKey: '',
   bound: false,
 };
 
@@ -1472,6 +1473,10 @@ function startConstellationOrbit() {
 }
 
 function buildConstellationLayout(rawNodes, rawEdges) {
+  const layoutKey = `${rawNodes.length}:${rawEdges.length}:${rawNodes[0]?.uid || ''}:${rawNodes[rawNodes.length - 1]?.uid || ''}`;
+  if (layoutKey === constState.layoutKey && constState.nodes.length === rawNodes.length) {
+    return;
+  }
   const scopes = [...new Set(rawNodes.map((n) => n.scope || 'note'))];
   const anchorMap = new Map();
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -1521,8 +1526,8 @@ function buildConstellationLayout(rawNodes, rawEdges) {
   for (const list of adj.values()) list.sort((p, q) => q.similarity - p.similarity);
 
   const N = nodes.length;
-  for (let iter = 0; iter < 95; iter++) {
-    const cool = 1 - iter / 100;
+  for (let iter = 0; iter < 45; iter++) {
+    const cool = 1 - iter / 50;
     for (let i = 0; i < N; i++) {
       const u = nodes[i];
       const anchor = anchorMap.get(u.scope || 'note') || { x: 0, y: 0, z: 0 };
@@ -1580,6 +1585,7 @@ function buildConstellationLayout(rawNodes, rawEdges) {
   constState.edges = edges;
   constState.nodeMap = nodeMap;
   constState.adj = adj;
+  constState.layoutKey = layoutKey;
 }
 
 function drawConstellation() {
@@ -1589,7 +1595,7 @@ function drawConstellation() {
   const rect = stage.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
 
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
     canvas.width = Math.round(rect.width * dpr);
     canvas.height = Math.round(rect.height * dpr);
@@ -1614,14 +1620,15 @@ function drawConstellation() {
   const bgCosP = Math.cos(constState.pitch * 0.45);
   const bgSinP = Math.sin(constState.pitch * 0.45);
   ctx.fillStyle = '#dbeafe';
+  ctx.globalAlpha = 0.28;
+  ctx.beginPath();
   for (const s of constState.bgStars) {
     const p = project3D(s.x, s.y, s.z, rect.width / 2, rect.height / 2, bgCosY, bgSinY, bgCosP, bgSinP);
     if (p.rz < -450 || p.sx < -10 || p.sy < -10 || p.sx > rect.width + 10 || p.sy > rect.height + 10) continue;
-    ctx.globalAlpha = s.alpha;
-    ctx.beginPath();
+    ctx.moveTo(p.sx + s.size, p.sy);
     ctx.arc(p.sx, p.sy, s.size, 0, Math.PI * 2);
-    ctx.fill();
   }
+  ctx.fill();
   ctx.globalAlpha = 1;
 
   const projMap = new Map();
@@ -1635,22 +1642,52 @@ function drawConstellation() {
   }
   projected.sort((a, b) => a.rz - b.rz);
 
+  // Batch edges into 3 depth buckets + 1 highlight bucket (max 4 stroke() calls per frame).
+  const edgeBuckets = [[], [], []];
+  const hitEdges = [];
   for (const e of constState.edges) {
     const pa = projMap.get(e.source);
     const pb = projMap.get(e.target);
     if (!pa || !pb) continue;
     const isHit = focusUid && (e.source === focusUid || e.target === focusUid);
+    if (isHit) {
+      hitEdges.push(pa.sx, pa.sy, pb.sx, pb.sy);
+      continue;
+    }
     const scopeMatch = !constState.highlightScope || pa.node.scope === constState.highlightScope || pb.node.scope === constState.highlightScope;
-    const avgDepth = (pa.depthFade + pb.depthFade) * 0.5;
-    let alpha = (0.06 + Math.max(0, (e.similarity || 0.45) - 0.4) * 0.28) * avgDepth;
-    if (focusUid) alpha = isHit ? 0.88 : 0.025;
-    else if (!scopeMatch) alpha = 0.025;
-
-    ctx.strokeStyle = isHit ? 'rgba(0, 229, 255, 0.9)' : `rgba(148, 178, 225, ${alpha.toFixed(3)})`;
-    ctx.lineWidth = isHit ? 1.85 : Math.max(0.55, 0.85 * avgDepth);
+    if (focusUid || !scopeMatch) {
+      edgeBuckets[0].push(pa.sx, pa.sy, pb.sx, pb.sy);
+    } else {
+      const avgDepth = (pa.depthFade + pb.depthFade) * 0.5;
+      const bIdx = avgDepth < 0.55 ? 0 : (avgDepth < 0.8 ? 1 : 2);
+      edgeBuckets[bIdx].push(pa.sx, pa.sy, pb.sx, pb.sy);
+    }
+  }
+  const bucketStyles = [
+    [focusUid || constState.highlightScope ? 'rgba(148, 178, 225, 0.03)' : 'rgba(148, 178, 225, 0.07)', 0.6],
+    ['rgba(148, 178, 225, 0.12)', 0.75],
+    ['rgba(148, 178, 225, 0.19)', 0.85],
+  ];
+  for (let b = 0; b < 3; b++) {
+    const segs = edgeBuckets[b];
+    if (!segs.length) continue;
+    ctx.strokeStyle = bucketStyles[b][0];
+    ctx.lineWidth = bucketStyles[b][1];
     ctx.beginPath();
-    ctx.moveTo(pa.sx, pa.sy);
-    ctx.lineTo(pb.sx, pb.sy);
+    for (let i = 0; i < segs.length; i += 4) {
+      ctx.moveTo(segs[i], segs[i + 1]);
+      ctx.lineTo(segs[i + 2], segs[i + 3]);
+    }
+    ctx.stroke();
+  }
+  if (hitEdges.length) {
+    ctx.strokeStyle = 'rgba(0, 229, 255, 0.9)';
+    ctx.lineWidth = 1.85;
+    ctx.beginPath();
+    for (let i = 0; i < hitEdges.length; i += 4) {
+      ctx.moveTo(hitEdges[i], hitEdges[i + 1]);
+      ctx.lineTo(hitEdges[i + 2], hitEdges[i + 3]);
+    }
     ctx.stroke();
   }
 

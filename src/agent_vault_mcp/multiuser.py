@@ -135,7 +135,7 @@ def is_admin_context(auth_ctx: AuthContext | None) -> bool:
     """Return True when the active AuthContext has full cross-tenant admin visibility."""
     if auth_ctx is None:
         return True
-    return bool(auth_ctx.role == "admin" or "admin" in auth_ctx.scopes)
+    return "admin" in auth_ctx.scopes
 
 
 def get_active_auth() -> AuthContext | None:

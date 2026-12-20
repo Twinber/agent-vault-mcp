@@ -438,6 +438,28 @@ def create_mcp_server(
         )
 
     @mcp.tool()
+    def memory_graph(
+        scope: str | None = None,
+        limit: int = 300,
+        min_similarity: float = 0.45,
+        max_edges_per_node: int = 4,
+        exclude_private: bool = False,
+        include_superseded: bool = False,
+    ) -> dict[str, Any]:
+        """Return visible memory nodes and deduplicated semantic graph edges in a single query."""
+        principal_id, is_admin, _ = _caller_context()
+        return memory.graph(
+            scope=scope,
+            limit=limit,
+            min_similarity=min_similarity,
+            max_edges_per_node=max_edges_per_node,
+            exclude_private=exclude_private,
+            include_superseded=include_superseded,
+            principal_id=principal_id,
+            is_admin=is_admin,
+        )
+
+    @mcp.tool()
     def memory_append(
         title: str,
         body: str,

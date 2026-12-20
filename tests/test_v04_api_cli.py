@@ -781,7 +781,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             )
             tools = _parse_sse_or_json(list_resp)["result"]["tools"]
             by_name = {t["name"]: t for t in tools}
-            assert len(by_name) == 20
+            assert len(by_name) == 21
             append_scope = by_name["memory_append"]["inputSchema"]["properties"]["scope"]
             assert append_scope["enum"] == ["asset", "decision", "note"]
             supersede_scope = by_name["memory_supersede"]["inputSchema"]["properties"]["scope"]

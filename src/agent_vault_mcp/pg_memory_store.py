@@ -2102,6 +2102,110 @@ class PostgresMemoryStore:
             con.commit()
         return {"memory_asset": memory_asset, "tag_vocab": tag_vocab}
 
+    def graph(
+        self,
+        *,
+        scope: str | None = None,
+        limit: int = 300,
+        min_similarity: float = 0.45,
+        max_edges_per_node: int = 4,
+        exclude_private: bool = False,
+        include_superseded: bool = False,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        """Return visible memory nodes and deduplicated semantic edges in a single query."""
+        clamped_limit = max(1, min(int(limit), 500))
+        clamped_per_node = max(1, min(int(max_edges_per_node), 12))
+        thresh = max(0.0, min(float(min_similarity), 1.0))
+        clean_scope = scope.strip() if scope and scope.strip() and scope.strip() != "all" else None
+
+        with self._connect() as con:
+            priv_sql, priv_params = self._private_sql(exclude_private, alias="m")
+            status_sql = self._status_sql(include_superseded, alias="m")
+            vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="m")
+            where = [f"1=1{status_sql}{priv_sql}{vis_sql}"]
+            params: list[Any] = [*priv_params, *vis_params]
+            if clean_scope:
+                where.append("m.scope = %s")
+                params.append(clean_scope)
+            params.append(clamped_limit)
+            rows = con.execute(
+                f"""
+                SELECT m.id, m.uid, m.ts, m.scope, m.status, m.owner_id, m.visibility, m.title
+                FROM memory m
+                WHERE {' AND '.join(where)}
+                ORDER BY m.ts DESC, m.id DESC
+                LIMIT %s
+                """,
+                params,
+            ).fetchall()
+
+            nodes: list[dict[str, Any]] = []
+            uid_by_id: dict[int, str] = {}
+            for r in rows:
+                mid = int(r["id"])
+                uid = str(r["uid"])
+                uid_by_id[mid] = uid
+                nodes.append(
+                    {
+                        "uid": uid,
+                        "ts": str(r["ts"]),
+                        "scope": str(r["scope"]),
+                        "title": str(r["title"]),
+                        "is_private": self._is_private(r["scope"]),
+                        "status": str(r["status"]),
+                        "owner_id": str(r["owner_id"]),
+                        "visibility": str(r["visibility"]),
+                    }
+                )
+
+            edges: list[dict[str, Any]] = []
+            if uid_by_id:
+                ids = list(uid_by_id.keys())
+                link_rows = con.execute(
+                    """
+                    SELECT src_id, dst_id, similarity
+                    FROM memory_link
+                    WHERE similarity >= %s
+                      AND src_id = ANY(%s)
+                      AND dst_id = ANY(%s)
+                    ORDER BY similarity DESC
+                    """,
+                    (thresh, ids, ids),
+                ).fetchall()
+                per_src_count: dict[int, int] = {}
+                edge_map: dict[tuple[str, str], float] = {}
+                for lr in link_rows:
+                    src_id = int(lr["src_id"])
+                    dst_id = int(lr["dst_id"])
+                    if src_id == dst_id:
+                        continue
+                    cnt = per_src_count.get(src_id, 0)
+                    if cnt >= clamped_per_node:
+                        continue
+                    per_src_count[src_id] = cnt + 1
+                    u = uid_by_id.get(src_id)
+                    v = uid_by_id.get(dst_id)
+                    if not u or not v:
+                        continue
+                    pair = (u, v) if u < v else (v, u)
+                    sim = round(float(lr["similarity"] or 0.0), 4)
+                    if sim > edge_map.get(pair, 0.0):
+                        edge_map[pair] = sim
+                edges = [
+                    {"source": a, "target": b, "similarity": sim}
+                    for (a, b), sim in sorted(edge_map.items(), key=lambda kv: -kv[1])
+                ]
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "has_semantic_graph": bool(edges),
+        }
+
     def reassign_owner(
         self,
         from_owner_id: str,

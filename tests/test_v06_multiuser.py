@@ -1197,3 +1197,83 @@ def test_remote_cli_device_login_flow(
         assert any(e["uid"] == created["uid"] for e in idx_out["entries"])
     finally:
         _stop_server(server, thread)
+
+
+def test_memory_graph_parity_and_isolation(
+    vault_backend: tuple[str, Any, Any, Any, dict[str, Any]],
+) -> None:
+    """Verify memory.graph() single-query semantics, threshold filtering, and strict scope isolation."""
+    from agent_vault_mcp.auth import AuthContext
+    from agent_vault_mcp.multiuser import is_admin_context
+
+    backend, mem, _ast, auth, _extra = vault_backend
+    alice = auth.create_principal("alice", display_name="Alice", role="admin")
+    bob = auth.create_principal("bob", display_name="Bob", role="agent")
+
+    # Token-scope strictness: admin ROLE with only read/write scopes is NOT cross-tenant admin.
+    rw_admin_role = AuthContext(alice["id"], "alice", "admin", "t1", "rw", frozenset({"read", "write"}))
+    full_admin_scope = AuthContext(alice["id"], "alice", "admin", "t2", "ops", frozenset({"read", "write", "admin"}))
+    assert is_admin_context(rw_admin_role) is False
+    assert is_admin_context(full_admin_scope) is True
+    assert is_admin_context(None) is True
+
+    a1 = mem.append("Alice Graph One", "alpha star node", scope="note", owner_id=alice["id"], visibility="private")
+    a2 = mem.append("Alice Graph Two", "alpha comet node", scope="project", owner_id=alice["id"], visibility="private")
+    b1 = mem.append("Bob Graph Secret", "beta hidden node", scope="note", owner_id=bob["id"], visibility="private")
+
+    with mem._connect() as con:
+        if backend == "sqlite":
+            a1_id = int(con.execute("SELECT id FROM memory WHERE uid = ?", (a1["uid"],)).fetchone()[0])
+            a2_id = int(con.execute("SELECT id FROM memory WHERE uid = ?", (a2["uid"],)).fetchone()[0])
+            b1_id = int(con.execute("SELECT id FROM memory WHERE uid = ?", (b1["uid"],)).fetchone()[0])
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (?, ?, 0.82, 'semantic', '2026-12-20T00:00:00Z')",
+                (a1_id, a2_id),
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (?, ?, 0.82, 'semantic', '2026-12-20T00:00:00Z')",
+                (a2_id, a1_id),
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (?, ?, 0.91, 'semantic', '2026-12-20T00:00:00Z')",
+                (a1_id, b1_id),
+            )
+        else:
+            a1_id = int(con.execute("SELECT id FROM memory WHERE uid = %s", (a1["uid"],)).fetchone()["id"])
+            a2_id = int(con.execute("SELECT id FROM memory WHERE uid = %s", (a2["uid"],)).fetchone()["id"])
+            b1_id = int(con.execute("SELECT id FROM memory WHERE uid = %s", (b1["uid"],)).fetchone()["id"])
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (%s, %s, 0.82, 'semantic', '2026-12-20T00:00:00Z')",
+                (a1_id, a2_id),
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (%s, %s, 0.82, 'semantic', '2026-12-20T00:00:00Z')",
+                (a2_id, a1_id),
+            )
+            con.execute(
+                "INSERT INTO memory_link (src_id, dst_id, similarity, kind, created_at) VALUES (%s, %s, 0.91, 'semantic', '2026-12-20T00:00:00Z')",
+                (a1_id, b1_id),
+            )
+            con.commit()
+
+    # Alice (non-admin token scope) sees only her 2 nodes and the 1 deduplicated edge between them.
+    g_alice = mem.graph(principal_id=alice["id"], is_admin=False, min_similarity=0.5)
+    assert g_alice["node_count"] == 2
+    assert {n["uid"] for n in g_alice["nodes"]} == {a1["uid"], a2["uid"]}
+    assert g_alice["edge_count"] == 1
+    assert g_alice["has_semantic_graph"] is True
+    assert g_alice["edges"][0]["similarity"] == pytest.approx(0.82)
+
+    # Admin-scoped token sees all 3 nodes and both deduplicated undirected edges.
+    g_admin = mem.graph(is_admin=True, min_similarity=0.5)
+    assert g_admin["node_count"] == 3
+    assert g_admin["edge_count"] == 2
+
+    # High similarity threshold filters out the 0.82 edge.
+    g_strict = mem.graph(is_admin=True, min_similarity=0.9)
+    assert g_strict["edge_count"] == 1
+
+    # Scope filter restricts nodes and drops cross-scope edges.
+    g_note = mem.graph(is_admin=True, scope="note", min_similarity=0.5)
+    assert {n["uid"] for n in g_note["nodes"]} == {a1["uid"], b1["uid"]}
+    assert g_note["edge_count"] == 1

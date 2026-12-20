@@ -271,7 +271,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
         )
         mem_store.link_asset(m1_v2["uid"], a1["uid"], role="origin")
         cli_principal = auth_seed.create_principal("cli-agent", display_name="CLI Agent", role="admin")
-        cli_token = auth_seed.create_token(cli_principal["slug"], "seed-cli", scopes=["read", "write"])["token"]
+        cli_token = auth_seed.create_token(cli_principal["slug"], "seed-cli", scopes=["read", "write", "admin"])["token"]
 
         settings = Settings(
             token=legacy_tok,
@@ -343,7 +343,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                         "redirect_uri": "https://example.com/oauth-callback",
                         "code_challenge": challenge,
                         "code_challenge_method": "S256",
-                        "scope": "read write",
+                        "scope": "read write admin",
                         "state": "st-1",
                     }
                 )
@@ -372,7 +372,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                         "redirect_uri": "https://example.com/oauth-callback",
                         "code_challenge": challenge,
                         "code_challenge_method": "S256",
-                        "scope": "read write",
+                        "scope": "read write admin",
                         "state": "st-1",
                         "decision": "approve",
                     },
@@ -490,7 +490,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                     # 7. RFC 8628 Device Flow approved by Google-authenticated session
                     dev = client.post(
                         "/oauth/device/code",
-                        data={"client_id": "cli-tool", "client_name": "Remote CLI", "scope": "read write"},
+                        data={"client_id": "cli-tool", "client_name": "Remote CLI", "scope": "read write admin"},
                     )
                     assert dev.status_code == 200
                     dev_data = dev.json()
@@ -564,7 +564,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                         data={
                             "csrf": dev_list_csrf,
                             "label": "IDE Addon",
-                            "scopes": "read write",
+                            "scopes": "read write admin",
                             "expires_days": "30",
                         },
                     )

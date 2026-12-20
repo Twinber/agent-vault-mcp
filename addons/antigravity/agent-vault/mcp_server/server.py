@@ -49,7 +49,7 @@ from vault_client import VaultMCPClient, load_vault_config  # noqa: E402
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 
 ASSET_KINDS: tuple[str, ...] = (
     "image",
@@ -984,8 +984,40 @@ def memory_graph(scope: str = "all") -> dict[str, Any]:
     with _VAULT_GRAPH_LOCK:
         cached_data = _VAULT_GRAPH_CACHE.get("data")
         cached_ts = float(_VAULT_GRAPH_CACHE.get("ts") or 0.0)
-    if cached_data is not None and (now - cached_ts) < 120.0:
+    if cached_data is not None and (now - cached_ts) < 600.0:
         return _filter_graph_payload(cached_data, scope)
+
+    # Fast path (server >= v0.6.1): single-query server-side memory_graph tool.
+    try:
+        res = _vault_call(
+            "memory_graph",
+            {"limit": 300, "min_similarity": 0.45, "max_edges_per_node": 4},
+        )
+        if isinstance(res, dict) and isinstance(res.get("nodes"), list) and isinstance(res.get("edges"), list):
+            nodes = [
+                {
+                    "uid": n["uid"],
+                    "ts": n["ts"],
+                    "scope": n["scope"],
+                    "title": n["title"],
+                    "is_private": bool(n.get("is_private", False)),
+                }
+                for n in res["nodes"]
+            ]
+            edges = res["edges"]
+            full_payload = {
+                "nodes": nodes,
+                "edges": edges,
+                "has_semantic_graph": bool(edges),
+                "note": "" if edges else "No semantic links found yet. Run `agent-vault weave` on your server.",
+            }
+            with _VAULT_GRAPH_LOCK:
+                _VAULT_GRAPH_CACHE["ts"] = time.time()
+                _VAULT_GRAPH_CACHE["data"] = full_payload
+            return _filter_graph_payload(full_payload, scope)
+    except Exception:
+        # Fall back to memory_index + memory_related fan-out on older servers (<= v0.6.0).
+        pass
 
     idx1 = _vault_call("memory_index", {"limit": 100, "offset": 0})
     raw_nodes = list(idx1.get("entries", []))

@@ -254,6 +254,7 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "memory_get",
                 "memory_around",
                 "memory_related",
+                "memory_graph",
                 "memory_append",
                 "memory_supersede",
                 "memory_link_asset",

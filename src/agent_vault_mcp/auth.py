@@ -23,6 +23,7 @@ TOOL_REQUIRED_SCOPES: dict[str, str] = {
     "memory_get": "read",
     "memory_around": "read",
     "memory_related": "read",
+    "memory_graph": "read",
     "vault_tags": "read",
     "asset_list": "read",
     "asset_search": "read",

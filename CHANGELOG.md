@@ -6,11 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Added
+- **Single-query `memory_graph` MCP tool (`memory_store.py`, `pg_memory_store.py`, `server.py`, `auth.py`):**
+  - Added `memory_graph(scope, limit, min_similarity, max_edges_per_node, exclude_private, include_superseded)` across SQLite and PostgreSQL returning visible nodes and deduplicated undirected semantic edges in a single SQL query (eliminating N+1 `memory_related` fan-out for graph viewers).
+
 ### Changed
-- **Antigravity MCP App addon (`addons/antigravity/agent-vault/` → `v0.2.1`):**
-  - Dispatched `tools/call` requests on a thread pool with synchronized stdout writes so background thumbnail downloads never block filter clicks or tab switches.
-  - Added parallel bootstrap (`overview`, `memory_list`, `asset_list`), raised `asset_list` page size to `100`, and added in-memory thumbnail URI caching.
-  - Switched non-search Memory & Asset filters (`scope`, `collection`, `kind`, `#tag`, `Discreet`) to instant client-side filtering over the loaded snapshot and replaced eager thumbnail downloads with `IntersectionObserver` lazy loading.
+- **Strict token-scope admin visibility (`src/agent_vault_mcp/multiuser.py`):**
+  - Updated `is_admin_context` to require the `"admin"` scope on the presented token (rather than `role == "admin"`), ensuring `read write` tokens belonging to an admin principal remain scoped to that principal's own/shared/public resources.
+- **Antigravity MCP App addon (`addons/antigravity/agent-vault/` → `v0.2.2`):**
+  - Uses server-side `memory_graph` in a single request (with automatic fallback to `memory_index` + `memory_related` on `<= v0.6.0` servers), caches graph payloads for 10 minutes, skips redundant layout passes, reduces force-layout iterations to `45`, caps canvas DPR at `2`, and batches star/edge canvas strokes to keep rotation smooth at 60 FPS.
+  - Includes the `v0.2.1` threading, parallel bootstrap, client-side filtering, and `IntersectionObserver` thumbnail optimizations.
+- Bumped package version to `0.6.1` (`pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`).
 
 ## [0.6.0] - 2026-12-19
 
@@ -144,7 +152,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...v0.6.0
 [0.4.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Twinber/agent-vault-mcp/compare/de99f31...v0.3.0
