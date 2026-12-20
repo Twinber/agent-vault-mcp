@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Agent Vault', version: '0.2.0' }, {});
+const app = new App({ name: 'Agent Vault', version: '0.2.1' }, {});
 
 let hostCaps = {};
 let activeTab = 'memory'; // 'memory' | 'assets'
@@ -18,6 +18,9 @@ const thumbCache = new Map();
 const fullMediaCache = new Map();
 const textPreviewCache = new Map();
 let thumbLoadGen = 0;
+let thumbObserver = null;
+let thumbQueue = new Set();
+let thumbFlushTimer = null;
 
 const KIND_META = {
   image: { icon: '🖼️', label: 'Image' },
@@ -41,6 +44,8 @@ const state = {
     degraded: null,
     graph: null,
     items: [],
+    allItems: [],
+    allComplete: false,
     totalAvailable: 0,
     scopes: [],
     topTags: [],
@@ -54,6 +59,8 @@ const state = {
     query: '',
     degraded: null,
     items: [],
+    allItems: [],
+    allComplete: false,
     totalAvailable: 0,
     collections: [],
     kinds: [],
@@ -647,13 +654,43 @@ async function openMemory(uid) {
 
 async function fetchMemoryList(autoSelect = false) {
   if (!configured) { renderUnconfiguredNotice(configError); return; }
+  const hasQuery = Boolean(state.memory.query && state.memory.query.trim());
+  const canFilterLocal = !hasQuery && !state.memory.includeHistory && state.memory.allComplete;
+
+  if (canFilterLocal) {
+    const scopeFilter = state.memory.scope || 'all';
+    const tagFilter = (state.memory.tag || '').trim().toLowerCase();
+    const filtered = state.memory.allItems.filter((m) => {
+      if (scopeFilter !== 'all' && m.scope !== scopeFilter) return false;
+      if (tagFilter && !(Array.isArray(m.tags) && m.tags.some((t) => String(t).toLowerCase() === tagFilter))) return false;
+      if (state.memory.hidePrivate && m.is_private) return false;
+      return true;
+    });
+    state.memory.items = filtered;
+    state.memory.totalAvailable = filtered.length;
+    state.memory.degraded = null;
+    renderMemoryFilters();
+    renderMemoryList();
+    if (state.memory.viewMode === 'constellation') {
+      await openConstellation();
+      return;
+    }
+    if (autoSelect && filtered.length) {
+      const target = state.memory.selectedUid && filtered.some((x) => x.uid === state.memory.selectedUid)
+        ? state.memory.selectedUid
+        : filtered[0].uid;
+      await openMemory(target);
+    }
+    return;
+  }
+
   const res = await app.callServerTool({
     name: 'agent_vault_memory_list',
     arguments: {
       scope: state.memory.scope,
       tag: state.memory.tag,
       query: state.memory.query,
-      limit: 250,
+      limit: 300,
       exclude_private: state.memory.hidePrivate,
       include_superseded: state.memory.includeHistory,
     },
@@ -665,6 +702,10 @@ async function fetchMemoryList(autoSelect = false) {
   state.memory.scopes = data.scopes || [];
   state.memory.topTags = data.top_tags || [];
   state.memory.degraded = data.degraded || null;
+  if (!hasQuery && !state.memory.includeHistory && state.memory.scope === 'all' && !state.memory.tag && !state.memory.hidePrivate) {
+    state.memory.allItems = state.memory.items;
+    state.memory.allComplete = state.memory.items.length >= state.memory.totalAvailable;
+  }
   renderMemoryFilters();
   renderMemoryList();
   if (state.memory.viewMode === 'constellation') {
@@ -892,17 +933,54 @@ function renderAssetGrid() {
     el.galleryGrid.appendChild(card);
   }
 
+  if (thumbObserver) {
+    thumbObserver.disconnect();
+    thumbObserver = null;
+  }
+  thumbQueue.clear();
+  clearTimeout(thumbFlushTimer);
+  const gen = ++thumbLoadGen;
+
   if (missingUids.length) {
-    loadThumbsInBatches(missingUids);
+    if (typeof IntersectionObserver !== 'undefined') {
+      const flushThumbs = () => {
+        if (gen !== thumbLoadGen || !thumbQueue.size) return;
+        const batch = [...thumbQueue];
+        thumbQueue.clear();
+        loadThumbsInBatches(batch, gen, 6);
+      };
+      thumbObserver = new IntersectionObserver(
+        (obsEntries) => {
+          if (gen !== thumbLoadGen) return;
+          let added = false;
+          for (const oe of obsEntries) {
+            if (!oe.isIntersecting) continue;
+            const slot = oe.target;
+            thumbObserver?.unobserve(slot);
+            const uid = slot.dataset.thumbSlot;
+            if (uid && !thumbCache.has(uid)) {
+              thumbQueue.add(uid);
+              added = true;
+            }
+          }
+          if (added) {
+            clearTimeout(thumbFlushTimer);
+            thumbFlushTimer = setTimeout(flushThumbs, 40);
+          }
+        },
+        { rootMargin: '250px', threshold: 0.01 },
+      );
+      el.galleryGrid.querySelectorAll('[data-thumb-slot]').forEach((slot) => thumbObserver.observe(slot));
+    } else {
+      loadThumbsInBatches(missingUids.slice(0, 12), gen, 6);
+    }
   }
 }
 
-async function loadThumbsInBatches(uids) {
-  const gen = ++thumbLoadGen;
-  const BATCH = 12;
-  for (let i = 0; i < uids.length; i += BATCH) {
+async function loadThumbsInBatches(uids, gen = ++thumbLoadGen, batchSize = 6) {
+  for (let i = 0; i < uids.length; i += batchSize) {
     if (gen !== thumbLoadGen) return;
-    const chunk = uids.slice(i, i + BATCH);
+    const chunk = uids.slice(i, i + batchSize);
     try {
       const res = await app.callServerTool({
         name: 'agent_vault_asset_thumbs',
@@ -1248,6 +1326,27 @@ function closeAssetDetail() {
 
 async function fetchAssetList() {
   if (!configured) { renderUnconfiguredNotice(configError); return; }
+  const hasQuery = Boolean(state.assets.query && state.assets.query.trim());
+  const canFilterLocal = !hasQuery && state.assets.allComplete;
+
+  if (canFilterLocal) {
+    const colFilter = state.assets.collection || 'all';
+    const kindFilter = state.assets.kind || 'all';
+    const tagFilter = (state.assets.tag || '').trim().toLowerCase();
+    const filtered = state.assets.allItems.filter((e) => {
+      if (colFilter !== 'all' && e.collection !== colFilter) return false;
+      if (kindFilter !== 'all' && (e.kind || 'other') !== kindFilter) return false;
+      if (tagFilter && !(Array.isArray(e.tags) && e.tags.some((t) => String(t).toLowerCase() === tagFilter))) return false;
+      return true;
+    });
+    state.assets.items = filtered;
+    state.assets.totalAvailable = filtered.length;
+    state.assets.degraded = null;
+    renderAssetFilters();
+    renderAssetGrid();
+    return;
+  }
+
   const res = await app.callServerTool({
     name: 'agent_vault_asset_list',
     arguments: {
@@ -1255,6 +1354,7 @@ async function fetchAssetList() {
       kind: state.assets.kind,
       tag: state.assets.tag,
       query: state.assets.query,
+      limit: 250,
     },
   });
   const data = res?.structuredContent;
@@ -1264,6 +1364,10 @@ async function fetchAssetList() {
   state.assets.collections = data.collections || [];
   state.assets.kinds = data.kinds || [];
   state.assets.degraded = data.degraded || null;
+  if (!hasQuery && state.assets.collection === 'all' && state.assets.kind === 'all' && !state.assets.tag) {
+    state.assets.allItems = state.assets.items;
+    state.assets.allComplete = state.assets.items.length >= state.assets.totalAvailable;
+  }
   renderAssetFilters();
   renderAssetGrid();
 }
@@ -1827,12 +1931,20 @@ async function hydrateFromPayload(data) {
     state.memory.totalAvailable = data.memory.total_available ?? data.memory.total ?? state.memory.items.length;
     state.memory.scopes = data.memory.scopes || [];
     state.memory.topTags = data.memory.top_tags || [];
+    if (!data.query && !data.tag && !state.memory.includeHistory) {
+      state.memory.allItems = state.memory.items;
+      state.memory.allComplete = state.memory.items.length >= state.memory.totalAvailable;
+    }
   }
   if (data.assets) {
     state.assets.items = data.assets.entries || [];
     state.assets.totalAvailable = data.assets.total ?? state.assets.items.length;
     state.assets.collections = data.assets.collections || [];
     state.assets.kinds = data.assets.kinds || [];
+    if ((!data.collection || data.collection === 'all') && (!data.kind || data.kind === 'all') && !data.tag && !data.query) {
+      state.assets.allItems = state.assets.items;
+      state.assets.allComplete = state.assets.items.length >= state.assets.totalAvailable;
+    }
   }
   const targetTab = targetTabFrom(data.tab);
   if (data.collection) state.assets.collection = data.collection;

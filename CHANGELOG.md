@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Antigravity MCP App addon (`addons/antigravity/agent-vault/` → `v0.2.1`):**
+  - Dispatched `tools/call` requests on a thread pool with synchronized stdout writes so background thumbnail downloads never block filter clicks or tab switches.
+  - Added parallel bootstrap (`overview`, `memory_list`, `asset_list`), raised `asset_list` page size to `100`, and added in-memory thumbnail URI caching.
+  - Switched non-search Memory & Asset filters (`scope`, `collection`, `kind`, `#tag`, `Discreet`) to instant client-side filtering over the loaded snapshot and replaced eager thumbnail downloads with `IntersectionObserver` lazy loading.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

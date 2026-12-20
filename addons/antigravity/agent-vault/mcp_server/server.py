@@ -49,7 +49,7 @@ from vault_client import VaultMCPClient, load_vault_config  # noqa: E402
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 
 ASSET_KINDS: tuple[str, ...] = (
     "image",
@@ -142,6 +142,8 @@ _VAULT_ENTRY_CACHE: dict[str, dict[str, Any]] = {}
 _VAULT_ENTRY_LOCK = threading.Lock()
 _VAULT_GRAPH_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _VAULT_GRAPH_LOCK = threading.Lock()
+_VAULT_THUMB_URI_CACHE: dict[str, str] = {}
+_VAULT_THUMB_LOCK = threading.Lock()
 
 
 def _get_vault_config_status() -> tuple[bool, str]:
@@ -341,7 +343,7 @@ def _asset_list_all(
     offset = 0
     fell_back = False
     while len(items) < max_items:
-        page = min(50, max_items - len(items))
+        page = min(100, max_items - len(items))
         args: dict[str, Any] = {"limit": page, "offset": offset}
         if collection:
             args["collection"] = collection
@@ -1227,10 +1229,16 @@ def asset_thumbs(uids: list[str]) -> dict[str, Any]:
     clean_uids = [str(u) for u in uids[:24]]
 
     def _thumb_for_uid(uid: str) -> tuple[str, str]:
+        with _VAULT_THUMB_LOCK:
+            cached_uri = _VAULT_THUMB_URI_CACHE.get(uid)
+        if cached_uri is not None:
+            return uid, cached_uri
         try:
             entry = _asset_get_cached(uid)
             media = entry.get("media") or []
             if not media:
+                with _VAULT_THUMB_LOCK:
+                    _VAULT_THUMB_URI_CACHE[uid] = ""
                 return uid, ""
             primary = media[0]
             rel_path = str(primary.get("rel_path") or "")
@@ -1238,14 +1246,22 @@ def asset_thumbs(uids: list[str]) -> dict[str, Any]:
             ext = Path(rel_path).suffix.lower()
             # Never attempt raster thumbnailing of active/non-visual files (e.g., SVG, HTML, code, archives).
             if ext in ACTIVE_DOWNLOAD_EXTENSIONS:
+                with _VAULT_THUMB_LOCK:
+                    _VAULT_THUMB_URI_CACHE[uid] = ""
                 return uid, ""
             kind = _classify_kind(mime_type, rel_path)
             if kind not in ("image", "video"):
+                with _VAULT_THUMB_LOCK:
+                    _VAULT_THUMB_URI_CACHE[uid] = ""
                 return uid, ""
             local_path = _ensure_media_local(
                 primary["media_id"], rel_path, primary.get("sha256", "")
             )
-            return uid, _make_thumb_data_uri(str(local_path), max_w=384, max_h=240, quality=76)
+            uri = _make_thumb_data_uri(str(local_path), max_w=384, max_h=240, quality=76)
+            if uri:
+                with _VAULT_THUMB_LOCK:
+                    _VAULT_THUMB_URI_CACHE[uid] = uri
+            return uid, uri
         except Exception:
             return uid, ""
 
@@ -1550,10 +1566,14 @@ class AgentVaultMCPAppServer:
     def __init__(self) -> None:
         MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.media_server = LocalMediaServer([MEDIA_CACHE_DIR])
+        self._write_lock = threading.Lock()
+        self._rpc_pool = ThreadPoolExecutor(max_workers=8)
 
     def _send(self, payload: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
 
     def _send_error(self, req_id: Any, code: int, message: str) -> None:
         self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
@@ -1614,28 +1634,49 @@ class AgentVaultMCPAppServer:
                 "assets": {"entries": [], "collections": [], "kinds": [], "total": 0},
             }
 
-        ov = get_overview()
+        ov: dict[str, Any] = {"memory": {"total": 0}, "assets": {"total": 0, "collections": {}, "kinds": {}}}
         mem_data: dict[str, Any] = {"memories": [], "scopes": [], "top_tags": [], "total": 0}
         asset_data: dict[str, Any] = {"entries": [], "collections": [], "kinds": [], "total": 0}
         err_msg = ""
-        try:
-            mem_data = memory_list(
+
+        def _fetch_ov() -> dict[str, Any]:
+            return get_overview()
+
+        def _fetch_mem() -> dict[str, Any]:
+            return memory_list(
                 query=query if tab_clean == "memory" else "",
                 tag=tag_clean if tab_clean == "memory" else "",
+                limit=300,
                 include_superseded=include_superseded,
             )
-        except Exception as exc:
-            err_msg = str(exc)
-        try:
-            asset_data = asset_list(
+
+        def _fetch_ast() -> dict[str, Any]:
+            return asset_list(
                 collection=col_clean,
                 kind=kind_clean,
                 tag=tag_clean if tab_clean == "assets" else "",
                 query=query if tab_clean == "assets" else "",
+                limit=250,
             )
-        except Exception as exc:
-            if not err_msg:
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_ov = pool.submit(_fetch_ov)
+            f_mem = pool.submit(_fetch_mem)
+            f_ast = pool.submit(_fetch_ast)
+            try:
+                ov = f_ov.result()
+            except Exception as exc:
                 err_msg = str(exc)
+            try:
+                mem_data = f_mem.result()
+            except Exception as exc:
+                if not err_msg:
+                    err_msg = str(exc)
+            try:
+                asset_data = f_ast.result()
+            except Exception as exc:
+                if not err_msg:
+                    err_msg = str(exc)
 
         return {
             "configured": True,
@@ -1818,11 +1859,17 @@ class AgentVaultMCPAppServer:
             if name not in {t["name"] for t in MCP_TOOLS}:
                 self._send_error(req_id, -32601, f"Unknown tool: {name}")
                 return
-            text, is_err, structured = self.execute_tool(name, args)
-            res: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": is_err}
-            if structured is not None:
-                res["structuredContent"] = structured
-            self._send({"jsonrpc": "2.0", "id": req_id, "result": res})
+            def _run_tool() -> None:
+                try:
+                    text, is_err, structured = self.execute_tool(name, args)
+                    res: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": is_err}
+                    if structured is not None:
+                        res["structuredContent"] = structured
+                    self._send({"jsonrpc": "2.0", "id": req_id, "result": res})
+                except Exception as err:
+                    self._send_error(req_id, -32603, str(err))
+
+            self._rpc_pool.submit(_run_tool)
         else:
             if req_id is not None:
                 self._send_error(req_id, -32601, f"Method '{method}' not found")
