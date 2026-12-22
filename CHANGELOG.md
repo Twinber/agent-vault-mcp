@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-22
+
+### Added
+- **Selective HTTP gzip compression (`http_security.py`, `server.py`):** Added `SelectiveGZipMiddleware` (`minimum_size=1024`, `compresslevel=6`) compressing large HTTP and `POST /mcp` streaming JSON-RPC/SSE responses (e.g. `memory_graph`), while excluding `/assets/signed/*` binary downloads and open `GET /mcp` SSE streams.
+- **Persistent keep-alive + gzip client (`remote_cli.py`):** Added stdlib-only `_KeepAliveHTTPClient` reusing a single TCP/TLS connection across `initialize`, `notifications/initialized`, `tools/call`, and `DELETE /mcp` with transparent `gzip` decompression and single reconnect retry on dropped sockets; updated `_http_json()` to advertise/decode `gzip`.
+
+### Security
+- **Hide ASGI server fingerprint (`cli.py`):** Passed `server_header=False` to `uvicorn.run(...)` so responses no longer expose `Server: uvicorn`.
+
+### Fixed
+- **Unnormalizable tag filter (`memory_store.py`, `pg_memory_store.py`, `asset_store.py`, `pg_asset_store.py`):** When callers pass a non-empty `tag` filter that normalizes to an empty string (e.g. `tag="%"`), `search()`, `index()`, and `list_entries()` now return `0` results instead of silently dropping the filter. (`tag=None` and whitespace-only values continue to leave the filter unset.)
+
 ## [0.6.2] - 2026-12-22
 
 ### Security

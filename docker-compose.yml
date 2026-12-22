@@ -36,7 +36,7 @@ services:
       retries: 5
 
   agent-vault-mcp:
-    image: ${AGENT_VAULT_IMAGE:-ghcr.io/your-org/agent-vault-mcp:v0.6.2}
+    image: ${AGENT_VAULT_IMAGE:-ghcr.io/your-org/agent-vault-mcp:v0.6.3}
     build: .
     container_name: agent-vault-mcp
     restart: unless-stopped

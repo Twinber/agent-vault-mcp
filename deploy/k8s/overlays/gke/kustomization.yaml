@@ -10,4 +10,4 @@ resources:
 # images:
 #   - name: ghcr.io/your-org/agent-vault-mcp
 #     newName: REGION-docker.pkg.dev/YOUR_PROJECT/agent-vault/agent-vault-mcp
-#     newTag: v0.6.2
+#     newTag: v0.6.3

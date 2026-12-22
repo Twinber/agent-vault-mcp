@@ -10,7 +10,7 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
 
 ---
 
-## Key Features (v0.6.2)
+## Key Features (v0.6.3)
 
 - **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients, desktop IDEs, and CLI agents over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
 - **Multi-User Isolation & OAuth 2.1**:
