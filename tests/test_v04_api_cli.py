@@ -1182,10 +1182,12 @@ def test_cli_migrate_sqlite_to_pg_legacy_and_v04_schemas(
 
 
 def test_cmd_serve_disables_uvicorn_server_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import secrets
+
     captured: dict[str, Any] = {}
     monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("AGENT_VAULT_TOKEN", "test-token-123456")
-    monkeypatch.setenv("AGENT_VAULT_SIGNING_SECRET", "test-signing-123456")
+    monkeypatch.setenv("AGENT_VAULT_TOKEN", secrets.token_urlsafe(12))
+    monkeypatch.setenv("AGENT_VAULT_SIGNING_SECRET", secrets.token_urlsafe(12))
     monkeypatch.delenv("AGENT_VAULT_DATABASE_URL", raising=False)
     monkeypatch.setattr(cli_mod, "build_app", lambda _settings: object())
     monkeypatch.setattr(cli_mod.uvicorn, "run", lambda _app, **kwargs: captured.update(kwargs))
