@@ -195,10 +195,17 @@ jobs:
               f"ui/package.json version mismatch: got {ui_pkg.get('version')!r}, expected {expected_ver!r}"
           )
 
-          app_js = (addon_dir / "ui" / "src" / "app.js").read_text(encoding="utf-8")
-          m_app = re.search(r"new\s+App\(\s*\{\s*name:\s*['\"][^'\"]+['\"]\s*,\s*version:\s*['\"]([^'\"]+)['\"]", app_js)
+          state_js_path = addon_dir / "ui" / "src" / "state.js"
+          app_js_path = addon_dir / "ui" / "src" / "app.js"
+          m_app = None
+          if state_js_path.is_file():
+              state_js = state_js_path.read_text(encoding="utf-8")
+              m_app = re.search(r"^export\s+const\s+APP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", state_js, re.MULTILINE)
+          if not m_app and app_js_path.is_file():
+              app_js = app_js_path.read_text(encoding="utf-8")
+              m_app = re.search(r"new\s+App\(\s*\{\s*name:\s*['\"][^'\"]+['\"]\s*,\s*version:\s*['\"]([^'\"]+)['\"]", app_js)
           assert m_app and m_app.group(1) == expected_ver, (
-              f"ui/src/app.js App version mismatch: got {m_app and m_app.group(1)!r}, expected {expected_ver!r}"
+              f"ui/src/state.js (or app.js) APP_VERSION mismatch: got {m_app and m_app.group(1)!r}, expected {expected_ver!r}"
           )
 
           mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
