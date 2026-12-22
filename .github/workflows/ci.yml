@@ -38,7 +38,10 @@ jobs:
         run: uv run mypy src
 
       - name: Run pip-audit
-        run: uv run pip-audit --strict --skip-editable
+        run: |
+          set -euo pipefail
+          uv export --frozen --no-emit-project --format requirements-txt \
+            | uv run pip-audit --strict -r /dev/stdin --no-deps --disable-pip
 
       - name: Validate Kustomize manifests
         run: |
@@ -176,11 +179,15 @@ jobs:
 
           client_py = (addon_dir / "mcp_server" / "vault_client.py").read_text(encoding="utf-8")
           m_cli = re.search(
+              r'^CLIENT_VERSION\s*=\s*["\']([^"\']+)["\']',
+              client_py,
+              re.MULTILINE,
+          ) or re.search(
               r'"clientInfo"\s*:\s*\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"version"\s*:\s*["\']([^"\']+)["\']',
               client_py,
           )
           assert m_cli and m_cli.group(1) == expected_ver, (
-              f"mcp_server/vault_client.py clientInfo.version mismatch: got {m_cli and m_cli.group(1)!r}, expected {expected_ver!r}"
+              f"mcp_server/vault_client.py CLIENT_VERSION/clientInfo.version mismatch: got {m_cli and m_cli.group(1)!r}, expected {expected_ver!r}"
           )
 
           ui_pkg = json.loads((addon_dir / "ui" / "package.json").read_text(encoding="utf-8"))
