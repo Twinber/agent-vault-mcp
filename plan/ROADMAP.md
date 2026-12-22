@@ -2,8 +2,8 @@
 
 This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
 
-> **Status:** Planning (no `v0.4.0+` server code implemented yet).  
-> **Rule:** Never break existing `v0.3.0` contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
+> **Status:** `v0.4.0` through `v0.6.3` (and Antigravity addon `v0.2.3`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
+> **Rule:** Never break existing contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
 
 ---
 
@@ -21,7 +21,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ## Phased Roadmap
 
-### `v0.4.0` — Living Memories, Unified Assets & Memory↔Asset Links
+### `v0.4.0` — Living Memories, Unified Assets & Memory↔Asset Links *(Shipped)*
 
 **Goal:** Eliminate the two biggest daily friction points — append-only stale memories and unattached/text-only file payloads — while keeping the architecture clean and general-purpose.
 
@@ -146,7 +146,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.5.0` — Device-Scoped Auth, MCP OAuth 2.1, Device Flow & Google OIDC
+### `v0.5.0` — Device-Scoped Auth, MCP OAuth 2.1, Device Flow & Google OIDC *(Shipped)*
 
 **Goal:** Replace the single static Bearer token with revocable, auditable per-device credentials and browser-driven self-service authorization (zero SSH required for end users), while keeping backward compatibility.
 
@@ -176,7 +176,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.6.0` — Multi-User Isolation & Agnostic Remote CLI
+### `v0.6.0` — Multi-User Isolation & Agnostic Remote CLI *(Shipped — hardened through `v0.6.3`)*
 
 **Goal:** Support multiple independent agents/users on one single Agent Vault server without duplicate instances or wrapper scripts.
 
@@ -189,7 +189,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.7.0` — Groups, Directory Governance & Generic OIDC / Active Directory (Entra ID)
+### `v0.7.0` — Groups, Directory Governance & Generic OIDC / Active Directory (Entra ID) *(Next)*
 
 **Goal:** Govern discoverability and sharing strictly within shared groups/projects, ready for enterprise identity directories.
 
