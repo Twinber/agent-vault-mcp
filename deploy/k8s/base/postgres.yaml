@@ -15,9 +15,23 @@ spec:
       labels:
         app: agent-vault-postgres
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: pgvector/pgvector:pg17
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 5432
               name: postgres
@@ -45,22 +59,37 @@ spec:
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
+            - name: tmp
+              mountPath: /tmp
+            - name: pg-run
+              mountPath: /var/run/postgresql
           resources:
             requests:
               cpu: 50m
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 512Mi
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes:
         - name: pgdata
           persistentVolumeClaim:
             claimName: agent-vault-pgdata
+        - name: tmp
+          emptyDir: {}
+        - name: pg-run
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

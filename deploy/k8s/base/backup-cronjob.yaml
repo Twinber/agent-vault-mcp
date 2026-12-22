@@ -5,21 +5,40 @@ metadata:
   namespace: agent-vault
 spec:
   schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 1800
       template:
+        metadata:
+          labels:
+            app: agent-vault-backup
         spec:
           restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+              image: ghcr.io/your-org/agent-vault-mcp:v0.6.2
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
               command:
                 - /bin/sh
                 - -c
                 - >-
-                  agent-vault backup --out /data/backups &&
+                  agent-vault backup --out /data/backups --include-assets &&
                   find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +
               env:
                 - name: AGENT_VAULT_DATA_DIR
@@ -31,10 +50,21 @@ spec:
                     secretKeyRef:
                       name: agent-vault-secrets
                       key: AGENT_VAULT_DATABASE_URL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
               volumeMounts:
                 - name: vault-data
                   mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
           volumes:
             - name: vault-data
               persistentVolumeClaim:
                 claimName: agent-vault-data
+            - name: tmp
+              emptyDir: {}

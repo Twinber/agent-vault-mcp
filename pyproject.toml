@@ -1,19 +1,43 @@
 [project]
 name = "agent-vault-mcp"
-version = "0.6.1"
+version = "0.6.2"
 description = "Self-hosted Streamable HTTP MCP server providing hybrid episodic memory (PostgreSQL pgvector or SQLite FTS5) and a multimedia asset vault for AI agents."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
+authors = [
+    { name = "Twinber" },
+]
+keywords = ["mcp", "memory", "pgvector", "sqlite", "fts5", "oauth", "ai-agents", "asset-vault"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
+    "httpx>=0.28.0",
     "mcp>=2.3.0",
     "numpy>=1.26.0",
     "pgvector>=0.3.6",
+    "psycopg-pool>=3.2.0",
     "psycopg[binary]>=3.2.0",
+    "PyJWT[crypto]>=2.9.0",
     "python-multipart>=0.0.20",
     "starlette>=0.45.0",
     "uvicorn>=0.34.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Twinber/agent-vault-mcp"
+Repository = "https://github.com/Twinber/agent-vault-mcp"
+Issues = "https://github.com/Twinber/agent-vault-mcp/issues"
+Security = "https://github.com/Twinber/agent-vault-mcp/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 fastembed = [
@@ -21,7 +45,10 @@ fastembed = [
 ]
 dev = [
     "httpx>=0.28.0",
+    "mypy>=1.13.0",
+    "pip-audit>=2.7.0",
     "pytest>=8.0.0",
+    "ruff>=0.8.0",
 ]
 
 [project.scripts]
@@ -36,3 +63,20 @@ packages = ["src/agent_vault_mcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false
+no_implicit_optional = true
+files = ["src"]

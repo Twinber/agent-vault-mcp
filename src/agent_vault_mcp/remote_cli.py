@@ -45,6 +45,10 @@ def _load_profiles() -> dict[str, Any]:
 def _save_profiles(data: dict[str, Any]) -> Path:
     path = _profiles_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     try:
@@ -52,7 +56,18 @@ def _save_profiles(data: dict[str, Any]) -> Path:
     except OSError:
         pass
     os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     return path
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Server URL must use http:// or https:// scheme (got {url!r})")
+    return url.rstrip("/")
 
 
 def _mask_token(token: str) -> str:
@@ -96,6 +111,7 @@ def _resolve_connection(args: argparse.Namespace, *, require_token: bool = True)
             "Remote bearer token is required (pass --token, set AGENT_VAULT_TOKEN, "
             "or pair/configure a profile)."
         )
+    url = _validate_http_url(url)
     return url, token, chosen_profile
 
 
@@ -208,13 +224,15 @@ def mcp_call_tool(
         session_headers["mcp-session-id"] = session_id
 
     try:
-        _http_json(
+        init_status, _init_headers, init_text = _http_json(
             "POST",
             mcp_url,
             payload={"jsonrpc": "2.0", "method": "notifications/initialized"},
             headers=session_headers,
             timeout=timeout,
         )
+        if init_status >= 400:
+            return True, {"http_status": init_status, "detail": init_text}
         call_status, call_headers, call_text = _http_json(
             "POST",
             mcp_url,
@@ -235,8 +253,9 @@ def mcp_call_tool(
         if session_id:
             try:
                 _http_json("DELETE", mcp_url, headers=session_headers, timeout=5.0)
-            except Exception:
-                pass
+            except (urllib.error.URLError, OSError) as exc:
+                if os.environ.get("AGENT_VAULT_DEBUG"):
+                    print(f"debug: DELETE /mcp cleanup failed: {exc}", file=sys.stderr)
 
 
 def _print_result(data: Any, *, is_error: bool = False) -> int:
@@ -263,6 +282,7 @@ def _cmd_profile_set(args: argparse.Namespace) -> int:
     token = args.token.strip()
     if not url or not token:
         raise ValueError("Both --url and --token are required")
+    url = _validate_http_url(url)
     data = _load_profiles()
     data["profiles"][name] = {"url": url, "token": token}
     if args.default or not data.get("default_profile"):
@@ -332,6 +352,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
     url = (getattr(args, "url", None) or os.environ.get("AGENT_VAULT_URL", "")).strip().rstrip("/")
     if not url:
         raise ValueError("--url (or AGENT_VAULT_URL) is required for login")
+    url = _validate_http_url(url)
     client_id = (args.client_id or "agent-vault-remote-cli").strip()
     client_name = (args.client_name or "Agent Vault Remote CLI").strip()
     scope = (args.scope or "read write").strip()
@@ -392,7 +413,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
             err_code = str(err_obj.get("error") or "")
             if err_code in ("authorization_pending", "slow_down"):
                 if err_code == "slow_down":
-                    interval += 1.0
+                    interval += 5.0
                 continue
             return _print_result(err_obj, is_error=True)
 
@@ -426,6 +447,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     url = (getattr(args, "url", None) or os.environ.get("AGENT_VAULT_URL", "")).strip().rstrip("/")
     if not url:
         raise ValueError("--url (or AGENT_VAULT_URL) is required for pairing")
+    url = _validate_http_url(url)
     body: dict[str, Any] = {"code": args.code.strip()}
     if args.label:
         body["label"] = args.label.strip()

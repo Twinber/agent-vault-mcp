@@ -33,7 +33,28 @@ MEMORY_ASSET_ROLES: tuple[str, ...] = ("origin", "attachment", "reference")
 MEMORY_STATUSES: tuple[str, ...] = ("active", "superseded")
 
 ACTIVE_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
-    {".html", ".htm", ".svg", ".js", ".mjs", ".xml", ".xhtml"}
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xht",
+        ".shtml",
+        ".mhtml",
+        ".mht",
+        ".svg",
+        ".svgz",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".xml",
+        ".xsl",
+        ".xslt",
+        ".rdf",
+        ".atom",
+        ".rss",
+        ".mathml",
+        ".pdf",
+    }
 )
 ACTIVE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
     {
@@ -44,8 +65,49 @@ ACTIVE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
         "application/xml",
         "text/xml",
         "application/xhtml+xml",
+        "application/mathml+xml",
+        "application/rdf+xml",
+        "application/atom+xml",
+        "application/rss+xml",
+        "text/xsl",
+        "application/xslt+xml",
+        "application/pdf",
     }
 )
+SAFE_INLINE_RASTER_MIMES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+    }
+)
+_UNSAFE_INLINE_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".xht",
+        ".shtml",
+        ".mhtml",
+        ".mht",
+        ".svg",
+        ".svgz",
+        ".xml",
+        ".xsl",
+        ".xslt",
+        ".rdf",
+        ".atom",
+        ".rss",
+        ".mathml",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".pdf",
+    }
+)
+_MEDIA_SUBTYPE_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
 
 _DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -349,8 +411,69 @@ def classify_asset_kind(
     return "other"
 
 
-def is_active_download(mime_type: str | None, filename: str | None) -> bool:
-    """Return True when serving this file inline could execute active content (XSS risk)."""
+def _matches_raster_magic(mime_type: str, head_bytes: bytes) -> bool:
+    """Verify leading file bytes match the declared raster image MIME type."""
+    if mime_type == "image/png":
+        return head_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return head_bytes.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/gif":
+        return head_bytes.startswith((b"GIF87a", b"GIF89a"))
+    if mime_type == "image/webp":
+        return len(head_bytes) >= 12 and head_bytes[:4] == b"RIFF" and head_bytes[8:12] == b"WEBP"
+    if mime_type == "image/avif":
+        return (
+            len(head_bytes) >= 12
+            and head_bytes[4:8] == b"ftyp"
+            and head_bytes[8:12] in {b"avif", b"avis", b"mif1", b"msf1"}
+        )
+    return False
+
+
+def is_safe_inline_mime(
+    mime_type: str | None,
+    filename: str | None = None,
+    head_bytes: bytes = b"",
+) -> bool:
+    """Return True strictly when a file is safe to serve with Content-Disposition: inline.
+
+    Allowlist policy:
+    - Raster images: image/png, image/jpeg, image/gif, image/webp, image/avif
+      (verified against magic bytes whenever ``head_bytes`` is non-empty).
+    - Standard non-XML audio/* and video/* types.
+    - text/plain (excluding active/markup extensions such as .html, .svg, .xml, .xsl, .shtml).
+    Everything else (including .svg, .svgz, .pdf, HTML, XHTML, MathML, RSS/Atom, XSL, JS)
+    must be served as attachment with application/octet-stream.
+    """
     base_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    if not base_mime or "/" not in base_mime:
+        return False
+
     suffix = Path(filename or "").suffix.lower()
-    return suffix in ACTIVE_DOWNLOAD_EXTENSIONS or base_mime in ACTIVE_DOWNLOAD_MIMES
+    if suffix in _UNSAFE_INLINE_TEXT_EXTENSIONS:
+        return False
+
+    if base_mime in SAFE_INLINE_RASTER_MIMES:
+        if head_bytes:
+            return _matches_raster_magic(base_mime, head_bytes)
+        return True
+
+    if base_mime == "text/plain":
+        return True
+
+    top, subtype = base_mime.split("/", 1)
+    if top in {"audio", "video"} and _MEDIA_SUBTYPE_RE.match(subtype):
+        if any(tok in subtype for tok in ("xml", "svg", "html", "script")):
+            return False
+        return True
+
+    return False
+
+
+def is_active_download(
+    mime_type: str | None,
+    filename: str | None,
+    head_bytes: bytes = b"",
+) -> bool:
+    """Return True when serving this file inline is unsafe (must be forced to attachment)."""
+    return not is_safe_inline_mime(mime_type, filename, head_bytes)

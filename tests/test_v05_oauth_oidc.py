@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import jwt
 import psycopg
 import pytest
 import uvicorn
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from agent_vault_mcp.asset_store import AssetStore
 from agent_vault_mcp.auth_store import AuthStore, PostgresAuthStore
@@ -27,6 +29,7 @@ from agent_vault_mcp.config import Settings
 from agent_vault_mcp.memory_store import MemoryStore
 from agent_vault_mcp.oauth import (
     DEVICE_GRANT_TYPE,
+    clear_jwks_cache,
     derive_slug_from_email,
     hash_password,
     is_google_email_allowed,
@@ -109,9 +112,17 @@ def _mcp_call(client: httpx.Client, token: str, tool_name: str, args: dict[str, 
 
 
 class _MockGoogleOIDC:
-    """Loopback mock Google OAuth2/OIDC server."""
+    """Loopback mock Google OAuth2/OIDC server with RSA-signed id_token and JWKS."""
 
-    def __init__(self) -> None:
+    def __init__(self, client_id: str = "mock-google-client-id") -> None:
+        self.client_id = client_id
+        self.priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk_dict = jwt.algorithms.RSAAlgorithm.to_jwk(self.priv_key.public_key(), as_dict=True)
+        jwk_dict["kid"] = "mock-google-kid"
+        jwk_dict["alg"] = "RS256"
+        jwk_dict["use"] = "sig"
+        self.jwks = {"keys": [jwk_dict]}
+        self.last_nonce: str = ""
         self.user_profile: dict[str, Any] = {
             "sub": "google-sub-123",
             "email": "owner@example.com",
@@ -129,7 +140,33 @@ class _MockGoogleOIDC:
                 if self.path == "/token":
                     length = int(self.headers.get("content-length", "0"))
                     _ = self.rfile.read(length)
-                    body = json.dumps({"access_token": "mock-google-access-token", "token_type": "Bearer"}).encode("utf-8")
+                    now = int(time.time())
+                    claims: dict[str, Any] = {
+                        "iss": "https://accounts.google.com",
+                        "aud": parent.client_id,
+                        "sub": parent.user_profile.get("sub", "google-sub-123"),
+                        "email": parent.user_profile.get("email", "owner@example.com"),
+                        "email_verified": parent.user_profile.get("email_verified", True),
+                        "name": parent.user_profile.get("name", "Vault Owner"),
+                        "nonce": parent.last_nonce,
+                        "iat": now,
+                        "exp": now + 600,
+                    }
+                    if "hd" in parent.user_profile:
+                        claims["hd"] = parent.user_profile["hd"]
+                    id_token = jwt.encode(
+                        claims,
+                        parent.priv_key,
+                        algorithm="RS256",
+                        headers={"kid": "mock-google-kid"},
+                    )
+                    body = json.dumps(
+                        {
+                            "access_token": "mock-google-access-token",
+                            "token_type": "Bearer",
+                            "id_token": id_token,
+                        }
+                    ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -141,6 +178,14 @@ class _MockGoogleOIDC:
 
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/jwks":
+                    body = json.dumps(parent.jwks).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if parsed.path == "/userinfo":
                     auth = self.headers.get("Authorization", "")
                     if auth != "Bearer mock-google-access-token":
@@ -213,7 +258,8 @@ def test_oauth_helpers() -> None:
     assert is_google_email_allowed("a@example.com", set(), set()) is False
     assert is_google_email_allowed("a@example.com", {"a@example.com"}, set()) is True
     assert is_google_email_allowed("b@example.com", {"a@example.com"}, set()) is False
-    assert is_google_email_allowed("b@corp.example", set(), {"corp.example"}) is True
+    assert is_google_email_allowed("b@corp.example", set(), {"corp.example"}) is False
+    assert is_google_email_allowed("b@corp.example", set(), {"corp.example"}, hosted_domain="corp.example") is True
     assert is_google_email_allowed("x@other.example", {"*"}, set()) is True
     assert derive_slug_from_email("Alice.Smith+bot@example.com") == "alice.smith-bot"
 
@@ -234,6 +280,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             con.execute(f"CREATE SCHEMA {schema_name}")
         db_url = _pg_db_url_with_schema(base_pg_url, schema_name)
 
+    clear_jwks_cache()
     mock_google = _MockGoogleOIDC()
     port = _free_port()
     data_dir = tmp_path / f"vault_{backend}"
@@ -295,14 +342,14 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             google_auth_endpoint=f"{mock_google.base_url}/auth",
             google_token_endpoint=f"{mock_google.base_url}/token",
             google_userinfo_endpoint=f"{mock_google.base_url}/userinfo",
+            google_jwks_url=f"{mock_google.base_url}/jwks",
         )
         server, thread, base = _start_app(settings)
         try:
             with httpx.Client(base_url=base, timeout=10.0, follow_redirects=False) as client:
                 # 2. Discovery metadata & WWW-Authenticate header
                 hz = client.get("/healthz").json()
-                assert hz["oauth_enabled"] is True
-                assert hz["google_oidc_enabled"] is True
+                assert hz == {"status": "ok"}
 
                 unauth = client.post("/mcp", json={})
                 assert unauth.status_code == 401
@@ -351,10 +398,18 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                 assert r_auth.status_code == 302
                 assert r_auth.headers["location"].startswith("/login?next=")
 
-                # Open redirect protection on /login
+                # Open redirect protection on /login (with CSRF token)
+                login_page = client.get("/login")
+                assert login_page.status_code == 200
+                login_csrf = _extract_csrf(login_page.text)
                 r_login_redir = client.post(
                     "/login",
-                    data={"username": "admin", "password": "local-admin-password-123", "next": "https://evil.example/phish"},
+                    data={
+                        "csrf": login_csrf,
+                        "username": "admin",
+                        "password": "local-admin-password-123",
+                        "next": "https://evil.example/phish",
+                    },
                 )
                 assert r_login_redir.status_code == 302
                 assert r_login_redir.headers["location"] == "/devices"
@@ -444,6 +499,15 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                     data={"grant_type": "refresh_token", "refresh_token": new_refresh, "client_id": client_id},
                 )
                 assert after_family_revoke.status_code == 400
+                # P1-S2: replay revocation MUST also revoke issued access tokens in the family
+                assert (
+                    client.post(
+                        "/mcp",
+                        headers={"Authorization": f"Bearer {pkce_access}"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    ).status_code
+                    == 401
+                )
 
                 # 6. Google OIDC end-to-end (admin email promoted to admin, disallowed & unverified blocked)
                 with httpx.Client(base_url=base, timeout=10.0, follow_redirects=False) as g_client:
@@ -451,6 +515,7 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                     assert g_start.status_code == 302
                     g_qs = urllib.parse.parse_qs(urllib.parse.urlparse(g_start.headers["location"]).query)
                     state_val = g_qs["state"][0]
+                    mock_google.last_nonce = g_qs["nonce"][0]
 
                     # Disallowed email -> 403
                     mock_google.user_profile = {
@@ -529,11 +594,10 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                     )
                     assert denied_poll.status_code == 400 and denied_poll.json()["error"] == "access_denied"
 
-                    # 8. ZERO-DATA-LOSS VERIFICATION across ALL token types
+                    # 8. ZERO-DATA-LOSS VERIFICATION across ALL active token types
                     for tok_name, tok in (
                         ("legacy", legacy_tok),
                         ("cli", cli_token),
-                        ("oauth_pkce", pkce_access),
                         ("device_flow_google", device_access),
                     ):
                         idx = _mcp_call(client, tok, "memory_index", {"include_superseded": True})
@@ -580,9 +644,17 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
                     member_p = auth_seed.create_principal("member-ui", display_name="Member UI", role="agent")
                     auth_seed.set_principal_password(member_p["slug"], hash_password("member-pass-1234"))
                     with httpx.Client(base_url=base, timeout=15.0, follow_redirects=False) as m_client:
+                        m_login_get = m_client.get("/login?next=/devices")
+                        assert m_login_get.status_code == 200
+                        m_login_csrf = _extract_csrf(m_login_get.text)
                         m_login = m_client.post(
                             "/login",
-                            data={"username": "member-ui", "password": "member-pass-1234", "next": "/devices"},
+                            data={
+                                "csrf": m_login_csrf,
+                                "username": "member-ui",
+                                "password": "member-pass-1234",
+                                "next": "/devices",
+                            },
                         )
                         assert m_login.status_code == 302
                         m_page = m_client.get("/devices")

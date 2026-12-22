@@ -10,14 +10,14 @@ import re
 import sqlite3
 import struct
 import threading
-import urllib.error
 import urllib.request
 from array import array
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from operator import mul
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
 import numpy as np
 
 from .config import Settings
@@ -50,8 +50,13 @@ def unpack_vector(blob: bytes) -> array:
 
 
 def dot_product(a: Iterable[float], b: Iterable[float]) -> float:
-    """Compute dot product of two equal-length vectors."""
-    return float(sum(map(mul, a, b)))
+    """Compute dot product of two equal-length vectors; raises ValueError on mismatch."""
+    if hasattr(a, "__len__") and hasattr(b, "__len__") and len(a) != len(b):  # type: ignore[arg-type]
+        raise ValueError(f"vector dimension mismatch: {len(a)} != {len(b)}")  # type: ignore[arg-type]
+    total = 0.0
+    for x, y in zip(a, b, strict=True):
+        total += x * y
+    return float(total)
 
 
 class EmbeddingProvider(Protocol):
@@ -77,12 +82,22 @@ class Model2VecProvider:
     250k-500k word matrix and Rust trie into memory.
     """
 
-    def __init__(self, model_name: str, cache_dir: Path, dim: int = 256, max_chars: int = 4096) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        cache_dir: Path,
+        dim: int = 256,
+        max_chars: int = 4096,
+        word_cache_size: int = 8192,
+    ) -> None:
         self.model_name = model_name
         self.cache_dir = Path(cache_dir)
         self.dim = int(dim)
         self.max_chars = int(max_chars)
+        self._word_cache_size = max(128, int(word_cache_size))
         self._lock = threading.Lock()
+        self._read_cond = threading.Condition(self._lock)
+        self._active_reads: int = 0
         self._con: sqlite3.Connection | None = None
         self._fd: int | None = None
         self._unk_id: int = 0
@@ -91,7 +106,7 @@ class Model2VecProvider:
         self._base_off: int = 0
         self._np_dtype: Any = np.float32
         self._row_bytes: int = self.dim * 4
-        self._word_cache: dict[str, tuple[int, ...]] = {}
+        self._word_cache: OrderedDict[str, tuple[int, ...]] = OrderedDict()
 
     @property
     def _model_dir(self) -> Path:
@@ -160,52 +175,10 @@ class Model2VecProvider:
     def _open_handles(self) -> None:
         if self._con is not None and self._fd is not None:
             return
-        with self._lock:
+        with self._read_cond:
             if self._con is not None and self._fd is not None:
                 return
-            sf_path, vdb_path = self._ensure_files()
-            con = sqlite3.connect(f"file:{vdb_path}?mode=ro", uri=True, check_same_thread=False)
-            con.execute("PRAGMA cache_size = -2000;")
-            unk_row = con.execute("SELECT v FROM meta WHERE k='unk_id'").fetchone()
-            max_row = con.execute("SELECT v FROM meta WHERE k='max_len'").fetchone()
-            self._unk_id = int(unk_row[0]) if unk_row else 0
-            raw_max = int(max_row[0]) if max_row else 24
-            self._max_len = max(1, min(raw_max, 24))
-
-            fd = os.open(str(sf_path), os.O_RDONLY)
-            try:
-                header_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
-                header = json.loads(os.pread(fd, header_len, 8).decode("utf-8"))
-                meta = header.get("embeddings")
-                if meta is None:
-                    for key, val in header.items():
-                        if key != "__metadata__":
-                            meta = val
-                            break
-                if meta is None:
-                    raise RuntimeError(f"No embedding tensor found in {sf_path}")
-                rows, dim = meta["shape"]
-                dtype_name = meta.get("dtype", "F32")
-                if dtype_name == "F16":
-                    np_dtype = np.float16
-                    elem_bytes = 2
-                elif dtype_name == "F32":
-                    np_dtype = np.float32
-                    elem_bytes = 4
-                else:
-                    raise RuntimeError(f"Unsupported safetensors dtype '{dtype_name}' in {sf_path}")
-                self._rows = int(rows)
-                self.dim = int(dim)
-                self._np_dtype = np_dtype
-                self._row_bytes = self.dim * elem_bytes
-                self._base_off = 8 + int(header_len) + int(meta["data_offsets"][0])
-            except Exception:
-                os.close(fd)
-                con.close()
-                raise
-
-            self._con = con
-            self._fd = fd
+            self._open_handles_locked()
 
     @staticmethod
     def _viterbi_word(s: str, hits: dict[str, tuple[int, float]], unk_id: int, max_len: int) -> tuple[int, ...]:
@@ -256,7 +229,9 @@ class Model2VecProvider:
             words = [w for w in spaced.split() if w]
             tokenized_words.append(words)
             for w in words:
-                if w not in self._word_cache:
+                if w in self._word_cache:
+                    self._word_cache.move_to_end(w)
+                else:
                     missing.add(w)
 
         if missing:
@@ -281,11 +256,11 @@ class Model2VecProvider:
                 ):
                     hits[piece] = (int(tid), float(sc))
 
-            if len(self._word_cache) > 8192:
-                self._word_cache.clear()
-
             for w, s in prepared.items():
                 self._word_cache[w] = self._viterbi_word(s, hits, self._unk_id, self._max_len)
+                self._word_cache.move_to_end(w)
+                while len(self._word_cache) > self._word_cache_size:
+                    self._word_cache.popitem(last=False)
 
         result: list[list[int]] = []
         for words in tokenized_words:
@@ -299,33 +274,99 @@ class Model2VecProvider:
         if not texts:
             return []
         self._open_handles()
-        with self._lock:
+        # Hold the lock only for SQLite tokenization/cache access and snapshot of fd metadata;
+        # release it during thread-safe os.pread and NumPy math.
+        with self._read_cond:
+            if self._con is None or self._fd is None:
+                self._open_handles_locked()
             assert self._fd is not None
             token_lists = self._tokenize_batch(texts)
-            unique_ids: list[int] = sorted({tid for ids in token_lists for tid in ids if 0 <= tid < self._rows})
+            fd = self._fd
+            rows = self._rows
+            row_bytes = self._row_bytes
+            base_off = self._base_off
+            np_dtype = self._np_dtype
+            dim = self.dim
+            self._active_reads += 1
+
+        try:
+            unique_ids: list[int] = sorted({tid for ids in token_lists for tid in ids if 0 <= tid < rows})
             row_map: dict[int, np.ndarray] = {}
             for tid in unique_ids:
-                raw = os.pread(self._fd, self._row_bytes, self._base_off + tid * self._row_bytes)
-                row_map[tid] = np.frombuffer(raw, dtype=self._np_dtype).astype(np.float32)
+                raw = os.pread(fd, row_bytes, base_off + tid * row_bytes)
+                row_map[tid] = np.frombuffer(raw, dtype=np_dtype).astype(np.float32)
 
-        out: list[list[float]] = []
-        for ids in token_lists:
-            valid = [row_map[tid] for tid in ids if tid in row_map]
-            if not valid:
-                out.append([0.0] * self.dim)
-                continue
-            vec = np.mean(valid, axis=0)
-            norm = float(np.linalg.norm(vec))
-            if norm > 0.0:
-                vec = vec / norm
-            out.append(vec.tolist())
-        return out
+            out: list[list[float]] = []
+            for ids in token_lists:
+                valid = [row_map[tid] for tid in ids if tid in row_map]
+                if not valid:
+                    out.append([0.0] * dim)
+                    continue
+                vec = np.mean(valid, axis=0)
+                norm = float(np.linalg.norm(vec))
+                if norm > 0.0:
+                    vec = vec / norm
+                out.append(vec.tolist())
+            return out
+        finally:
+            with self._read_cond:
+                self._active_reads -= 1
+                if self._active_reads == 0:
+                    self._read_cond.notify_all()
+
+    def _open_handles_locked(self) -> None:
+        sf_path, vdb_path = self._ensure_files()
+        con = sqlite3.connect(f"file:{vdb_path}?mode=ro", uri=True, check_same_thread=False)
+        con.execute("PRAGMA cache_size = -2000;")
+        unk_row = con.execute("SELECT v FROM meta WHERE k='unk_id'").fetchone()
+        max_row = con.execute("SELECT v FROM meta WHERE k='max_len'").fetchone()
+        self._unk_id = int(unk_row[0]) if unk_row else 0
+        raw_max = int(max_row[0]) if max_row else 24
+        self._max_len = max(1, min(raw_max, 24))
+
+        fd = os.open(str(sf_path), os.O_RDONLY)
+        try:
+            header_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+            header = json.loads(os.pread(fd, header_len, 8).decode("utf-8"))
+            meta = header.get("embeddings")
+            if meta is None:
+                for key, val in header.items():
+                    if key != "__metadata__":
+                        meta = val
+                        break
+            if meta is None:
+                raise RuntimeError(f"No embedding tensor found in {sf_path}")
+            rows, dim = meta["shape"]
+            dtype_name = meta.get("dtype", "F32")
+            np_dtype: Any
+            if dtype_name == "F16":
+                np_dtype = np.float16
+                elem_bytes = 2
+            elif dtype_name == "F32":
+                np_dtype = np.float32
+                elem_bytes = 4
+            else:
+                raise RuntimeError(f"Unsupported safetensors dtype '{dtype_name}' in {sf_path}")
+            self._rows = int(rows)
+            self.dim = int(dim)
+            self._np_dtype = np_dtype
+            self._row_bytes = self.dim * elem_bytes
+            self._base_off = 8 + int(header_len) + int(meta["data_offsets"][0])
+        except Exception:
+            os.close(fd)
+            con.close()
+            raise
+
+        self._con = con
+        self._fd = fd
 
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
 
     def close(self) -> None:
-        with self._lock:
+        with self._read_cond:
+            while self._active_reads > 0:
+                self._read_cond.wait()
             if self._con is not None:
                 self._con.close()
                 self._con = None
@@ -378,9 +419,13 @@ class FastEmbedProvider:
             vecs = list(model.query_embed(text))
         return vecs[0].tolist()
 
+    def close(self) -> None:
+        with self._lock:
+            self._model = None
+
 
 class OpenAICompatibleEmbeddingProvider:
-    """HTTP /v1/embeddings client using Python stdlib urllib."""
+    """HTTP /v1/embeddings client using a persistent httpx.Client with keep-alive."""
 
     def __init__(
         self,
@@ -399,6 +444,31 @@ class OpenAICompatibleEmbeddingProvider:
         self.model_name = model_name.strip()
         self.dim = int(dim)
         self.timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is not None:
+            return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = httpx.Client(
+                    timeout=self.timeout,
+                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                )
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+
+    def __enter__(self) -> OpenAICompatibleEmbeddingProvider:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -409,18 +479,22 @@ class OpenAICompatibleEmbeddingProvider:
             endpoint = f"{self.base_url}/embeddings"
         else:
             endpoint = f"{self.base_url}/v1/embeddings"
-        payload = json.dumps({"model": self.model_name, "input": list(texts)}).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        client = self._get_client()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise EmbeddingError(f"Embedding HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            resp = client.post(
+                endpoint,
+                json={"model": self.model_name, "input": list(texts)},
+                headers=headers,
+            )
+            if resp.status_code >= 400:
+                raise EmbeddingError(f"Embedding HTTP {resp.status_code}: {resp.text}")
+            body = resp.json()
+        except EmbeddingError:
+            raise
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError) as exc:
             raise EmbeddingError(f"Embeddings request failed: {exc}") from exc
 
         try:

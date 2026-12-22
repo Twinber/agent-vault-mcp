@@ -13,7 +13,7 @@ import httpx
 import pytest
 import uvicorn
 
-from agent_vault_mcp.asset_store import AssetStore
+from agent_vault_mcp.asset_store import AssetStore, _sign_media_token
 from agent_vault_mcp.cli import main as cli_main
 from agent_vault_mcp.config import Settings
 from agent_vault_mcp.memory_store import MemoryStore
@@ -159,10 +159,18 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         store.verify_signed_token(priv_tok["token"] + "tamper")
 
-    # Expired token rejected
-    expired_tok = store.create_signed_token(priv_media_id, public_only=False, ttl=-10)
-    # force expiry manually by crafting expired payload check via ttl override
-    assert expired_tok["expires_at"] >= int(time.time())  # min clamped to 30
+    # TTL clamping (min 30s, max 3600s)
+    min_tok = store.create_signed_token(priv_media_id, public_only=False, ttl=-10)
+    assert min_tok["expires_at"] >= int(time.time()) + 25
+    max_tok = store.create_signed_token(priv_media_id, public_only=False, ttl=86400 * 30)
+    assert max_tok["expires_at"] <= int(time.time()) + 3605
+
+    # Real expired signed token MUST be rejected
+    expired_token = _sign_media_token(
+        store._signing_key, priv_media_id, int(time.time()) - 10, scope="pub"
+    )
+    with pytest.raises(ValueError, match="expired"):
+        store.verify_signed_token(expired_token)
 
     pub_full = store.get(pub_entry["uid"])
     pub_tok = store.create_signed_token(pub_full["media"][0]["media_id"], public_only=True)
@@ -203,7 +211,9 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             raise RuntimeError("Uvicorn test server failed to start")
 
         with httpx.Client(base_url=base, timeout=10.0) as client:
-            assert client.get("/healthz").json()["status"] == "ok"
+            hz = client.get("/healthz")
+            assert hz.status_code == 200
+            assert hz.json() == {"status": "ok"}
             assert client.post("/mcp", json={}).status_code == 401
             assert client.post("/assets/upload").status_code == 401
 
@@ -383,6 +393,8 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             dl_resp = client.get(signed_payload["url"])
             assert dl_resp.status_code == 200
             assert dl_resp.content == b"SECRET_IMAGE_BYTES"
+            assert dl_resp.headers["x-content-type-options"] == "nosniff"
+            assert "sandbox" in dl_resp.headers.get("content-security-policy", "")
 
         # 8. CLI backup & verify
         monkeypatch.setenv("AGENT_VAULT_DATA_DIR", str(settings.data_dir))
@@ -397,6 +409,7 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_rrf_fusion_and_model2vec_spanish(tmp_path: Path) -> None:
     import math
     import os
+
     from agent_vault_mcp.embeddings import Model2VecProvider
     from agent_vault_mcp.hybrid import fuse_rrf
 
@@ -426,7 +439,7 @@ def test_rrf_fusion_and_model2vec_spanish(tmp_path: Path) -> None:
     assert len(q) == 256
 
     def _cos(a: list[float], b: list[float]) -> float:
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
         na = math.sqrt(sum(x * x for x in a))
         nb = math.sqrt(sum(y * y for y in b))
         return dot / (na * nb)
@@ -438,6 +451,7 @@ def test_postgres_pgvector_hybrid_optional(tmp_path: Path, monkeypatch: pytest.M
     import os
     import uuid
     from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
     import psycopg
 
     base_db_url = os.environ.get("AGENT_VAULT_TEST_DATABASE_URL", "").strip()
@@ -463,6 +477,7 @@ def _run_postgres_pgvector_hybrid_optional(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_url: str
 ) -> None:
     import os
+
     from agent_vault_mcp.embeddings import Model2VecProvider
     from agent_vault_mcp.pg_asset_store import PostgresAssetStore
     from agent_vault_mcp.pg_memory_store import PostgresMemoryStore

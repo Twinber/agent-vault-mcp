@@ -10,8 +10,9 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
@@ -446,9 +447,9 @@ def test_store_composite_sha256_and_isolation(vault_backend: tuple[str, Any, Any
     assert mem.get(b1["uid"], is_admin=True)["uid"] == b1["uid"]
 
     # Asset isolation checks.
-    f_priv = ast.save_upload("private", "bob_secret.txt", b"top secret bytes")
-    f_pub = ast.save_upload("public", "bob_open.txt", b"open bytes")
-    f_sh = ast.save_upload("shared", "bob_team.txt", b"team bytes")
+    f_priv = ast.save_upload("private", "bob_secret.txt", b"top secret bytes", owner_id=bob["id"])
+    f_pub = ast.save_upload("public", "bob_open.txt", b"open bytes", owner_id=bob["id"])
+    f_sh = ast.save_upload("shared", "bob_team.txt", b"team bytes", owner_id=bob["id"])
 
     ast_priv = ast.register("Bob Secret Asset", "private", [{"rel_path": f_priv["rel_path"]}], description="secretword", owner_id=bob["id"], visibility="private")
     ast_pub = ast.register("Bob Public Asset", "public", [{"rel_path": f_pub["rel_path"]}], description="openword", owner_id=bob["id"], visibility="public")
@@ -1152,9 +1153,14 @@ def test_remote_cli_device_login_flow(
             assert code_ready.wait(timeout=10.0), "Device code was never printed to stderr"
             user_code = captured_code[0]
             with httpx.Client(base_url=base_url, timeout=10.0, follow_redirects=False) as client:
+                login_get = client.get("/login?next=/device")
+                assert login_get.status_code == 200
+                m_csrf = _re.search(r"name='csrf'\s+value='([^']+)'", login_get.text)
+                assert m_csrf, f"Login CSRF not found: {login_get.text[:300]}"
                 login_post = client.post(
                     "/login",
                     data={
+                        "csrf": m_csrf.group(1),
                         "username": "devuser",
                         "password": "correct-horse-battery-staple",
                         "next": "/device",
@@ -1215,7 +1221,7 @@ def test_memory_graph_parity_and_isolation(
     full_admin_scope = AuthContext(alice["id"], "alice", "admin", "t2", "ops", frozenset({"read", "write", "admin"}))
     assert is_admin_context(rw_admin_role) is False
     assert is_admin_context(full_admin_scope) is True
-    assert is_admin_context(None) is True
+    assert is_admin_context(None) is False
 
     a1 = mem.append("Alice Graph One", "alpha star node", scope="note", owner_id=alice["id"], visibility="private")
     a2 = mem.append("Alice Graph Two", "alpha comet node", scope="project", owner_id=alice["id"], visibility="private")

@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import hmac
 import logging
 import mimetypes
-import os
 import time
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import psycopg
-from pgvector.psycopg import register_vector
-from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-from .asset_store import _sanitize_segment, _sha256_file
+from .asset_store import (
+    _GENERIC_ASSET_PATH_ERROR,
+    DEFAULT_MAX_SIGNED_URL_TTL,
+    _atomic_save_upload,
+    _check_token_scope_access,
+    _compute_token_scope,
+    _dedupe_media_items,
+    _escape_like_prefix,
+    _is_within_owner_collection,
+    _parse_signed_token,
+    _path_matches_collection,
+    _sanitize_segment,
+    _sha256_file,
+    _sign_media_token,
+)
+from .db_pool import pg_conn, pg_repeatable_read_conn
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
 from .multiuser import (
@@ -27,6 +40,7 @@ from .multiuser import (
     normalize_resource_type,
     normalize_visibility,
 )
+from .oauth import derive_subkey
 from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
 
 logger = logging.getLogger(__name__)
@@ -65,8 +79,10 @@ ALTER TABLE asset_entry ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAUL
 CREATE INDEX IF NOT EXISTS idx_pg_asset_collection ON asset_entry(collection);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_kind ON asset_entry(kind);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_owner ON asset_entry(owner_id);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_owner_ts ON asset_entry(owner_id, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_visibility ON asset_entry(visibility);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_ts ON asset_entry(ts DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_uid_pattern ON asset_entry (uid text_pattern_ops);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_tsv ON asset_entry USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_pg_asset_embedding ON asset_entry USING hnsw (embedding vector_cosine_ops);
 
@@ -83,12 +99,15 @@ CREATE TABLE IF NOT EXISTS asset_media (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pg_asset_media_entry ON asset_media(entry_id);
+CREATE INDEX IF NOT EXISTS idx_pg_asset_media_rel_path ON asset_media(rel_path);
 
 CREATE TABLE IF NOT EXISTS asset_tag (
     entry_id BIGINT NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
     tag      TEXT NOT NULL,
     PRIMARY KEY (entry_id, tag)
 );
+
+CREATE INDEX IF NOT EXISTS idx_pg_asset_tag_tag ON asset_tag(tag);
 
 CREATE TABLE IF NOT EXISTS resource_grant (
     resource_type        TEXT NOT NULL,
@@ -116,27 +135,39 @@ class PostgresAssetStore:
         signed_url_ttl: int = 300,
         embedder: EmbeddingProvider | None = None,
         embedding_dim: int = 256,
+        pool: ConnectionPool[Any] | None = None,
+        max_signed_url_ttl: int = DEFAULT_MAX_SIGNED_URL_TTL,
     ) -> None:
         self.database_url = database_url
+        self.pool = pool
         self.assets_root = Path(assets_root).resolve()
         self.assets_root.mkdir(parents=True, exist_ok=True)
         self.private_collections = {c.lower() for c in private_collections}
-        self._signing_key = signing_secret.encode("utf-8")
-        self.signed_url_ttl = max(30, int(signed_url_ttl))
+        self._signing_key = derive_subkey(signing_secret, "signed-url")
+        self.max_signed_url_ttl = max(30, min(int(max_signed_url_ttl), DEFAULT_MAX_SIGNED_URL_TTL))
+        self.signed_url_ttl = max(30, min(int(signed_url_ttl), self.max_signed_url_ttl))
         self.embedder = embedder
         self.embedding_dim = int(embedder.dim if embedder else embedding_dim)
 
-        with psycopg.connect(self.database_url, autocommit=True) as con:
+        with self._connect(register_pgvector=False, autocommit=True) as con:
             con.execute("CREATE EXTENSION IF NOT EXISTS vector")
         with self._connect() as con:
             con.execute(_asset_schema_sql(self.embedding_dim))
             self._backfill_kinds(con)
             con.commit()
 
-    def _connect(self) -> psycopg.Connection[dict[str, Any]]:
-        con = psycopg.connect(self.database_url, row_factory=dict_row)
-        register_vector(con)
-        return con
+    def _connect(
+        self,
+        *,
+        register_pgvector: bool = True,
+        autocommit: bool = False,
+    ) -> AbstractContextManager[psycopg.Connection[dict[str, Any]]]:
+        return pg_conn(
+            self.database_url,
+            pool=self.pool,
+            register_pgvector=register_pgvector,
+            autocommit=autocommit,
+        )
 
     def _backfill_kinds(self, con: psycopg.Connection[dict[str, Any]]) -> None:
         rows = con.execute(
@@ -153,13 +184,14 @@ class PostgresAssetStore:
             WHERE e.kind = 'other'
             """
         ).fetchall()
+        updates: list[tuple[str, int]] = []
         for r in rows:
             derived = classify_asset_kind(r["mime_type"], r["rel_path"])
             if derived != "other":
-                con.execute(
-                    "UPDATE asset_entry SET kind = %s WHERE id = %s",
-                    (derived, r["id"]),
-                )
+                updates.append((derived, int(r["id"])))
+        if updates:
+            with con.cursor() as cur:
+                cur.executemany("UPDATE asset_entry SET kind = %s WHERE id = %s", updates)
 
     def _tags_for_entry_ids(
         self, con: psycopg.Connection[dict[str, Any]], entry_ids: list[int]
@@ -246,7 +278,7 @@ class PostgresAssetStore:
             grants,
             is_admin=is_admin,
         ):
-            raise PermissionError(f"Access denied to asset '{row['uid']}'")
+            raise PermissionError("Access denied to asset")
 
     def _resolve_uid_row(
         self,
@@ -268,8 +300,8 @@ class PostgresAssetStore:
             return exact
         vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
         matches = con.execute(
-            f"SELECT e.id, e.uid, e.collection, e.kind, e.title, e.description, e.tags_text, e.owner_id, e.visibility, e.ts, e.created_at FROM asset_entry e WHERE e.uid LIKE %s{vis_sql} LIMIT 5",
-            [f"{clean}%", *vis_params],
+            f"SELECT e.id, e.uid, e.collection, e.kind, e.title, e.description, e.tags_text, e.owner_id, e.visibility, e.ts, e.created_at FROM asset_entry e WHERE e.uid LIKE %s ESCAPE '\\'{vis_sql} LIMIT 5",
+            [_escape_like_prefix(clean), *vis_params],
         ).fetchall()
         if not matches:
             raise ValueError(f"Asset entry not found for uid '{clean}'")
@@ -283,34 +315,45 @@ class PostgresAssetStore:
         filename: str,
         data: bytes,
         mime_type: str | None = None,
+        *,
+        owner_id: str = DEFAULT_OWNER_ID,
     ) -> dict[str, Any]:
-        """Atomically persist uploaded bytes inside assets_root/<collection>/<filename>."""
-        safe_col = _sanitize_segment(collection.lower(), "public")
-        safe_name = _sanitize_segment(Path(filename).name, "upload.bin")
-        dest_dir = self.assets_root / safe_col
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        """Atomically persist uploaded bytes inside assets_root/<owner_id>/<collection>/<filename>."""
+        return _atomic_save_upload(
+            self.assets_root,
+            collection,
+            filename,
+            data,
+            mime_type,
+            owner_id=owner_id,
+        )
 
-        dest = dest_dir / safe_name
-        if dest.exists():
-            stem = dest.stem
-            suffix = dest.suffix
-            short_hash = hashlib.sha256(data).hexdigest()[:8]
-            dest = dest_dir / f"{stem}_{short_hash}{suffix}"
+    def delete_file_if_unreferenced(self, rel_path: str) -> bool:
+        """Delete a file inside assets_root only if no asset_media row references it."""
+        try:
+            abs_path = self.resolve_safe_path(rel_path)
+        except ValueError:
+            return False
+        norm_rel = abs_path.relative_to(self.assets_root).as_posix()
+        with self._connect(register_pgvector=False) as con:
+            row = con.execute(
+                "SELECT 1 FROM asset_media WHERE rel_path = %s OR rel_path = %s LIMIT 1",
+                (norm_rel, rel_path.strip()),
+            ).fetchone()
+        if row is not None or not abs_path.is_file():
+            return False
+        try:
+            abs_path.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            logger.warning("Failed to remove unreferenced upload %s: %s", norm_rel, exc)
+            return False
 
-        tmp_path = dest.with_suffix(dest.suffix + ".tmp")
-        tmp_path.write_bytes(data)
-        os.replace(tmp_path, dest)
-
-        rel_path = dest.relative_to(self.assets_root).as_posix()
-        digest = hashlib.sha256(data).hexdigest()
-        guessed_mime = mime_type or mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
-        return {
-            "collection": safe_col,
-            "rel_path": rel_path,
-            "mime_type": guessed_mime,
-            "sha256": digest,
-            "size_bytes": len(data),
-        }
+    def _cleanup_media_files(self, media_items: Iterable[dict[str, Any]]) -> None:
+        for item in media_items:
+            rel = str(item.get("rel_path", "")).strip()
+            if rel:
+                self.delete_file_if_unreferenced(rel)
 
     def register(
         self,
@@ -323,101 +366,165 @@ class PostgresAssetStore:
         kind: str | None = None,
         owner_id: str = DEFAULT_OWNER_ID,
         visibility: str = "private",
+        *,
+        is_admin: bool = False,
+        allow_collection_mismatch: bool = False,
+        cleanup_on_error: bool = False,
     ) -> dict[str, Any]:
-        """Register an asset entry and verify all referenced files exist inside assets_root."""
-        clean_title = title.strip()
-        clean_col = _sanitize_segment(collection.lower(), "public")
-        if not clean_title:
-            raise ValueError("title must not be empty")
-        if not media_items:
-            raise ValueError("media_items must contain at least one file")
-        clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
-        clean_visibility = normalize_visibility(visibility)
+        """Register an asset entry, verifying ownership boundaries and recomputing hashes from disk."""
+        raw_items = list(media_items or [])
+        try:
+            clean_title = title.strip()
+            clean_col = _sanitize_segment(collection.lower(), "public")
+            if not clean_title:
+                raise ValueError("title must not be empty")
+            if not raw_items:
+                raise ValueError("media_items must contain at least one file")
+            clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+            safe_owner = _sanitize_segment(clean_owner, DEFAULT_OWNER_ID)
+            clean_visibility = normalize_visibility(visibility)
 
-        validated_media: list[dict[str, Any]] = []
-        for item in media_items:
-            rel_path = str(item.get("rel_path", "")).strip()
-            abs_path = self.resolve_safe_path(rel_path)
-            if not abs_path.is_file():
-                raise ValueError(f"Asset file does not exist: {rel_path}")
-            sha256 = str(item.get("sha256") or _sha256_file(abs_path))
-            size_bytes = int(item.get("size_bytes") or abs_path.stat().st_size)
-            mime_type = str(
-                item.get("mime_type")
-                or mimetypes.guess_type(abs_path.name)[0]
-                or "application/octet-stream"
-            )
-            validated_media.append(
-                {
-                    "role": str(item.get("role", "file")).strip() or "file",
-                    "label": str(item.get("label", "")).strip(),
-                    "rel_path": rel_path,
-                    "mime_type": mime_type,
-                    "sha256": sha256,
-                    "size_bytes": size_bytes,
-                }
-            )
+            validated_media: list[dict[str, Any]] = []
+            for item in raw_items:
+                rel_path = str(item.get("rel_path", "")).strip()
+                try:
+                    abs_path = self.resolve_safe_path(rel_path)
+                except ValueError as exc:
+                    if not is_admin:
+                        raise PermissionError(_GENERIC_ASSET_PATH_ERROR) from exc
+                    raise
+                if not is_admin:
+                    if not _is_within_owner_collection(
+                        abs_path, self.assets_root, safe_owner, clean_col
+                    ) or not abs_path.is_file():
+                        raise PermissionError(_GENERIC_ASSET_PATH_ERROR)
+                else:
+                    if not abs_path.is_file():
+                        raise ValueError(f"Asset file does not exist: {rel_path}")
+                    if not allow_collection_mismatch and not _path_matches_collection(
+                        abs_path, self.assets_root, clean_col
+                    ):
+                        raise ValueError("Asset collection does not match file path")
 
-        if kind is not None and kind.strip():
-            entry_kind = kind.strip().lower()
-            if entry_kind not in ASSET_KINDS:
-                raise ValueError(f"Invalid asset kind '{entry_kind}'. Allowed: {', '.join(ASSET_KINDS)}")
-        else:
-            entry_kind = classify_asset_kind(validated_media[0]["mime_type"], validated_media[0]["rel_path"])
-
-        clean_tags, _ = normalize_tags(tags, max_tags=32)
-        tags_text = " ".join(clean_tags)
-        clean_desc = description.strip()
-
-        now_utc = datetime.now(timezone.utc)
-        entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
-        created_at = now_utc.isoformat(timespec="seconds")
-        base_seed = f"{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
-
-        with self._connect() as con:
-            uid = hashlib.sha256(base_seed.encode("utf-8")).hexdigest()[:10]
-            counter = 1
-            while con.execute("SELECT 1 FROM asset_entry WHERE uid = %s", (uid,)).fetchone():
-                counter += 1
-                uid = hashlib.sha256(f"{base_seed}\n{counter}".encode("utf-8")).hexdigest()[:10]
-
-            row = con.execute(
-                """
-                INSERT INTO asset_entry (
-                    uid, collection, kind, title, description, tags_text, owner_id, visibility, ts, created_at
+                norm_rel_path = abs_path.relative_to(self.assets_root).as_posix()
+                # Always recompute integrity metadata directly from disk.
+                sha256 = _sha256_file(abs_path)
+                size_bytes = abs_path.stat().st_size
+                mime_type = str(
+                    item.get("mime_type")
+                    or mimetypes.guess_type(abs_path.name)[0]
+                    or "application/octet-stream"
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-                """,
-                (
-                    uid,
-                    clean_col,
-                    entry_kind,
-                    clean_title,
-                    clean_desc,
-                    tags_text,
-                    clean_owner,
-                    clean_visibility,
-                    entry_ts,
-                    created_at,
-                ),
-            ).fetchone()
-            entry_id = row["id"]
-            for m in validated_media:
-                con.execute(
+                validated_media.append(
+                    {
+                        "role": str(item.get("role", "file")).strip() or "file",
+                        "label": str(item.get("label", "")).strip(),
+                        "rel_path": norm_rel_path,
+                        "mime_type": mime_type,
+                        "sha256": sha256,
+                        "size_bytes": size_bytes,
+                    }
+                )
+
+            validated_media, deduplicated_media = _dedupe_media_items(validated_media)
+
+            if kind is not None and kind.strip():
+                entry_kind = kind.strip().lower()
+                if entry_kind not in ASSET_KINDS:
+                    raise ValueError(
+                        f"Invalid asset kind '{entry_kind}'. Allowed: {', '.join(ASSET_KINDS)}"
+                    )
+            else:
+                entry_kind = classify_asset_kind(
+                    validated_media[0]["mime_type"], validated_media[0]["rel_path"]
+                )
+
+            clean_tags, _ = normalize_tags(tags, max_tags=32)
+            tags_text = " ".join(clean_tags)
+            clean_desc = description.strip()
+
+            now_utc = datetime.now(UTC)
+            entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
+            created_at = now_utc.isoformat(timespec="seconds")
+            base_seed = f"{clean_owner}\n{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
+
+            with self._connect() as con:
+                if not is_admin:
+                    for m in validated_media:
+                        foreign = con.execute(
+                            """
+                            SELECT 1
+                            FROM asset_media m
+                            JOIN asset_entry e ON e.id = m.entry_id
+                            WHERE m.rel_path = %s AND e.owner_id != %s
+                            LIMIT 1
+                            """,
+                            (m["rel_path"], clean_owner),
+                        ).fetchone()
+                        if foreign is not None:
+                            raise PermissionError(_GENERIC_ASSET_PATH_ERROR)
+
+                uid = hashlib.sha256(base_seed.encode("utf-8")).hexdigest()[:10]
+                counter = 1
+                while con.execute("SELECT 1 FROM asset_entry WHERE uid = %s", (uid,)).fetchone():
+                    counter += 1
+                    uid = hashlib.sha256(f"{base_seed}\n{counter}".encode()).hexdigest()[:10]
+
+                row = con.execute(
                     """
-                    INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (entry_id, rel_path) DO NOTHING
+                    INSERT INTO asset_entry (
+                        uid, collection, kind, title, description, tags_text, owner_id, visibility, ts, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (entry_id, m["role"], m["label"], m["rel_path"], m["mime_type"], m["sha256"], m["size_bytes"]),
-                )
-            for tag in clean_tags:
-                con.execute(
-                    "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    (entry_id, tag),
-                )
-            con.commit()
+                    (
+                        uid,
+                        clean_col,
+                        entry_kind,
+                        clean_title,
+                        clean_desc,
+                        tags_text,
+                        clean_owner,
+                        clean_visibility,
+                        entry_ts,
+                        created_at,
+                    ),
+                ).fetchone()
+                assert row is not None
+                entry_id = row["id"]
+                inserted_media = 0
+                for m in validated_media:
+                    mcur = con.execute(
+                        """
+                        INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (entry_id, rel_path) DO NOTHING
+                        """,
+                        (
+                            entry_id,
+                            m["role"],
+                            m["label"],
+                            m["rel_path"],
+                            m["mime_type"],
+                            m["sha256"],
+                            m["size_bytes"],
+                        ),
+                    )
+                    if mcur.rowcount:
+                        inserted_media += int(mcur.rowcount)
+                    else:
+                        deduplicated_media += 1
+                for tag in clean_tags:
+                    con.execute(
+                        "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        (entry_id, tag),
+                    )
+                con.commit()
+        except Exception:
+            if cleanup_on_error:
+                self._cleanup_media_files(raw_items)
+            raise
 
         embedded = False
         if self.embedder is not None:
@@ -443,7 +550,8 @@ class PostgresAssetStore:
             "visibility": clean_visibility,
             "title": clean_title,
             "ts": entry_ts,
-            "media_count": len(validated_media),
+            "media_count": inserted_media,
+            "deduplicated_media": deduplicated_media,
             "tags": clean_tags,
             "embedded": embedded,
         }
@@ -457,6 +565,8 @@ class PostgresAssetStore:
         offset: int = 0,
         principal_id: str | None = None,
         is_admin: bool = False,
+        *,
+        include_facets: bool = True,
     ) -> dict[str, Any]:
         """List asset entries filtered optionally by collection, tag, or kind."""
         clamped_limit = max(1, min(int(limit), 100))
@@ -496,20 +606,24 @@ class PostgresAssetStore:
         """
 
         with self._connect() as con:
-            col_rows = con.execute(
-                f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
-                vis_params,
-            ).fetchall()
-            kind_rows = con.execute(
-                f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
-                vis_params,
-            ).fetchall()
-            total = int(con.execute(count_sql, params).fetchone()["c"])
+            if include_facets:
+                col_rows = con.execute(
+                    f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
+                    vis_params,
+                ).fetchall()
+                kind_rows = con.execute(
+                    f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
+                    vis_params,
+                ).fetchall()
+                collections_dict = {r["collection"]: int(r["cnt"]) for r in col_rows}
+                kinds_dict = {r["kind"]: int(r["cnt"]) for r in kind_rows}
+            else:
+                collections_dict = {}
+                kinds_dict = {}
+            total_row = con.execute(count_sql, params).fetchone()
+            total = int(total_row["c"]) if total_row is not None else 0
             rows = con.execute(sql, [*params, clamped_limit, clamped_offset]).fetchall()
             tag_map = self._tags_for_entry_ids(con, [int(r["id"]) for r in rows])
-
-        collections_dict = {r["collection"]: int(r["cnt"]) for r in col_rows}
-        kinds_dict = {r["kind"]: int(r["cnt"]) for r in kind_rows}
         entries = [
             {
                 "uid": r["uid"],
@@ -610,11 +724,11 @@ class PostgresAssetStore:
                         SELECT id, uid, collection, kind, owner_id, visibility, title, description, ts,
                                1.0 - (embedding <=> %s::vector) AS similarity
                         FROM asset_entry
-                        WHERE embedding IS NOT NULL{filter_sql}
+                        WHERE embedding IS NOT NULL AND embedding_model = %s{filter_sql}
                         ORDER BY embedding <=> %s::vector ASC, ts DESC
                         LIMIT %s
                         """,
-                        [q_vec, *filter_params, q_vec, cand_limit],
+                        [q_vec, self.embedder.model_name, *filter_params, q_vec, cand_limit],
                     ).fetchall()
                     vec_rows = [
                         {
@@ -756,7 +870,7 @@ class PostgresAssetStore:
         grantee = (grantee_principal_id or "").strip()
         if not grantee:
             raise ValueError("grantee_principal_id must not be empty")
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(UTC).isoformat(timespec="seconds")
         with self._connect() as con:
             uid = resource_uid.strip()
             if not uid:
@@ -844,26 +958,60 @@ class PostgresAssetStore:
         return [dict(r) for r in rows]
 
     def list_all_minimal(self) -> list[dict[str, Any]]:
-        """Return minimal metadata for all asset entries ordered chronologically."""
+        """Return minimal metadata (including tags) for all asset entries ordered chronologically."""
         with self._connect() as con:
-            return con.execute(
+            rows = con.execute(
                 """
-                SELECT uid, collection, title, description, kind, owner_id, visibility, ts
+                SELECT id, uid, collection, title, description, kind, owner_id, visibility, ts
                 FROM asset_entry
                 ORDER BY ts ASC, id ASC
                 """
             ).fetchall()
+            tags_map = self._tags_for_entry_ids(con, [int(r["id"]) for r in rows])
+        return [
+            {
+                "uid": str(r["uid"]),
+                "collection": str(r["collection"]),
+                "title": str(r["title"]),
+                "description": str(r["description"]),
+                "kind": str(r["kind"]),
+                "owner_id": str(r["owner_id"]),
+                "visibility": str(r["visibility"]),
+                "ts": str(r["ts"]),
+                "tags": tags_map.get(int(r["id"]), []),
+            }
+            for r in rows
+        ]
 
-    def tag_counts(self) -> dict[str, int]:
-        """Return tag usage counts across asset_tag."""
+    def tag_counts(
+        self,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, int]:
+        """Return tag usage counts across visible asset_tag rows."""
+        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
         with self._connect() as con:
-            rows = con.execute(
-                "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag"
-            ).fetchall()
+            if vis_sql:
+                rows = con.execute(
+                    f"""
+                    SELECT t.tag, COUNT(*) AS cnt
+                    FROM asset_tag t
+                    JOIN asset_entry e ON e.id = t.entry_id
+                    WHERE 1=1{vis_sql}
+                    GROUP BY t.tag
+                    ORDER BY cnt DESC, t.tag ASC
+                    """,
+                    vis_params,
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
+                ).fetchall()
         return {r["tag"]: int(r["cnt"]) for r in rows}
 
     def rename_tag(self, old_tag: str, new_tag: str) -> int:
-        """Rewrite asset_tag rows from normalized old_tag to normalized new_tag, avoiding PK conflicts."""
+        """Rewrite asset_tag rows from normalized old_tag to normalized new_tag using set-based SQL."""
         old = normalize_tag(old_tag)
         new = normalize_tag(new_tag)
         if not old or not new:
@@ -872,30 +1020,41 @@ class PostgresAssetStore:
             return 0
 
         with self._connect() as con:
-            entry_rows = con.execute(
-                "SELECT DISTINCT entry_id FROM asset_tag WHERE tag = %s",
-                (old,),
+            affected_rows = con.execute(
+                """
+                WITH affected AS (
+                    SELECT DISTINCT entry_id FROM asset_tag WHERE tag = %s
+                ),
+                ins AS (
+                    INSERT INTO asset_tag (entry_id, tag)
+                    SELECT entry_id, %s FROM affected
+                    ON CONFLICT DO NOTHING
+                ),
+                del AS (
+                    DELETE FROM asset_tag WHERE tag = %s
+                )
+                SELECT entry_id FROM affected
+                """,
+                (old, new, old),
             ).fetchall()
-            affected = len(entry_rows)
-            if entry_rows:
-                for r in entry_rows:
-                    con.execute(
-                        "INSERT INTO asset_tag (entry_id, tag) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                        (r["entry_id"], new),
-                    )
-                con.execute("DELETE FROM asset_tag WHERE tag = %s", (old,))
-                for r in entry_rows:
-                    tag_rows = con.execute(
-                        "SELECT tag FROM asset_tag WHERE entry_id = %s ORDER BY tag ASC",
-                        (r["entry_id"],),
-                    ).fetchall()
-                    tags_text = " ".join(tr["tag"] for tr in tag_rows)
-                    con.execute(
-                        "UPDATE asset_entry SET tags_text = %s WHERE id = %s",
-                        (tags_text, r["entry_id"]),
-                    )
+            affected_ids = [int(r["entry_id"]) for r in affected_rows]
+            if affected_ids:
+                con.execute(
+                    """
+                    UPDATE asset_entry e
+                    SET tags_text = coalesce((
+                            SELECT string_agg(t.tag, ' ' ORDER BY t.tag ASC)
+                            FROM asset_tag t
+                            WHERE t.entry_id = e.id
+                        ), ''),
+                        embedding = NULL,
+                        embedding_model = NULL
+                    WHERE e.id = ANY(%s)
+                    """,
+                    (affected_ids,),
+                )
             con.commit()
-        return affected
+        return len(affected_ids)
 
     def create_signed_token(
         self,
@@ -931,12 +1090,20 @@ class PostgresAssetStore:
 
         self.resolve_safe_path(row["rel_path"])
 
-        effective_ttl = max(30, int(ttl)) if ttl is not None else self.signed_url_ttl
+        effective_ttl = (
+            max(30, min(int(ttl), self.max_signed_url_ttl))
+            if ttl is not None
+            else min(self.signed_url_ttl, self.max_signed_url_ttl)
+        )
         expires_at = int(time.time()) + effective_ttl
-        payload = f"{row['id']}.{expires_at}"
-        sig = hmac.new(self._signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
-        sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-        token = f"{payload}.{sig_b64}"
+        scope = _compute_token_scope(
+            is_private=is_private,
+            visibility=str(row["visibility"]),
+            public_only=public_only,
+            principal_id=principal_id,
+            is_admin=is_admin,
+        )
+        token = _sign_media_token(self._signing_key, int(row["id"]), expires_at, scope=scope)
 
         return {
             "token": token,
@@ -950,33 +1117,35 @@ class PostgresAssetStore:
         }
 
     def verify_signed_token(self, token: str) -> tuple[Path, str]:
-        """Validate an HMAC-SHA256 token and return (absolute_file_path, mime_type)."""
-        parts = token.strip().split(".")
-        if len(parts) != 3:
-            raise ValueError("Malformed signed token")
-        media_str, exp_str, sig_str = parts
-        try:
-            media_id = int(media_str)
-            expires_at = int(exp_str)
-        except ValueError as exc:
-            raise ValueError("Malformed token numbers") from exc
-
-        if time.time() > expires_at:
-            raise ValueError("Signed token has expired")
-
-        payload = f"{media_id}.{expires_at}"
-        expected_sig = hmac.new(self._signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
-        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(sig_str, expected_b64):
-            raise ValueError("Invalid token signature")
+        """Validate an HMAC-SHA256 token, re-check current access, and return (abs_path, mime_type)."""
+        media_id, _expires_at, scope = _parse_signed_token(self._signing_key, token)
 
         with self._connect() as con:
             row = con.execute(
-                "SELECT rel_path, mime_type FROM asset_media WHERE id = %s",
+                """
+                SELECT m.rel_path, m.mime_type, e.uid, e.owner_id, e.visibility, e.collection
+                FROM asset_media m
+                JOIN asset_entry e ON e.id = m.entry_id
+                WHERE m.id = %s
+                """,
                 (media_id,),
             ).fetchone()
-        if row is None:
-            raise ValueError("Media record no longer exists")
+            if row is None:
+                raise ValueError("Media record no longer exists")
+            grants = (
+                self._grants_for_resource(con, "asset", str(row["uid"]))
+                if scope is not None and scope.startswith("p:")
+                else {}
+            )
+
+        _check_token_scope_access(
+            scope=scope,
+            owner_id=str(row["owner_id"]),
+            visibility=str(row["visibility"]),
+            collection=str(row["collection"]),
+            private_collections=self.private_collections,
+            grants=grants,
+        )
 
         abs_path = self.resolve_safe_path(row["rel_path"])
         if not abs_path.is_file():
@@ -984,9 +1153,27 @@ class PostgresAssetStore:
         return abs_path, row["mime_type"]
 
     def verify_files(self) -> dict[str, Any]:
-        """Verify SHA-256 integrity of every cataloged media file."""
+        """Verify SHA-256 integrity of every cataloged media file and check referential integrity."""
         with self._connect() as con:
-            rows = con.execute("SELECT id, rel_path, sha256 FROM asset_media").fetchall()
+            rows = con.execute("SELECT id, entry_id, rel_path, sha256 FROM asset_media").fetchall()
+            orphan_media_rows = [
+                int(r["id"])
+                for r in con.execute(
+                    """
+                    SELECT m.id FROM asset_media m
+                    LEFT JOIN asset_entry e ON e.id = m.entry_id
+                    WHERE e.id IS NULL
+                    """
+                ).fetchall()
+            ]
+            orphan_tag_row = con.execute(
+                """
+                SELECT COUNT(*) AS c FROM asset_tag t
+                LEFT JOIN asset_entry e ON e.id = t.entry_id
+                WHERE e.id IS NULL
+                """
+            ).fetchone()
+            orphan_tag_rows = int(orphan_tag_row["c"]) if orphan_tag_row is not None else 0
         missing: list[str] = []
         mismatched: list[str] = []
         for r in rows:
@@ -1003,7 +1190,9 @@ class PostgresAssetStore:
             "total_media": len(rows),
             "missing": missing,
             "mismatched": mismatched,
-            "ok": not missing and not mismatched,
+            "orphaned_media_rows": orphan_media_rows,
+            "orphaned_tag_rows": orphan_tag_rows,
+            "ok": not missing and not mismatched and not orphan_media_rows and orphan_tag_rows == 0,
         }
 
     def import_entries(self, entries: list[dict[str, Any]]) -> dict[str, int]:
@@ -1011,6 +1200,7 @@ class PostgresAssetStore:
         inserted_entries = 0
         skipped_entries = 0
         inserted_media = 0
+        deduplicated_media = 0
         with self._connect() as con:
             for e in entries:
                 clean_tags, _ = normalize_tags(e.get("tags", []), max_tags=32)
@@ -1055,6 +1245,7 @@ class PostgresAssetStore:
                     existing = con.execute(
                         "SELECT id FROM asset_entry WHERE uid = %s", (e["uid"],)
                     ).fetchone()
+                    assert existing is not None
                     entry_id = existing["id"]
                     skipped_entries += 1
                 else:
@@ -1079,7 +1270,9 @@ class PostgresAssetStore:
                         ),
                     )
                     if mcur.rowcount:
-                        inserted_media += 1
+                        inserted_media += int(mcur.rowcount)
+                    else:
+                        deduplicated_media += 1
 
                 for tag in clean_tags:
                     con.execute(
@@ -1091,6 +1284,7 @@ class PostgresAssetStore:
             "inserted_entries": inserted_entries,
             "skipped_entries": skipped_entries,
             "inserted_media": inserted_media,
+            "deduplicated_media": deduplicated_media,
         }
 
     def pending_embeddings(self) -> int:
@@ -1103,7 +1297,7 @@ class PostgresAssetStore:
                     "SELECT COUNT(*) AS c FROM asset_entry WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM %s",
                     (self.embedder.model_name,),
                 ).fetchone()
-        return int(row["c"])
+        return int(row["c"]) if row is not None else 0
 
     def reindex(
         self,
@@ -1147,7 +1341,7 @@ class PostgresAssetStore:
                 break
 
             with self._connect() as con:
-                for row, vec in zip(chunk, vectors):
+                for row, vec in zip(chunk, vectors, strict=True):
                     con.execute(
                         "UPDATE asset_entry SET embedding = %s, embedding_model = %s WHERE id = %s",
                         (vec, self.embedder.model_name, row["id"]),
@@ -1171,22 +1365,37 @@ class PostgresAssetStore:
         return int(self.reindex(batch_size=batch_size, force=force)["embedded"])
 
     def stats(self) -> dict[str, Any]:
-        """Return total, embedded, and pending asset entry counts."""
+        """Return total, embedded (for active model), and pending asset entry counts."""
         with self._connect() as con:
-            row = con.execute(
-                "SELECT COUNT(*) AS total, COUNT(embedding) AS embedded FROM asset_entry"
-            ).fetchone()
+            if self.embedder is None:
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) AS total,
+                           COUNT(embedding) AS embedded,
+                           COUNT(*) FILTER (WHERE embedding IS NULL) AS pending
+                    FROM asset_entry
+                    """
+                ).fetchone()
+            else:
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) AS total,
+                           COUNT(*) FILTER (WHERE embedding IS NOT NULL AND embedding_model = %s) AS embedded,
+                           COUNT(*) FILTER (WHERE embedding IS NULL OR embedding_model IS DISTINCT FROM %s) AS pending
+                    FROM asset_entry
+                    """,
+                    (self.embedder.model_name, self.embedder.model_name),
+                ).fetchone()
         return {
-            "total": int(row["total"]),
-            "embedded": int(row["embedded"]),
-            "pending": self.pending_embeddings(),
+            "total": int(row["total"]) if row is not None else 0,
+            "embedded": int(row["embedded"]) if row is not None else 0,
+            "pending": int(row["pending"]) if row is not None else 0,
             "embedding_model": self.embedder.model_name if self.embedder is not None else None,
         }
 
     def export_snapshot(self) -> list[dict[str, Any]]:
         """Export all asset entries, kind, media, and tags inside a REPEATABLE READ transaction."""
-        with psycopg.connect(self.database_url, row_factory=dict_row) as con:
-            con.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        with pg_repeatable_read_conn(self.database_url, pool=self.pool) as con:
             entries = con.execute(
                 "SELECT id, uid, collection, kind, owner_id, visibility, title, description, ts, created_at FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
@@ -1196,7 +1405,6 @@ class PostgresAssetStore:
             tag_rows = con.execute(
                 "SELECT entry_id, tag FROM asset_tag ORDER BY tag ASC"
             ).fetchall()
-            con.commit()
 
         media_map: dict[int, list[dict[str, Any]]] = {}
         for m in media_rows:
@@ -1228,11 +1436,16 @@ class PostgresAssetStore:
         if not src or not dst:
             raise ValueError("from_owner_id and to_owner_id must not be empty")
         with self._connect() as con:
+            if not dry_run and src != dst:
+                con.execute(
+                    "SELECT id FROM asset_entry WHERE owner_id = %s FOR UPDATE",
+                    (src,),
+                )
             row = con.execute(
                 "SELECT COUNT(*) AS c FROM asset_entry WHERE owner_id = %s",
                 (src,),
             ).fetchone()
-            matched = int(row["c"])
+            matched = int(row["c"]) if row is not None else 0
             if dry_run or src == dst or matched == 0:
                 return {"matched": matched, "updated": 0}
             cur = con.execute(
@@ -1242,11 +1455,25 @@ class PostgresAssetStore:
             con.commit()
             return {"matched": matched, "updated": int(cur.rowcount)}
 
-    def integrity_check(self) -> bool:
-        """Verify PostgreSQL connectivity."""
+    def health_ping(self) -> bool:
+        """Lightweight PostgreSQL connectivity check suitable for /healthz."""
         try:
-            with self._connect() as con:
+            with self._connect(register_pgvector=False) as con:
                 row = con.execute("SELECT 1 AS ok").fetchone()
             return bool(row and row["ok"] == 1)
-        except Exception:
+        except Exception as exc:
+            logger.warning("PostgreSQL asset store health ping failed: %s", exc)
+            return False
+
+    def integrity_check(self) -> bool:
+        """Verify PostgreSQL connectivity and pgvector extension presence."""
+        try:
+            with self._connect(register_pgvector=False) as con:
+                row = con.execute("SELECT 1 AS ok").fetchone()
+                ext = con.execute(
+                    "SELECT 1 AS ok FROM pg_extension WHERE extname = 'vector'"
+                ).fetchone()
+            return bool(row and row["ok"] == 1 and ext and ext["ok"] == 1)
+        except Exception as exc:
+            logger.warning("PostgreSQL asset store integrity check failed: %s", exc)
             return False

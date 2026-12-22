@@ -3,10 +3,12 @@ services:
     image: pgvector/pgvector:pg17
     container_name: agent-vault-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
-      POSTGRES_USER: vault
+      POSTGRES_USER: ${POSTGRES_USER:-vault}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-db-pass}
-      POSTGRES_DB: agent_vault
+      POSTGRES_DB: ${POSTGRES_DB:-agent_vault}
     command:
       - postgres
       - -c
@@ -20,17 +22,26 @@ services:
       - -c
       - max_connections=25
     volumes:
-      - ./data/pgdata:/var/lib/postgresql/data
+      - ./pgdata:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vault -d agent_vault"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vault} -d ${POSTGRES_DB:-agent_vault}"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   agent-vault-mcp:
+    image: ${AGENT_VAULT_IMAGE:-ghcr.io/your-org/agent-vault-mcp:v0.6.2}
     build: .
     container_name: agent-vault-mcp
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -38,13 +49,31 @@ services:
       - .env
     environment:
       AGENT_VAULT_DATA_DIR: /data
-      AGENT_VAULT_DATABASE_URL: postgresql://vault:${POSTGRES_PASSWORD:-change-me-db-pass}@postgres:5432/agent_vault
+      AGENT_VAULT_DATABASE_URL: postgresql://${POSTGRES_USER:-vault}:${POSTGRES_PASSWORD:-change-me-db-pass}@postgres:5432/${POSTGRES_DB:-agent_vault}
       AGENT_VAULT_EMBEDDING_PROVIDER: ${AGENT_VAULT_EMBEDDING_PROVIDER:-model2vec}
       AGENT_VAULT_EMBEDDING_MODEL: ${AGENT_VAULT_EMBEDDING_MODEL:-minishlab/potion-multilingual-128M}
       AGENT_VAULT_EMBEDDING_DIM: ${AGENT_VAULT_EMBEDDING_DIM:-256}
+      AGENT_VAULT_ALLOWED_SCOPES: ${AGENT_VAULT_ALLOWED_SCOPES:-note,decision,milestone,project,technical,journal,identity,asset}
+      AGENT_VAULT_SCOPE_POLICY: ${AGENT_VAULT_SCOPE_POLICY:-guided}
+      AGENT_VAULT_TAG_POLICY: ${AGENT_VAULT_TAG_POLICY:-guided}
+      AGENT_VAULT_MAX_TAGS: ${AGENT_VAULT_MAX_TAGS:-8}
+      AGENT_VAULT_MAX_UPLOAD_BYTES: ${AGENT_VAULT_MAX_UPLOAD_BYTES:-52428800}
+      AGENT_VAULT_MAX_MCP_UPLOAD_BYTES: ${AGENT_VAULT_MAX_MCP_UPLOAD_BYTES:-10485760}
       AGENT_VAULT_HOST: 0.0.0.0
       AGENT_VAULT_PORT: 8765
     ports:
       - "${AGENT_VAULT_PORT:-8765}:8765"
     volumes:
       - ./data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

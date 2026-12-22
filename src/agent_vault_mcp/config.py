@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import logging
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .taxonomy import DEFAULT_ALLOWED_SCOPES, SCOPE_POLICIES, TAG_POLICIES
+
+logger = logging.getLogger("agent_vault_mcp.config")
+
+
+def _derive_scrypt_hash(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    b64_salt = base64.urlsafe_b64encode(salt).decode("ascii").rstrip("=")
+    b64_dk = base64.urlsafe_b64encode(dk).decode("ascii").rstrip("=")
+    return f"scrypt${b64_salt}${b64_dk}"
 
 
 @dataclass(frozen=True)
@@ -21,6 +34,7 @@ class Settings:
     allowed_hosts: list[str] = field(default_factory=lambda: ["127.0.0.1:*", "localhost:*"])
     signing_secret: str = ""
     signed_url_ttl: int = 300
+    max_signed_url_ttl: int = 3600
     private_collections: set[str] = field(default_factory=lambda: {"private"})
     host: str = "0.0.0.0"
     port: int = 8765
@@ -52,6 +66,7 @@ class Settings:
     oauth_device_ttl: int = 600
     admin_username: str = "admin"
     admin_password: str = ""
+    admin_password_hash: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
     google_allowed_emails: set[str] = field(default_factory=set)
@@ -61,11 +76,21 @@ class Settings:
     google_auth_endpoint: str = "https://accounts.google.com/o/oauth2/v2/auth"
     google_token_endpoint: str = "https://oauth2.googleapis.com/token"
     google_userinfo_endpoint: str = "https://openidconnect.googleapis.com/v1/userinfo"
+    google_jwks_url: str = "https://www.googleapis.com/oauth2/v3/certs"
 
     def __post_init__(self) -> None:
         if not self.signing_secret:
-            anchor = self.token or self.google_client_secret or self.admin_password
-            if not anchor:
+            if self.token:
+                anchor = self.token
+            elif self.google_client_secret:
+                anchor = self.google_client_secret
+            elif self.admin_password:
+                anchor = self.admin_password
+                logger.warning(
+                    "AGENT_VAULT_SIGNING_SECRET is not set; deriving signing secret from "
+                    "AGENT_VAULT_ADMIN_PASSWORD. Set a dedicated AGENT_VAULT_SIGNING_SECRET in production."
+                )
+            else:
                 raise ValueError(
                     "Set AGENT_VAULT_SIGNING_SECRET, AGENT_VAULT_TOKEN, Google OIDC, or AGENT_VAULT_ADMIN_PASSWORD"
                 )
@@ -75,6 +100,11 @@ class Settings:
                 hashlib.sha256,
             ).hexdigest()
             object.__setattr__(self, "signing_secret", derived)
+        if self.admin_password and not self.admin_password_hash:
+            object.__setattr__(self, "admin_password_hash", _derive_scrypt_hash(self.admin_password))
+        max_ttl = max(30, int(self.max_signed_url_ttl))
+        object.__setattr__(self, "max_signed_url_ttl", max_ttl)
+        object.__setattr__(self, "signed_url_ttl", max(30, min(int(self.signed_url_ttl), max_ttl)))
         resolved_data = Path(self.data_dir).resolve()
         object.__setattr__(self, "data_dir", resolved_data)
         object.__setattr__(self, "public_url", self.public_url.rstrip("/"))
@@ -157,6 +187,7 @@ class Settings:
         allowed_hosts = [h.strip() for h in hosts_raw.split(",") if h.strip()]
 
         signed_url_ttl = int(os.environ.get("AGENT_VAULT_SIGNED_URL_TTL", "300"))
+        max_signed_url_ttl = int(os.environ.get("AGENT_VAULT_MAX_SIGNED_URL_TTL", "3600"))
         private_raw = os.environ.get("AGENT_VAULT_PRIVATE_COLLECTIONS", "private")
         private_collections = {c.strip().lower() for c in private_raw.split(",") if c.strip()}
 
@@ -241,6 +272,10 @@ class Settings:
             os.environ.get("AGENT_VAULT_GOOGLE_USERINFO_ENDPOINT", "").strip()
             or "https://openidconnect.googleapis.com/v1/userinfo"
         )
+        google_jwks_url = (
+            os.environ.get("AGENT_VAULT_GOOGLE_JWKS_URL", "").strip()
+            or "https://www.googleapis.com/oauth2/v3/certs"
+        )
 
         return cls(
             token=token,
@@ -249,6 +284,7 @@ class Settings:
             allowed_hosts=allowed_hosts,
             signing_secret=signing_secret,
             signed_url_ttl=signed_url_ttl,
+            max_signed_url_ttl=max_signed_url_ttl,
             private_collections=private_collections,
             host=host,
             port=port,
@@ -283,4 +319,5 @@ class Settings:
             google_auth_endpoint=google_auth_endpoint,
             google_token_endpoint=google_token_endpoint,
             google_userinfo_endpoint=google_userinfo_endpoint,
+            google_jwks_url=google_jwks_url,
         )

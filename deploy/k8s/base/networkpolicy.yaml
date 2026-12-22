@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolate-agent-vault-postgres
+  namespace: agent-vault
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-vault-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: agent-vault-mcp
+        - podSelector:
+            matchLabels:
+              app: agent-vault-backup
+      ports:
+        - protocol: TCP
+          port: 5432

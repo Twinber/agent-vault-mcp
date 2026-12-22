@@ -8,7 +8,7 @@ spec:
     spec:
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+          image: ghcr.io/your-org/agent-vault-mcp:v0.6.2
           resources:
             requests:
               cpu: 100m

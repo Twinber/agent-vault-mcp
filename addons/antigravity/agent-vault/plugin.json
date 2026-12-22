@@ -1,7 +1,7 @@
 {
   "name": "agent-vault",
   "displayName": "Agent Vault",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Interactive MCP App for Agent Vault: browse hybrid episodic memory with tags and version history, explore the 3D semantic constellation graph, and inspect unified privacy-aware assets (images, video, audio, documents, code, and archives) with bi-directional links from any self-hosted Agent Vault MCP server.",
   "logo": "assets/logo.svg",
   "author": {

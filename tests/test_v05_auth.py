@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import socket
 import sqlite3
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
@@ -29,11 +29,11 @@ from agent_vault_mcp.auth import (
     generate_pairing_code,
     generate_token,
     hash_token,
-    static_token_auth_context,
     normalize_pairing_code,
     normalize_principal_slug,
     normalize_scopes,
     required_scope_for_tool,
+    static_token_auth_context,
 )
 from agent_vault_mcp.auth_store import AuthStore, PostgresAuthStore
 from agent_vault_mcp.config import Settings
@@ -283,7 +283,7 @@ def test_auth_store_expiry_and_disabled_principal(auth_backend: tuple[str, Any, 
     _backend, store, _meta = auth_backend
     store.create_principal("device-user", role="agent")
 
-    past = format_iso_utc(datetime.now(timezone.utc) - timedelta(seconds=10))
+    past = format_iso_utc(datetime.now(UTC) - timedelta(seconds=10))
     expired_tok = store.create_token("device-user", "expired-laptop", scopes=["read"], expires_at=past)
     assert store.authenticate_token(expired_tok["token"]) is None
 
@@ -343,7 +343,7 @@ def test_auth_store_pairing_code_single_use_and_expiry(
     # Expired code fails
     exp_pairing = store.create_pairing_code("pair-agent", "old-device", scopes=["read"], ttl_seconds=60)
     exp_hash = hash_token(normalize_pairing_code(exp_pairing["code"]))
-    past = format_iso_utc(datetime.now(timezone.utc) - timedelta(seconds=5))
+    past = format_iso_utc(datetime.now(UTC) - timedelta(seconds=5))
     if backend == "sqlite":
         with sqlite3.connect(str(meta["db_path"])) as con:
             con.execute("UPDATE pairing_codes SET expires_at = ? WHERE code_hash = ?", (past, exp_hash))
@@ -373,10 +373,10 @@ def test_http_auth_scopes_pairing_and_static_token(
         temp_tok_info = auth.create_token("agent-a", "temp", scopes=["read"])
 
         with httpx.Client(base_url=base, timeout=10.0) as client:
-            # /healthz is unauthenticated and reports static token status
+            # /healthz is unauthenticated and returns minimal payload
             hz = client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["static_token_enabled"] is True
+            assert hz.json() == {"status": "ok"}
 
             # Unauthenticated protected endpoints return 401
             assert client.post("/assets/upload", files={"file": ("a.txt", b"hi", "text/plain")}).status_code == 401
@@ -523,7 +523,7 @@ def test_http_without_static_token_requires_device_or_oauth_token(
         with httpx.Client(base_url=base, timeout=10.0) as client:
             hz = client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["static_token_enabled"] is False
+            assert hz.json() == {"status": "ok"}
 
             # Arbitrary static token rejected
             assert (

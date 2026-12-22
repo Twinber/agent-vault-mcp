@@ -5,16 +5,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import mimetypes
 import os
 import re
 import sqlite3
+import tempfile
 import time
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .memory_store import _connect_wal, _sanitize_fts_query
+from .db_pool import sqlite_conn
+from .memory_store import _sanitize_fts_query
 from .multiuser import (
     DEFAULT_OWNER_ID,
     can_read,
@@ -22,7 +27,13 @@ from .multiuser import (
     normalize_resource_type,
     normalize_visibility,
 )
+from .oauth import derive_subkey
 from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_SIGNED_URL_TTL = 3600
+_GENERIC_ASSET_PATH_ERROR = "Asset path is invalid or inaccessible"
 
 ASSET_SCHEMA = """
 CREATE TABLE IF NOT EXISTS asset_entry (
@@ -40,6 +51,7 @@ CREATE TABLE IF NOT EXISTS asset_entry (
 
 CREATE INDEX IF NOT EXISTS idx_asset_collection ON asset_entry(collection);
 CREATE INDEX IF NOT EXISTS idx_asset_ts ON asset_entry(ts);
+CREATE INDEX IF NOT EXISTS idx_asset_ts_id ON asset_entry(ts DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS asset_media (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,12 +65,15 @@ CREATE TABLE IF NOT EXISTS asset_media (
 );
 
 CREATE INDEX IF NOT EXISTS idx_asset_media_entry ON asset_media(entry_id);
+CREATE INDEX IF NOT EXISTS idx_asset_media_rel_path ON asset_media(rel_path);
 
 CREATE TABLE IF NOT EXISTS asset_tag (
     entry_id INTEGER NOT NULL REFERENCES asset_entry(id) ON DELETE CASCADE,
     tag      TEXT NOT NULL,
     PRIMARY KEY (entry_id, tag)
 );
+
+CREATE INDEX IF NOT EXISTS idx_asset_tag_tag ON asset_tag(tag);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS asset_fts USING fts5(
     title,
@@ -105,12 +120,249 @@ def _sanitize_segment(raw: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _escape_like_prefix(prefix: str) -> str:
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
+
+
+def _b64u_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64u_decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _is_within_owner_collection(
+    abs_path: Path,
+    assets_root: Path,
+    safe_owner: str,
+    safe_col: str,
+) -> bool:
+    expected_dir = (assets_root / safe_owner / safe_col).resolve()
+    return abs_path != expected_dir and abs_path.is_relative_to(expected_dir)
+
+
+def _path_matches_collection(abs_path: Path, assets_root: Path, clean_col: str) -> bool:
+    try:
+        parts = abs_path.relative_to(assets_root).parts
+    except ValueError:
+        return False
+    if len(parts) >= 3:
+        return parts[1].lower() == clean_col
+    if len(parts) == 2:
+        return parts[0].lower() == clean_col
+    return False
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _atomic_save_upload(
+    assets_root: Path,
+    collection: str,
+    filename: str,
+    data: bytes,
+    mime_type: str | None = None,
+    *,
+    owner_id: str = DEFAULT_OWNER_ID,
+) -> dict[str, Any]:
+    """Atomically persist uploaded bytes under assets_root/<owner_id>/<collection>/<filename>."""
+    safe_owner = _sanitize_segment(owner_id, DEFAULT_OWNER_ID)
+    safe_col = _sanitize_segment(collection.lower(), "public")
+    safe_name = _sanitize_segment(Path(filename).name, "upload.bin")
+    dest_dir = assets_root / safe_owner / safe_col
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    digest = hashlib.sha256(data).hexdigest()
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+
+    fd, raw_tmp = tempfile.mkstemp(dir=dest_dir, prefix=".upload-", suffix=".tmp")
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+
+        deduplicated = False
+        created = False
+        dest = dest_dir / safe_name
+
+        candidates: list[Path] = [
+            dest_dir / safe_name,
+            dest_dir / f"{stem}_{digest[:8]}{suffix}",
+            dest_dir / f"{stem}_{digest[:16]}{suffix}",
+        ]
+        attempt = 0
+        while True:
+            if attempt < len(candidates):
+                candidate = candidates[attempt]
+            else:
+                candidate = dest_dir / f"{stem}_{digest[:16]}_{attempt - len(candidates) + 1}{suffix}"
+            attempt += 1
+
+            if candidate.exists():
+                try:
+                    if candidate.is_file() and _sha256_file(candidate) == digest:
+                        dest = candidate
+                        deduplicated = True
+                        created = False
+                        break
+                except OSError:
+                    pass
+                continue
+
+            try:
+                os.link(tmp_path, candidate)
+                dest = candidate
+                created = True
+                deduplicated = False
+                break
+            except FileExistsError:
+                continue
+            except OSError:
+                os.replace(tmp_path, candidate)
+                dest = candidate
+                created = True
+                deduplicated = False
+                break
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+    rel_path = dest.relative_to(assets_root).as_posix()
+    guessed_mime = mime_type or mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
+    return {
+        "collection": safe_col,
+        "owner_id": safe_owner,
+        "rel_path": rel_path,
+        "mime_type": guessed_mime,
+        "sha256": digest,
+        "size_bytes": len(data),
+        "deduplicated": deduplicated,
+        "created": created,
+    }
+
+
+def _dedupe_media_items(items: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate validated media items by canonical rel_path."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    deduped = 0
+    for item in items:
+        rp = str(item["rel_path"])
+        if rp in seen:
+            deduped += 1
+            continue
+        seen.add(rp)
+        out.append(item)
+    return out, deduped
+
+
+def _sign_media_token(
+    signing_key: bytes,
+    media_id: int,
+    expires_at: int,
+    *,
+    scope: str | None = None,
+) -> str:
+    if scope:
+        scope_b64 = _b64u_encode(scope.encode("utf-8"))
+        payload = f"{media_id}.{expires_at}.{scope_b64}"
+    else:
+        payload = f"{media_id}.{expires_at}"
+    sig = hmac.new(signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
+    return f"{payload}.{_b64u_encode(sig)}"
+
+
+def _parse_signed_token(signing_key: bytes, token: str) -> tuple[int, int, str | None]:
+    parts = token.strip().split(".")
+    if len(parts) == 3:
+        media_str, exp_str, sig_str = parts
+        scope_b64: str | None = None
+    elif len(parts) == 4:
+        media_str, exp_str, scope_b64, sig_str = parts
+    else:
+        raise ValueError("Malformed signed token")
+    try:
+        media_id = int(media_str)
+        expires_at = int(exp_str)
+    except ValueError as exc:
+        raise ValueError("Malformed token numbers") from exc
+
+    if time.time() > expires_at:
+        raise ValueError("Signed token has expired")
+
+    payload = (
+        f"{media_id}.{expires_at}.{scope_b64}"
+        if scope_b64 is not None
+        else f"{media_id}.{expires_at}"
+    )
+    expected_sig = hmac.new(signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
+    if not hmac.compare_digest(sig_str, _b64u_encode(expected_sig)):
+        raise ValueError("Invalid token signature")
+
+    scope: str | None = None
+    if scope_b64 is not None:
+        try:
+            scope = _b64u_decode(scope_b64).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Malformed token scope") from exc
+    return media_id, expires_at, scope
+
+
+def _compute_token_scope(
+    *,
+    is_private: bool,
+    visibility: str,
+    public_only: bool,
+    principal_id: str | None,
+    is_admin: bool,
+) -> str | None:
+    if visibility == "public" and not is_private:
+        return "pub"
+    if public_only:
+        return "colpub"
+    if principal_id and not is_admin:
+        return f"p:{principal_id}"
+    return None
+
+
+def _check_token_scope_access(
+    *,
+    scope: str | None,
+    owner_id: str,
+    visibility: str,
+    collection: str,
+    private_collections: set[str],
+    grants: dict[str, str],
+) -> None:
+    is_private = collection.lower() in private_collections
+    if scope == "pub":
+        if is_private or visibility != "public":
+            raise ValueError("Signed URL access has been revoked")
+        return
+    if scope == "colpub":
+        if is_private:
+            raise ValueError("Signed URL access has been revoked")
+        return
+    if scope is not None and scope.startswith("p:"):
+        bound_principal = scope[2:]
+        if not can_read(owner_id, visibility, bound_principal, grants, is_admin=False):
+            raise ValueError("Signed URL access has been revoked")
+        return
+    if scope is not None:
+        raise ValueError("Malformed token scope")
 
 
 class AssetStore:
@@ -123,19 +375,21 @@ class AssetStore:
         private_collections: set[str],
         signing_secret: str,
         signed_url_ttl: int = 300,
+        max_signed_url_ttl: int = DEFAULT_MAX_SIGNED_URL_TTL,
     ) -> None:
         self.db_path = Path(db_path)
         self.assets_root = Path(assets_root).resolve()
         self.assets_root.mkdir(parents=True, exist_ok=True)
         self.private_collections = {c.lower() for c in private_collections}
-        self._signing_key = signing_secret.encode("utf-8")
-        self.signed_url_ttl = max(30, int(signed_url_ttl))
+        self._signing_key = derive_subkey(signing_secret, "signed-url")
+        self.max_signed_url_ttl = max(30, min(int(max_signed_url_ttl), DEFAULT_MAX_SIGNED_URL_TTL))
+        self.signed_url_ttl = max(30, min(int(signed_url_ttl), self.max_signed_url_ttl))
         with self._connect() as con:
             con.executescript(ASSET_SCHEMA)
             self._migrate_schema(con)
 
     def _migrate_schema(self, con: sqlite3.Connection) -> None:
-        """Apply idempotent v0.4.0/v0.6.0 schema migrations and backfill asset kinds."""
+        """Apply idempotent v0.4.0/v0.6.x schema migrations and backfill asset kinds."""
         cols = {str(r["name"]) for r in con.execute("PRAGMA table_info(asset_entry)").fetchall()}
         if "kind" not in cols:
             con.execute("ALTER TABLE asset_entry ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'")
@@ -146,6 +400,9 @@ class AssetStore:
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_kind ON asset_entry(kind)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_owner ON asset_entry(owner_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_visibility ON asset_entry(visibility)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_ts_id ON asset_entry(ts DESC, id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_media_rel_path ON asset_media(rel_path)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_asset_tag_tag ON asset_tag(tag)")
 
         rows = con.execute(
             """
@@ -195,8 +452,8 @@ class AssetStore:
                 tags_map.setdefault(int(r["entry_id"]), []).append(str(r["tag"]))
         return tags_map
 
-    def _connect(self) -> sqlite3.Connection:
-        return _connect_wal(self.db_path)
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return sqlite_conn(self.db_path)
 
     def resolve_safe_path(self, rel_path: str) -> Path:
         """Resolve a relative asset path strictly inside assets_root."""
@@ -263,7 +520,7 @@ class AssetStore:
             grants,
             is_admin=is_admin,
         ):
-            raise PermissionError(f"Access denied to asset '{row['uid']}'")
+            raise PermissionError("Access denied to asset")
 
     def _resolve_uid_row(
         self,
@@ -282,8 +539,8 @@ class AssetStore:
             return exact
         vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
         matches = con.execute(
-            f"SELECT e.* FROM asset_entry e WHERE e.uid LIKE ?{vis_sql} LIMIT 5",
-            [f"{clean}%", *vis_params],
+            f"SELECT e.* FROM asset_entry e WHERE e.uid LIKE ? ESCAPE '\\'{vis_sql} LIMIT 5",
+            [_escape_like_prefix(clean), *vis_params],
         ).fetchall()
         if not matches:
             raise ValueError(f"Asset entry not found for uid '{clean}'")
@@ -297,34 +554,45 @@ class AssetStore:
         filename: str,
         data: bytes,
         mime_type: str | None = None,
+        *,
+        owner_id: str = DEFAULT_OWNER_ID,
     ) -> dict[str, Any]:
-        """Atomically persist uploaded bytes inside assets_root/<collection>/<filename>."""
-        safe_col = _sanitize_segment(collection.lower(), "public")
-        safe_name = _sanitize_segment(Path(filename).name, "upload.bin")
-        dest_dir = self.assets_root / safe_col
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        """Atomically persist uploaded bytes inside assets_root/<owner_id>/<collection>/<filename>."""
+        return _atomic_save_upload(
+            self.assets_root,
+            collection,
+            filename,
+            data,
+            mime_type,
+            owner_id=owner_id,
+        )
 
-        dest = dest_dir / safe_name
-        if dest.exists():
-            stem = dest.stem
-            suffix = dest.suffix
-            short_hash = hashlib.sha256(data).hexdigest()[:8]
-            dest = dest_dir / f"{stem}_{short_hash}{suffix}"
+    def delete_file_if_unreferenced(self, rel_path: str) -> bool:
+        """Delete a file inside assets_root only if no asset_media row references it."""
+        try:
+            abs_path = self.resolve_safe_path(rel_path)
+        except ValueError:
+            return False
+        norm_rel = abs_path.relative_to(self.assets_root).as_posix()
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM asset_media WHERE rel_path = ? OR rel_path = ? LIMIT 1",
+                (norm_rel, rel_path.strip()),
+            ).fetchone()
+        if row is not None or not abs_path.is_file():
+            return False
+        try:
+            abs_path.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            logger.warning("Failed to remove unreferenced upload %s: %s", norm_rel, exc)
+            return False
 
-        tmp_path = dest.with_suffix(dest.suffix + ".tmp")
-        tmp_path.write_bytes(data)
-        os.replace(tmp_path, dest)
-
-        rel_path = dest.relative_to(self.assets_root).as_posix()
-        digest = hashlib.sha256(data).hexdigest()
-        guessed_mime = mime_type or mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
-        return {
-            "collection": safe_col,
-            "rel_path": rel_path,
-            "mime_type": guessed_mime,
-            "sha256": digest,
-            "size_bytes": len(data),
-        }
+    def _cleanup_media_files(self, media_items: Iterable[dict[str, Any]]) -> None:
+        for item in media_items:
+            rel = str(item.get("rel_path", "")).strip()
+            if rel:
+                self.delete_file_if_unreferenced(rel)
 
     def register(
         self,
@@ -337,107 +605,155 @@ class AssetStore:
         kind: str | None = None,
         owner_id: str = DEFAULT_OWNER_ID,
         visibility: str = "private",
+        *,
+        is_admin: bool = False,
+        allow_collection_mismatch: bool = False,
+        cleanup_on_error: bool = False,
     ) -> dict[str, Any]:
-        """Register an asset entry and verify all referenced files exist inside assets_root."""
-        clean_title = title.strip()
-        clean_col = _sanitize_segment(collection.lower(), "public")
-        if not clean_title:
-            raise ValueError("title must not be empty")
-        if not media_items:
-            raise ValueError("media_items must contain at least one file")
-        clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
-        clean_visibility = normalize_visibility(visibility)
+        """Register an asset entry, verifying ownership boundaries and recomputing hashes from disk."""
+        raw_items = list(media_items or [])
+        try:
+            clean_title = title.strip()
+            clean_col = _sanitize_segment(collection.lower(), "public")
+            if not clean_title:
+                raise ValueError("title must not be empty")
+            if not raw_items:
+                raise ValueError("media_items must contain at least one file")
+            clean_owner = (owner_id or DEFAULT_OWNER_ID).strip() or DEFAULT_OWNER_ID
+            safe_owner = _sanitize_segment(clean_owner, DEFAULT_OWNER_ID)
+            clean_visibility = normalize_visibility(visibility)
 
-        validated_media: list[dict[str, Any]] = []
-        for item in media_items:
-            rel_path = str(item.get("rel_path", "")).strip()
-            abs_path = self.resolve_safe_path(rel_path)
-            if not abs_path.is_file():
-                raise ValueError(f"Asset file does not exist: {rel_path}")
-            sha256 = str(item.get("sha256") or _sha256_file(abs_path))
-            size_bytes = int(item.get("size_bytes") or abs_path.stat().st_size)
-            mime_type = str(
-                item.get("mime_type")
-                or mimetypes.guess_type(abs_path.name)[0]
-                or "application/octet-stream"
-            )
-            validated_media.append(
-                {
-                    "role": str(item.get("role", "file")).strip() or "file",
-                    "label": str(item.get("label", "")).strip(),
-                    "rel_path": rel_path,
-                    "mime_type": mime_type,
-                    "sha256": sha256,
-                    "size_bytes": size_bytes,
-                }
-            )
+            validated_media: list[dict[str, Any]] = []
+            for item in raw_items:
+                rel_path = str(item.get("rel_path", "")).strip()
+                try:
+                    abs_path = self.resolve_safe_path(rel_path)
+                except ValueError as exc:
+                    if not is_admin:
+                        raise PermissionError(_GENERIC_ASSET_PATH_ERROR) from exc
+                    raise
+                if not is_admin:
+                    if not _is_within_owner_collection(
+                        abs_path, self.assets_root, safe_owner, clean_col
+                    ) or not abs_path.is_file():
+                        raise PermissionError(_GENERIC_ASSET_PATH_ERROR)
+                else:
+                    if not abs_path.is_file():
+                        raise ValueError(f"Asset file does not exist: {rel_path}")
+                    if not allow_collection_mismatch and not _path_matches_collection(
+                        abs_path, self.assets_root, clean_col
+                    ):
+                        raise ValueError("Asset collection does not match file path")
 
-        if kind is not None and str(kind).strip():
-            entry_kind = str(kind).strip().lower()
-            if entry_kind not in ASSET_KINDS:
-                raise ValueError(
-                    f"Invalid asset kind '{entry_kind}'. Allowed kinds: {', '.join(ASSET_KINDS)}"
+                norm_rel_path = abs_path.relative_to(self.assets_root).as_posix()
+                # Always recompute integrity metadata directly from disk.
+                sha256 = _sha256_file(abs_path)
+                size_bytes = abs_path.stat().st_size
+                mime_type = str(
+                    item.get("mime_type")
+                    or mimetypes.guess_type(abs_path.name)[0]
+                    or "application/octet-stream"
                 )
-        else:
-            entry_kind = classify_asset_kind(
-                validated_media[0]["mime_type"], validated_media[0]["rel_path"]
-            )
-
-        clean_tags, _ = normalize_tags(tags, max_tags=32)
-
-        now_utc = datetime.now(timezone.utc)
-        entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
-        created_at = now_utc.isoformat(timespec="seconds")
-        seed = f"{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
-        uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
-
-        with self._connect() as con:
-            counter = 0
-            while con.execute("SELECT 1 FROM asset_entry WHERE uid = ?", (uid,)).fetchone():
-                counter += 1
-                uid = hashlib.sha256(f"{seed}\n{counter}".encode("utf-8")).hexdigest()[:10]
-
-            cur = con.execute(
-                """
-                INSERT INTO asset_entry (
-                    uid, collection, kind, title, description, owner_id, visibility, ts, created_at
+                validated_media.append(
+                    {
+                        "role": str(item.get("role", "file")).strip() or "file",
+                        "label": str(item.get("label", "")).strip(),
+                        "rel_path": norm_rel_path,
+                        "mime_type": mime_type,
+                        "sha256": sha256,
+                        "size_bytes": size_bytes,
+                    }
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    uid,
-                    clean_col,
-                    entry_kind,
-                    clean_title,
-                    description.strip(),
-                    clean_owner,
-                    clean_visibility,
-                    entry_ts,
-                    created_at,
-                ),
-            )
-            entry_id = cur.lastrowid
-            for m in validated_media:
-                con.execute(
+
+            validated_media, deduplicated_media = _dedupe_media_items(validated_media)
+
+            if kind is not None and str(kind).strip():
+                entry_kind = str(kind).strip().lower()
+                if entry_kind not in ASSET_KINDS:
+                    raise ValueError(
+                        f"Invalid asset kind '{entry_kind}'. Allowed kinds: {', '.join(ASSET_KINDS)}"
+                    )
+            else:
+                entry_kind = classify_asset_kind(
+                    validated_media[0]["mime_type"], validated_media[0]["rel_path"]
+                )
+
+            clean_tags, _ = normalize_tags(tags, max_tags=32)
+
+            now_utc = datetime.now(UTC)
+            entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
+            created_at = now_utc.isoformat(timespec="seconds")
+            seed = f"{clean_owner}\n{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
+            uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+
+            with self._connect() as con:
+                if not is_admin:
+                    for m in validated_media:
+                        foreign = con.execute(
+                            """
+                            SELECT 1
+                            FROM asset_media m
+                            JOIN asset_entry e ON e.id = m.entry_id
+                            WHERE m.rel_path = ? AND e.owner_id != ?
+                            LIMIT 1
+                            """,
+                            (m["rel_path"], clean_owner),
+                        ).fetchone()
+                        if foreign is not None:
+                            raise PermissionError(_GENERIC_ASSET_PATH_ERROR)
+
+                counter = 0
+                while con.execute("SELECT 1 FROM asset_entry WHERE uid = ?", (uid,)).fetchone():
+                    counter += 1
+                    uid = hashlib.sha256(f"{seed}\n{counter}".encode()).hexdigest()[:10]
+
+                cur = con.execute(
                     """
-                    INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO asset_entry (
+                        uid, collection, kind, title, description, owner_id, visibility, ts, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        entry_id,
-                        m["role"],
-                        m["label"],
-                        m["rel_path"],
-                        m["mime_type"],
-                        m["sha256"],
-                        m["size_bytes"],
+                        uid,
+                        clean_col,
+                        entry_kind,
+                        clean_title,
+                        description.strip(),
+                        clean_owner,
+                        clean_visibility,
+                        entry_ts,
+                        created_at,
                     ),
                 )
-            for clean_tag in clean_tags:
-                con.execute(
-                    "INSERT OR IGNORE INTO asset_tag (entry_id, tag) VALUES (?, ?)",
-                    (entry_id, clean_tag),
-                )
+                entry_id = cur.lastrowid
+                inserted_media = 0
+                for m in validated_media:
+                    mcur = con.execute(
+                        """
+                        INSERT INTO asset_media (entry_id, role, label, rel_path, mime_type, sha256, size_bytes)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            entry_id,
+                            m["role"],
+                            m["label"],
+                            m["rel_path"],
+                            m["mime_type"],
+                            m["sha256"],
+                            m["size_bytes"],
+                        ),
+                    )
+                    inserted_media += max(0, int(mcur.rowcount or 0))
+                for clean_tag in clean_tags:
+                    con.execute(
+                        "INSERT OR IGNORE INTO asset_tag (entry_id, tag) VALUES (?, ?)",
+                        (entry_id, clean_tag),
+                    )
+        except Exception:
+            if cleanup_on_error:
+                self._cleanup_media_files(raw_items)
+            raise
 
         return {
             "uid": uid,
@@ -447,7 +763,8 @@ class AssetStore:
             "visibility": clean_visibility,
             "title": clean_title,
             "ts": entry_ts,
-            "media_count": len(validated_media),
+            "media_count": inserted_media,
+            "deduplicated_media": deduplicated_media,
             "tags": clean_tags,
         }
 
@@ -460,6 +777,8 @@ class AssetStore:
         offset: int = 0,
         principal_id: str | None = None,
         is_admin: bool = False,
+        *,
+        include_facets: bool = True,
     ) -> dict[str, Any]:
         """List asset entries filtered optionally by collection, kind, or tag."""
         clamped_limit = max(1, min(int(limit), 100))
@@ -502,17 +821,21 @@ class AssetStore:
         query_params = [*params, clamped_limit, clamped_offset]
 
         with self._connect() as con:
-            col_rows = con.execute(
-                f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
-                vis_params,
-            ).fetchall()
-            collections_dict = {str(r["collection"]): int(r["cnt"]) for r in col_rows}
+            if include_facets:
+                col_rows = con.execute(
+                    f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
+                    vis_params,
+                ).fetchall()
+                collections_dict = {str(r["collection"]): int(r["cnt"]) for r in col_rows}
 
-            kind_rows = con.execute(
-                f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
-                vis_params,
-            ).fetchall()
-            kinds_dict = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
+                kind_rows = con.execute(
+                    f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
+                    vis_params,
+                ).fetchall()
+                kinds_dict = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
+            else:
+                collections_dict = {}
+                kinds_dict = {}
 
             total = int(con.execute(count_sql, params).fetchone()[0])
             rows = con.execute(sql, query_params).fetchall()
@@ -530,6 +853,7 @@ class AssetStore:
                 "media_count": int(r["media_count"]),
                 "tags": tags_map.get(int(r["id"]), []),
                 "is_private": r["collection"].lower() in self.private_collections,
+                "matched_by": ["lexical"],
             }
             for r in rows
         ]
@@ -604,6 +928,7 @@ class AssetStore:
                 "ts": r["ts"],
                 "tags": tags_map.get(int(r["id"]), []),
                 "is_private": r["collection"].lower() in self.private_collections,
+                "matched_by": ["lexical"],
             }
             for r in rows
         ]
@@ -717,7 +1042,7 @@ class AssetStore:
         grantee = (grantee_principal_id or "").strip()
         if not grantee:
             raise ValueError("grantee_principal_id must not be empty")
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(UTC).isoformat(timespec="seconds")
         with self._connect() as con:
             uid = resource_uid.strip()
             if not uid:
@@ -812,11 +1137,12 @@ class AssetStore:
         ]
 
     def list_all_minimal(self) -> list[dict[str, Any]]:
-        """Return minimal metadata for all asset entries ordered chronologically."""
+        """Return minimal metadata (including tags) for all asset entries ordered chronologically."""
         with self._connect() as con:
             rows = con.execute(
-                "SELECT uid, collection, title, description, kind, owner_id, visibility, ts FROM asset_entry ORDER BY ts ASC, id ASC"
+                "SELECT id, uid, collection, title, description, kind, owner_id, visibility, ts FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
+            tags_map = self._fetch_tags_map(con, [int(r["id"]) for r in rows])
         return [
             {
                 "uid": str(r["uid"]),
@@ -827,16 +1153,36 @@ class AssetStore:
                 "owner_id": str(r["owner_id"]),
                 "visibility": str(r["visibility"]),
                 "ts": str(r["ts"]),
+                "tags": tags_map.get(int(r["id"]), []),
             }
             for r in rows
         ]
 
-    def tag_counts(self) -> dict[str, int]:
-        """Return tag usage counts across asset_tag."""
+    def tag_counts(
+        self,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, int]:
+        """Return tag usage counts across visible asset_tag rows."""
+        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
         with self._connect() as con:
-            rows = con.execute(
-                "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
-            ).fetchall()
+            if vis_sql:
+                rows = con.execute(
+                    f"""
+                    SELECT t.tag, COUNT(*) AS cnt
+                    FROM asset_tag t
+                    JOIN asset_entry e ON e.id = t.entry_id
+                    WHERE 1=1{vis_sql}
+                    GROUP BY t.tag
+                    ORDER BY cnt DESC, t.tag ASC
+                    """,
+                    vis_params,
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
+                ).fetchall()
         return {str(r["tag"]): int(r["cnt"]) for r in rows}
 
     def rename_tag(self, old_tag: str, new_tag: str) -> int:
@@ -892,12 +1238,20 @@ class AssetStore:
 
         self.resolve_safe_path(row["rel_path"])
 
-        effective_ttl = max(30, int(ttl)) if ttl is not None else self.signed_url_ttl
+        effective_ttl = (
+            max(30, min(int(ttl), self.max_signed_url_ttl))
+            if ttl is not None
+            else min(self.signed_url_ttl, self.max_signed_url_ttl)
+        )
         expires_at = int(time.time()) + effective_ttl
-        payload = f"{row['id']}.{expires_at}"
-        sig = hmac.new(self._signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
-        sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-        token = f"{payload}.{sig_b64}"
+        scope = _compute_token_scope(
+            is_private=is_private,
+            visibility=str(row["visibility"]),
+            public_only=public_only,
+            principal_id=principal_id,
+            is_admin=is_admin,
+        )
+        token = _sign_media_token(self._signing_key, int(row["id"]), expires_at, scope=scope)
 
         return {
             "token": token,
@@ -911,33 +1265,35 @@ class AssetStore:
         }
 
     def verify_signed_token(self, token: str) -> tuple[Path, str]:
-        """Validate an HMAC-SHA256 token and return (absolute_file_path, mime_type)."""
-        parts = token.strip().split(".")
-        if len(parts) != 3:
-            raise ValueError("Malformed signed token")
-        media_str, exp_str, sig_str = parts
-        try:
-            media_id = int(media_str)
-            expires_at = int(exp_str)
-        except ValueError as exc:
-            raise ValueError("Malformed token numbers") from exc
-
-        if time.time() > expires_at:
-            raise ValueError("Signed token has expired")
-
-        payload = f"{media_id}.{expires_at}"
-        expected_sig = hmac.new(self._signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
-        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(sig_str, expected_b64):
-            raise ValueError("Invalid token signature")
+        """Validate an HMAC-SHA256 token, re-check current access, and return (abs_path, mime_type)."""
+        media_id, _expires_at, scope = _parse_signed_token(self._signing_key, token)
 
         with self._connect() as con:
             row = con.execute(
-                "SELECT rel_path, mime_type FROM asset_media WHERE id = ?",
+                """
+                SELECT m.rel_path, m.mime_type, e.uid, e.owner_id, e.visibility, e.collection
+                FROM asset_media m
+                JOIN asset_entry e ON e.id = m.entry_id
+                WHERE m.id = ?
+                """,
                 (media_id,),
             ).fetchone()
-        if row is None:
-            raise ValueError("Media record no longer exists")
+            if row is None:
+                raise ValueError("Media record no longer exists")
+            grants = (
+                self._grants_for_resource(con, "asset", str(row["uid"]))
+                if scope is not None and scope.startswith("p:")
+                else {}
+            )
+
+        _check_token_scope_access(
+            scope=scope,
+            owner_id=str(row["owner_id"]),
+            visibility=str(row["visibility"]),
+            collection=str(row["collection"]),
+            private_collections=self.private_collections,
+            grants=grants,
+        )
 
         abs_path = self.resolve_safe_path(row["rel_path"])
         if not abs_path.is_file():
@@ -945,9 +1301,28 @@ class AssetStore:
         return abs_path, row["mime_type"]
 
     def verify_files(self) -> dict[str, Any]:
-        """Verify SHA-256 integrity of every cataloged media file."""
+        """Verify SHA-256 integrity of every cataloged media file and check referential integrity."""
         with self._connect() as con:
-            rows = con.execute("SELECT id, rel_path, sha256 FROM asset_media").fetchall()
+            rows = con.execute("SELECT id, entry_id, rel_path, sha256 FROM asset_media").fetchall()
+            orphan_media_rows = [
+                int(r["id"])
+                for r in con.execute(
+                    """
+                    SELECT m.id FROM asset_media m
+                    LEFT JOIN asset_entry e ON e.id = m.entry_id
+                    WHERE e.id IS NULL
+                    """
+                ).fetchall()
+            ]
+            orphan_tag_rows = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*) FROM asset_tag t
+                    LEFT JOIN asset_entry e ON e.id = t.entry_id
+                    WHERE e.id IS NULL
+                    """
+                ).fetchone()[0]
+            )
         missing: list[str] = []
         mismatched: list[str] = []
         for r in rows:
@@ -964,7 +1339,9 @@ class AssetStore:
             "total_media": len(rows),
             "missing": missing,
             "mismatched": mismatched,
-            "ok": not missing and not mismatched,
+            "orphaned_media_rows": orphan_media_rows,
+            "orphaned_tag_rows": orphan_tag_rows,
+            "ok": not missing and not mismatched and not orphan_media_rows and orphan_tag_rows == 0,
         }
 
     def reassign_owner(
@@ -980,6 +1357,8 @@ class AssetStore:
         if not src or not dst:
             raise ValueError("from_owner_id and to_owner_id must not be empty")
         with self._connect() as con:
+            if not dry_run and src != dst:
+                con.execute("BEGIN IMMEDIATE")
             matched = int(
                 con.execute("SELECT COUNT(*) FROM asset_entry WHERE owner_id = ?", (src,)).fetchone()[0]
             )
@@ -994,11 +1373,25 @@ class AssetStore:
     def hot_backup(self, dest_path: Path) -> None:
         """Create a consistent WAL-safe hot backup using sqlite3.Connection.backup."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as src_con, sqlite3.connect(str(dest_path)) as dst_con:
+        with self._connect() as src_con, sqlite_conn(dest_path) as dst_con:
             src_con.backup(dst_con)
+
+    def health_ping(self) -> bool:
+        """Lightweight database connectivity check suitable for /healthz."""
+        try:
+            with self._connect() as con:
+                row = con.execute("SELECT 1").fetchone()
+            return row is not None and row[0] == 1
+        except Exception as exc:
+            logger.warning("SQLite asset store health ping failed: %s", exc)
+            return False
 
     def integrity_check(self) -> bool:
         """Verify SQLite database integrity."""
-        with self._connect() as con:
-            res = con.execute("PRAGMA integrity_check").fetchone()
-        return res is not None and res[0] == "ok"
+        try:
+            with self._connect() as con:
+                res = con.execute("PRAGMA integrity_check").fetchone()
+            return res is not None and res[0] == "ok"
+        except Exception as exc:
+            logger.warning("SQLite asset store integrity check failed: %s", exc)
+            return False

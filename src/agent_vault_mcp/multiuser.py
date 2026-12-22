@@ -132,10 +132,14 @@ def can_write(
 
 
 def is_admin_context(auth_ctx: AuthContext | None) -> bool:
-    """Return True when the active AuthContext has full cross-tenant admin visibility."""
+    """Return True only when auth_ctx is present and holds BOTH role='admin' and 'admin' scope.
+
+    Fail-closed by design: unauthenticated / missing AuthContext returns False.
+    Local CLI paths that operate outside HTTP auth must pass ``is_admin=True`` explicitly.
+    """
     if auth_ctx is None:
-        return True
-    return "admin" in auth_ctx.scopes
+        return False
+    return auth_ctx.role == "admin" and "admin" in auth_ctx.scopes
 
 
 def get_active_auth() -> AuthContext | None:

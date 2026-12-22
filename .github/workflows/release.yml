@@ -11,14 +11,87 @@ permissions:
   packages: write
 
 jobs:
+  gate-sqlite:
+    name: CI Gate (Lint, Typecheck & SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --frozen
+
+      - name: Cache test embedding model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avm-model-cache
+          key: avm-model-cache-${{ runner.os }}-potion-multilingual-128M-v1
+
+      - name: Run ruff and mypy
+        run: |
+          uv run ruff check src tests addons/antigravity/agent-vault/mcp_server
+          uv run mypy src
+
+      - name: Run pytest (SQLite)
+        env:
+          AGENT_VAULT_TEST_MODEL_CACHE: ${{ runner.temp }}/avm-model-cache
+        run: uv run pytest -q
+
+  gate-postgres:
+    name: CI Gate (PostgreSQL + pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: vault
+          POSTGRES_PASSWORD: vault
+          POSTGRES_DB: agent_vault_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vault -d agent_vault_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --frozen
+
+      - name: Cache test embedding model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avm-model-cache
+          key: avm-model-cache-${{ runner.os }}-potion-multilingual-128M-v1
+
+      - name: Run pytest (PostgreSQL + pgvector)
+        env:
+          AGENT_VAULT_TEST_DATABASE_URL: postgresql://vault:vault@localhost:5432/agent_vault_test
+          AGENT_VAULT_TEST_MODEL_CACHE: ${{ runner.temp }}/avm-model-cache
+        run: uv run pytest -q
+
   publish:
     name: Build, Push & Release
+    needs: [gate-sqlite, gate-postgres]
     runs-on: ubuntu-latest
     outputs:
       image_name: ${{ steps.meta.outputs.image_name }}
       primary_tag: ${{ steps.meta.outputs.primary_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compute image name and tags
         id: meta
@@ -40,14 +113,14 @@ jobs:
 
           if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" == v* ]]; then
             PRIMARY_TAG="$REF_NAME"
-            TAGS="${IMAGE_NAME}:${REF_NAME}"$'\n'"${IMAGE_NAME}:${SHA_TAG}"
-
             VERSION="${REF_NAME#v}"
+            TAGS="${IMAGE_NAME}:${REF_NAME}"$'\n'"${IMAGE_NAME}:${VERSION}"$'\n'"${IMAGE_NAME}:${SHA_TAG}"
+
             if [[ "$VERSION" == *-* ]]; then
               IS_PRERELEASE="true"
             elif [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
               MINOR_TAG="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-              TAGS="${TAGS}"$'\n'"${IMAGE_NAME}:${MINOR_TAG}"$'\n'"${IMAGE_NAME}:latest"
+              TAGS="${TAGS}"$'\n'"${IMAGE_NAME}:v${MINOR_TAG}"$'\n'"${IMAGE_NAME}:${MINOR_TAG}"$'\n'"${IMAGE_NAME}:latest"
             else
               TAGS="${TAGS}"$'\n'"${IMAGE_NAME}:latest"
             fi
@@ -67,19 +140,22 @@ jobs:
           echo "Publishing ${IMAGE_NAME} with tags:"
           echo "$TAGS"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push container image
-        uses: docker/build-push-action@v6
+      - name: Build and push multi-arch container image with SBOM
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
+          provenance: true
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

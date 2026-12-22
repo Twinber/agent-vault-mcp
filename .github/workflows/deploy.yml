@@ -19,7 +19,7 @@ name: Deploy
 #     DEPLOY_PATH                   = remote compose directory (compose)
 #     GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, GKE_CLUSTER, GKE_LOCATION, GCP_PROJECT_ID (gke)
 #   Secrets:
-#     DEPLOY_SSH_HOST, DEPLOY_SSH_USER, DEPLOY_SSH_KEY (k3s over SSH / compose)
+#     DEPLOY_SSH_HOST, DEPLOY_SSH_USER, DEPLOY_SSH_KEY, DEPLOY_SSH_KNOWN_HOSTS (k3s over SSH / compose)
 #     KUBECONFIG_DATA               = base64-encoded kubeconfig (k3s kubeconfig transport)
 #     DEPLOY_WEBHOOK_URL            = target URL (webhook)
 #     DEPLOY_WEBHOOK_SECRET         = optional HMAC-SHA256 signing secret (webhook)
@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Container image tag to deploy (for example: v0.4.0)"
+        description: "Container image tag to deploy (for example: v0.6.2)"
         required: true
         type: string
   workflow_run:
@@ -100,7 +100,14 @@ jobs:
           fi
 
           if [ -n "$DEPLOY_IMAGE_OVERRIDE" ]; then
-            IMAGE_BASE="${DEPLOY_IMAGE_OVERRIDE%:*}"
+            # Strip tag only from the final path segment so registry ports (host:5000/repo:tag) are preserved.
+            CLEAN_OVERRIDE="${DEPLOY_IMAGE_OVERRIDE%@*}"
+            LAST_SEGMENT="${CLEAN_OVERRIDE##*/}"
+            if [[ "$LAST_SEGMENT" == *:* ]]; then
+              IMAGE_BASE="${CLEAN_OVERRIDE%:*}"
+            else
+              IMAGE_BASE="$CLEAN_OVERRIDE"
+            fi
           else
             IMAGE_BASE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
           fi
@@ -138,10 +145,15 @@ jobs:
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER || vars.DEPLOY_SSH_USER }}
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           SSH_PORT: ${{ vars.DEPLOY_SSH_PORT || secrets.DEPLOY_SSH_PORT || '22' }}
+          SSH_KNOWN_HOSTS_DATA: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS || vars.DEPLOY_SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
             echo "::error::DEPLOY_SSH_HOST, DEPLOY_SSH_USER, and DEPLOY_SSH_KEY are required for SSH transport."
+            exit 1
+          fi
+          if [ -z "$SSH_KNOWN_HOSTS_DATA" ]; then
+            echo "::error::DEPLOY_SSH_KNOWN_HOSTS secret/variable is required to pin SSH host keys (ssh-keyscan TOFU is disabled)."
             exit 1
           fi
           if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]]; then
@@ -152,9 +164,20 @@ jobs:
           KEY_FILE="$RUNNER_TEMP/deploy_ssh_key"
           KNOWN_HOSTS="$RUNNER_TEMP/deploy_known_hosts"
           install -m 600 /dev/null "$KEY_FILE"
+          install -m 600 /dev/null "$KNOWN_HOSTS"
           printf '%s\n' "$SSH_KEY" > "$KEY_FILE"
-          ssh-keyscan -p "$SSH_PORT" -T 10 "$SSH_HOST" > "$KNOWN_HOSTS" 2>/dev/null
-          chmod 600 "$KNOWN_HOSTS"
+          printf '%s\n' "$SSH_KNOWN_HOSTS_DATA" > "$KNOWN_HOSTS"
+
+          if [ "$SSH_PORT" = "22" ]; then
+            HOST_LOOKUP="$SSH_HOST"
+          else
+            HOST_LOOKUP="[${SSH_HOST}]:${SSH_PORT}"
+          fi
+          if ! ssh-keygen -F "$HOST_LOOKUP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 \
+            && ! ssh-keygen -F "$SSH_HOST" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
+            echo "::error::DEPLOY_SSH_KNOWN_HOSTS does not contain an entry matching target host/port."
+            exit 1
+          fi
 
           echo "SSH_KEY_FILE=${KEY_FILE}" >> "$GITHUB_ENV"
           echo "SSH_KNOWN_HOSTS=${KNOWN_HOSTS}" >> "$GITHUB_ENV"
@@ -177,14 +200,14 @@ jobs:
 
       - name: Authenticate to Google Cloud (GKE keyless OIDC)
         if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'gke'
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Fetch GKE credentials
         if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'gke'
-        uses: google-github-actions/get-gke-credentials@v2
+        uses: google-github-actions/get-gke-credentials@3da1e46a907576cefaa90c484278bb5b259dd395 # v3.0.0
         with:
           cluster_name: ${{ vars.GKE_CLUSTER }}
           location: ${{ vars.GKE_LOCATION }}
@@ -215,7 +238,7 @@ jobs:
           if [ "$BACKUP_BEFORE" != "false" ]; then
             echo "Running pre-rollout backup..."
             ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-              "kubectl -n $(printf '%q' "$K8S_NAMESPACE") exec deploy/$(printf '%q' "$K8S_DEPLOYMENT") -- agent-vault backup --out /data/backups"
+              "kubectl -n $(printf '%q' "$K8S_NAMESPACE") exec deploy/$(printf '%q' "$K8S_DEPLOYMENT") -- agent-vault backup --out /data/backups --include-assets"
           fi
 
           rollback() {
@@ -272,7 +295,7 @@ jobs:
 
           if [ "$BACKUP_BEFORE" != "false" ]; then
             echo "Running pre-rollout backup..."
-            kubectl -n "$K8S_NAMESPACE" exec "deploy/${K8S_DEPLOYMENT}" -- agent-vault backup --out /data/backups
+            kubectl -n "$K8S_NAMESPACE" exec "deploy/${K8S_DEPLOYMENT}" -- agent-vault backup --out /data/backups --include-assets
           fi
 
           rollback() {
@@ -306,7 +329,7 @@ jobs:
             echo "Health check succeeded."
           fi
 
-      - name: Deploy via Docker Compose over SSH
+      - name: Deploy via Docker Compose over SSH (with backup and auto-rollback)
         if: steps.cfg.outputs.enabled == 'true' && vars.DEPLOY_TARGET == 'compose'
         env:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST || vars.DEPLOY_SSH_HOST }}
@@ -324,15 +347,31 @@ jobs:
 
           SSH_OPTS=(-i "$SSH_KEY_FILE" -p "$SSH_PORT_NUM" -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o BatchMode=yes)
 
+          PREV_IMAGE="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "docker inspect --format '{{.Config.Image}}' agent-vault-mcp 2>/dev/null || true")"
+
+          rollback_compose() {
+            if [ -n "$PREV_IMAGE" ] && [ "$PREV_IMAGE" != "$IMAGE" ]; then
+              echo "::warning::Docker Compose rollout failed; rolling back to ${PREV_IMAGE}..."
+              ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+                "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$PREV_IMAGE") docker compose up -d" || true
+            else
+              echo "::warning::No distinct previous image available for Docker Compose rollback."
+            fi
+          }
+
           if [ "$BACKUP_BEFORE" != "false" ]; then
             echo "Running pre-rollout backup..."
             ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-              "cd $(printf '%q' "$DEPLOY_PATH") && docker compose exec -T agent-vault-mcp agent-vault backup --out /data/backups"
+              "cd $(printf '%q' "$DEPLOY_PATH") && docker compose exec -T agent-vault-mcp agent-vault backup --out /data/backups --include-assets"
           fi
 
           echo "Pulling image and recreating containers..."
-          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose pull && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose up -d"
+          if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose pull && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose up -d"; then
+            rollback_compose
+            exit 1
+          fi
 
           if [ -n "$HEALTH_URL" ]; then
             echo "Checking health endpoint..."
@@ -346,6 +385,7 @@ jobs:
             done
             if [ "$ok" -ne 1 ]; then
               echo "::error::Health check failed after Docker Compose rollout."
+              rollback_compose
               exit 1
             fi
             echo "Health check succeeded."
@@ -359,7 +399,7 @@ jobs:
           IMAGE: ${{ steps.cfg.outputs.image }}
           IMAGE_TAG: ${{ steps.cfg.outputs.image_tag }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
           HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
         run: |
           set -euo pipefail
@@ -372,7 +412,7 @@ jobs:
 
           CURL_ARGS=(-fsS --max-time 30 -X POST -H "Content-Type: application/json")
           if [ -n "$WEBHOOK_SECRET" ]; then
-            SIG="$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $NF}')"
+            SIG="$(PAYLOAD="$PAYLOAD" python3 -c 'import hashlib, hmac, os; print(hmac.new(os.environ["WEBHOOK_SECRET"].encode("utf-8"), os.environ["PAYLOAD"].encode("utf-8"), hashlib.sha256).hexdigest())')"
             CURL_ARGS+=(-H "X-Hub-Signature-256: sha256=${SIG}")
           fi
 

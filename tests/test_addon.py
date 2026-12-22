@@ -1,0 +1,692 @@
+"""Unit & integration tests for the hardened Antigravity Agent Vault addon (v0.2.3)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import stat
+import sys
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ADDON_ROOT = REPO_ROOT / "addons" / "antigravity" / "agent-vault"
+ADDON_MCP_DIR = ADDON_ROOT / "mcp_server"
+
+if str(ADDON_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(ADDON_MCP_DIR))
+
+import cache as addon_cache  # noqa: E402
+import media_server as addon_media_server  # noqa: E402
+import server as addon_server  # noqa: E402
+import taxonomy as addon_taxonomy  # noqa: E402
+import vault_client as addon_client  # noqa: E402
+
+from agent_vault_mcp import taxonomy as core_taxonomy  # noqa: E402
+
+# Minimal valid 1x1 PNG bytes for magic-byte verification tests.
+_VALID_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _http_req(
+    origin: str,
+    path_and_query: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlparse(origin)
+    conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=5)
+    try:
+        conn.request(method, path_and_query, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, body
+    finally:
+        conn.close()
+
+
+class _FakeVaultHTTPServer:
+    """Minimal loopback Streamable HTTP MCP server for testing VaultMCPClient."""
+
+    def __init__(self) -> None:
+        self.deleted_sessions: list[str] = []
+        self.post_count = 0
+        self.connections_seen: list[int] = []
+        self.redirect_target: str | None = None
+        self.asset_bytes = b"hello-signed-asset"
+        self.session_id = "sess-test-123"
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                parent.post_count += 1
+                parent.connections_seen.append(id(self.connection))
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                method = payload.get("method")
+                req_id = payload.get("id")
+                if method == "initialize":
+                    body = json.dumps(
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("mcp-session-id", parent.session_id)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "tools/call":
+                    tool_name = (payload.get("params") or {}).get("name", "")
+                    if tool_name == "missing_tool":
+                        body = json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32601, "message": "Unknown tool: missing_tool"},
+                            }
+                        ).encode("utf-8")
+                    else:
+                        result_obj = {"ok": True, "tool": tool_name}
+                        body = json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": json.dumps(result_obj)}],
+                                    "isError": False,
+                                },
+                            }
+                        ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_DELETE(self) -> None:
+                sid = self.headers.get("mcp-session-id", "")
+                parent.deleted_sessions.append(sid)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path == "/redirect-evil" and parent.redirect_target:
+                    self.send_response(302)
+                    self.send_header("Location", parent.redirect_target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/assets/signed/"):
+                    data = parent.asset_bytes
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# LocalMediaServer security, active-content policy, and Range 206/416
+# ---------------------------------------------------------------------------
+
+
+def test_local_media_server_hmac_per_file_and_headers(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    img = root / "pic.png"
+    img.write_bytes(_VALID_PNG)
+    other = root / "other.png"
+    other.write_bytes(_VALID_PNG)
+
+    srv = addon_media_server.LocalMediaServer([root])
+    try:
+        # Missing signature -> 403
+        st, _, _ = _http_req(srv.origin, f"/media?path={urllib.parse.quote(str(img))}")
+        assert st == 403
+
+        # Valid per-file signed URL -> 200 with strict headers & NO CORS wildcard
+        signed = srv.sign_url(img)
+        pq = urllib.parse.urlparse(signed).path + "?" + urllib.parse.urlparse(signed).query
+        st, hdrs, body = _http_req(srv.origin, pq)
+        assert st == 200
+        assert body == _VALID_PNG
+        assert hdrs["content-type"] == "image/png"
+        assert hdrs["content-security-policy"] == "default-src 'none'; sandbox"
+        assert hdrs["x-content-type-options"] == "nosniff"
+        assert "access-control-allow-origin" not in hdrs
+        assert hdrs.get("cross-origin-resource-policy") != "cross-origin"
+        assert "content-disposition" not in hdrs
+
+        # Swapping `path` to another file with the same signature -> 403
+        tampered = pq.replace(
+            urllib.parse.quote(str(img), safe=""),
+            urllib.parse.quote(str(other), safe=""),
+        )
+        assert tampered != pq
+        st, _, _ = _http_req(srv.origin, tampered)
+        assert st == 403
+
+        # Expired token -> 403
+        exp_past = str(int(time.time()) - 5)
+        sig_past = srv._sign_payload(img.resolve(), int(exp_past), "0")
+        qs_past = urllib.parse.urlencode({"path": str(img), "exp": exp_past, "dl": "0", "sig": sig_past})
+        st, _, _ = _http_req(srv.origin, f"/media?{qs_past}")
+        assert st == 403
+
+        # Path traversal attempt -> 403
+        outside = tmp_path / "secret.txt"
+        outside.write_text("top-secret", encoding="utf-8")
+        trav_q = urllib.parse.urlencode(
+            {"path": str(root / ".." / "secret.txt"), "exp": str(int(time.time()) + 60), "dl": "0", "sig": "deadbeef"}
+        )
+        st, _, _ = _http_req(srv.origin, f"/media?{trav_q}")
+        assert st == 403
+
+        # OPTIONS rejected (no permissive CORS preflight)
+        st, hdrs, _ = _http_req(srv.origin, pq, method="OPTIONS")
+        assert st == 405
+        assert "access-control-allow-origin" not in hdrs
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("evil.svg", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+        ("evil.svgz", b"\x1f\x8b\x08\x00"),
+        ("doc.pdf", b"%PDF-1.4\n"),
+        ("page.html", b"<html><script>alert(1)</script></html>"),
+        ("data.xml", b"<?xml version='1.0'?><a/>"),
+        ("style.xsl", b"<xsl:stylesheet/>"),
+        ("app.js", b"alert(1)"),
+        ("spoof.png", b"<script>alert(1)</script>"),  # bad magic bytes!
+    ],
+)
+def test_local_media_server_forces_attachment_for_active_or_spoofed_types(
+    tmp_path: Path, filename: str, payload: bytes
+) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    f = root / filename
+    f.write_bytes(payload)
+    srv = addon_media_server.LocalMediaServer([root])
+    try:
+        signed = srv.sign_url(f, download=False)
+        parsed = urllib.parse.urlparse(signed)
+        st, hdrs, _ = _http_req(srv.origin, f"{parsed.path}?{parsed.query}")
+        assert st == 200
+        assert hdrs["content-type"] == "application/octet-stream"
+        assert hdrs.get("content-disposition", "").startswith("attachment;")
+        assert hdrs["content-security-policy"] == "default-src 'none'; sandbox"
+        assert hdrs["x-content-type-options"] == "nosniff"
+    finally:
+        srv.close()
+
+
+def test_local_media_server_range_206_416_and_head(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    vid = root / "clip.mp4"
+    vid.write_bytes(b"0123456789abcdef")
+    srv = addon_media_server.LocalMediaServer([root])
+    try:
+        signed = srv.sign_url(vid)
+        parsed = urllib.parse.urlparse(signed)
+        pq = f"{parsed.path}?{parsed.query}"
+
+        st, hdrs, body = _http_req(srv.origin, pq, headers={"Range": "bytes=4-9"})
+        assert st == 206
+        assert body == b"456789"
+        assert hdrs["content-range"] == "bytes 4-9/16"
+
+        st, hdrs, body = _http_req(srv.origin, pq, headers={"Range": "bytes=99-120"})
+        assert st == 416
+        assert hdrs["content-range"] == "bytes */16"
+        assert body == b""
+
+        st, hdrs, body = _http_req(srv.origin, pq, method="HEAD")
+        assert st == 200
+        assert hdrs["content-length"] == "16"
+        assert body == b""
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# _ensure_media_local traversal sanitization, permissions & locking
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_media_local_sanitizes_sha256_and_sets_private_perms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media_dir = tmp_path / "media_cache"
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", media_dir)
+
+    evil_sha = "../../etc/passwd"
+    built = addon_server._build_local_media_path(42, "../../evil/foo.png", evil_sha)
+    assert built.resolve().is_relative_to(media_dir.resolve())
+    assert ".." not in built.name
+    assert "/" not in built.name
+
+    fake = _FakeVaultHTTPServer()
+    try:
+        cli = addon_client.VaultMCPClient(fake.origin, "tok")
+        signed_url = f"{fake.origin}/assets/signed/abc"
+        with (
+            patch.object(addon_server, "_get_vault_client", return_value=cli),
+            patch.object(addon_server, "_vault_call", return_value={"url": signed_url}),
+        ):
+            dest = addon_server._ensure_media_local(42, "../../evil/foo.png", evil_sha)
+        assert dest.resolve().is_relative_to(media_dir.resolve())
+        assert dest.read_bytes() == fake.asset_bytes
+        if os.name == "posix":
+            assert stat.S_IMODE(media_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+        cli.close()
+    finally:
+        fake.close()
+
+
+def test_ensure_media_local_per_media_lock_avoids_double_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media_dir = tmp_path / "media_cache"
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", media_dir)
+    signed_calls = 0
+    count_lock = threading.Lock()
+    fake = _FakeVaultHTTPServer()
+    try:
+        cli = addon_client.VaultMCPClient(fake.origin, "tok")
+
+        def _fake_vault_call(name: str, args: dict[str, object]) -> dict[str, str]:
+            nonlocal signed_calls
+            time.sleep(0.05)
+            with count_lock:
+                signed_calls += 1
+            return {"url": f"{fake.origin}/assets/signed/locktest"}
+
+        with (
+            patch.object(addon_server, "_get_vault_client", return_value=cli),
+            patch.object(addon_server, "_vault_call", side_effect=_fake_vault_call),
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            results = list(
+                pool.map(lambda _: addon_server._ensure_media_local(7, "a.bin", "abcdef123456"), range(4))
+            )
+        assert len({str(p) for p in results}) == 1
+        assert signed_calls == 1
+        cli.close()
+    finally:
+        fake.close()
+
+
+# ---------------------------------------------------------------------------
+# VaultMCPClient SSRF/file:// rejection, keep-alive, DELETE /mcp, retry scope
+# ---------------------------------------------------------------------------
+
+
+def test_vault_client_rejects_file_scheme_cross_origin_and_redirect(tmp_path: Path) -> None:
+    fake = _FakeVaultHTTPServer()
+    try:
+        cli = addon_client.VaultMCPClient(fake.origin, "tok")
+        dest = tmp_path / "out.bin"
+
+        with pytest.raises(ValueError, match="Disallowed URL scheme"):
+            cli.download_signed("file:///etc/passwd", dest)
+
+        with pytest.raises(ValueError, match="Disallowed URL scheme"):
+            cli.download_signed("ftp://127.0.0.1/secret", dest)
+
+        with pytest.raises(ValueError, match="cross-origin"):
+            cli.download_signed("http://127.0.0.1:1/assets/signed/x", dest)
+
+        fake.redirect_target = "http://evil.example.com/steal"
+        with pytest.raises(ValueError, match="cross-origin redirect"):
+            cli.download_signed(f"{fake.origin}/redirect-evil", dest)
+
+        assert not dest.exists()
+        cli.close()
+    finally:
+        fake.close()
+
+
+def test_vault_client_keepalive_and_delete_on_close() -> None:
+    fake = _FakeVaultHTTPServer()
+    try:
+        cli = addon_client.VaultMCPClient(fake.origin, "tok")
+        res1 = cli.call_tool("memory_index", {"limit": 1})
+        res2 = cli.call_tool("asset_list", {"limit": 1})
+        assert res1["ok"] is True
+        assert res2["ok"] is True
+        # initialize + notifications/initialized + 2 tool calls reused one TCP socket
+        assert len(set(fake.connections_seen)) == 1
+        cli.close()
+        assert fake.deleted_sessions == [fake.session_id]
+    finally:
+        fake.close()
+
+
+def test_vault_call_retries_only_on_session_or_transport_errors() -> None:
+    class DummyClient:
+        def __init__(self, exc: Exception) -> None:
+            self.session_id: str | None = "sid-1"
+            self.calls = 0
+            self._exc = exc
+
+        def call_tool(self, name: str, args: dict[str, object]) -> dict[str, object]:
+            self.calls += 1
+            if self.calls == 1:
+                raise self._exc
+            return {"ok": True}
+
+    # Permission error -> NOT retried
+    perm_cli = DummyClient(RuntimeError("HTTP 403 from MCP endpoint: Forbidden"))
+    with patch.object(addon_server, "_get_vault_client", return_value=perm_cli):
+        with pytest.raises(RuntimeError, match="403"):
+            addon_server._vault_call("memory_get", {"uid": "x"})
+    assert perm_cli.calls == 1
+    assert perm_cli.session_id == "sid-1"
+
+    # Session expired -> cleared & retried once
+    exp_cli = DummyClient(addon_client.SessionExpiredError("session expired"))
+    with patch.object(addon_server, "_get_vault_client", return_value=exp_cli):
+        assert addon_server._vault_call("memory_get", {"uid": "x"}) == {"ok": True}
+    assert exp_cli.calls == 2
+
+    # Transport error -> cleared & retried once
+    tr_cli = DummyClient(addon_client.TransportError("reset"))
+    with patch.object(addon_server, "_get_vault_client", return_value=tr_cli):
+        assert addon_server._vault_call("memory_get", {"uid": "x"}) == {"ok": True}
+    assert tr_cli.calls == 2
+
+
+# ---------------------------------------------------------------------------
+# memory_graph fallback restriction & asset_preview_text
+# ---------------------------------------------------------------------------
+
+
+def test_memory_graph_fallback_restricted_to_tool_not_found() -> None:
+    addon_server.clear_all_caches()
+
+    # Transient timeout must NOT trigger N+1 fallback
+    with patch.object(
+        addon_server,
+        "_vault_call",
+        side_effect=addon_client.TransportError("timed out"),
+    ) as mock_call:
+        with pytest.raises(addon_client.TransportError):
+            addon_server.memory_graph()
+        assert mock_call.call_count == 1
+
+    # ToolNotFoundError DOES trigger legacy fallback cleanly
+    def _legacy(name: str, args: dict[str, object]) -> dict[str, object]:
+        if name == "memory_graph":
+            raise addon_client.ToolNotFoundError("Unknown tool: memory_graph")
+        if name == "memory_index":
+            return {
+                "total": 1,
+                "entries": [
+                    {"uid": "m1", "ts": "2026-01-01", "scope": "note", "title": "Hello"}
+                ],
+            }
+        if name == "memory_related":
+            return {"related": []}
+        raise AssertionError(f"Unexpected call {name}")
+
+    with patch.object(addon_server, "_vault_call", side_effect=_legacy):
+        graph = addon_server.memory_graph()
+    assert len(graph["nodes"]) == 1
+    assert graph["nodes"][0]["uid"] == "m1"
+
+
+def test_asset_preview_text_truncation_and_binary_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", media_dir)
+
+    text_file = media_dir / "1_abcdef123456_sample.svg"
+    # Multi-byte UTF-8 characters near boundary
+    text_file.write_bytes(("á" * 200).encode("utf-8"))
+    with patch.object(addon_server, "_ensure_media_local", return_value=text_file):
+        res = addon_server.asset_preview_text(1, "sample.svg", "abcdef123456", max_bytes=257)
+    assert res["ok"] is True
+    assert res["truncated"] is True
+    assert res["is_active_type"] is True
+    assert "\ufffd" not in res["text"]
+
+    bin_file = media_dir / "2_abcdef123456_bin.dat"
+    bin_file.write_bytes(b"abc\x00def")
+    with patch.object(addon_server, "_ensure_media_local", return_value=bin_file):
+        res_bin = addon_server.asset_preview_text(2, "bin.dat", "abcdef123456", max_bytes=256)
+    assert res_bin["ok"] is False
+    assert res_bin["binary"] is True
+
+
+# ---------------------------------------------------------------------------
+# LRU+TTL cache, disk quota eviction, taxonomy parity, bootstrap, thumbs
+# ---------------------------------------------------------------------------
+
+
+def test_lru_ttl_cache_and_disk_quota_eviction(tmp_path: Path) -> None:
+    c: addon_cache.LRUTTLCache[int] = addon_cache.LRUTTLCache(max_size=2, ttl_seconds=0.15)
+    c.set("a", 1)
+    c.set("b", 2)
+    assert c.get("a") == 1  # refresh 'a'
+    c.set("c", 3)  # evicts 'b'
+    assert c.get("b") is None
+    assert c.get("a") == 1
+    time.sleep(0.2)
+    assert c.get("a") is None
+
+    qdir = tmp_path / "quota"
+    qdir.mkdir()
+    f1 = qdir / "old.bin"
+    f2 = qdir / "mid.bin"
+    f3 = qdir / "new.bin"
+    f1.write_bytes(b"x" * 100)
+    os.utime(f1, (1000, 1000))
+    f2.write_bytes(b"y" * 100)
+    os.utime(f2, (2000, 2000))
+    f3.write_bytes(b"z" * 100)
+    os.utime(f3, (3000, 3000))
+
+    removed = addon_cache.enforce_dir_quota(qdir, max_bytes=150)
+    assert removed == 2
+    assert not f1.exists()
+    assert not f2.exists()
+    assert f3.exists()
+
+
+@pytest.mark.parametrize(
+    ("mime", "filename"),
+    [
+        ("image/svg+xml", "icon.svg"),
+        ("", "diagram.svg"),
+        ("image/png", "photo.png"),
+        ("video/mp4", "clip.mp4"),
+        ("audio/mpeg", "song.mp3"),
+        ("application/pdf", "paper.pdf"),
+        ("text/plain", "script.py"),
+        ("", "Dockerfile"),
+        ("", "bundle.tar"),
+        ("application/octet-stream", "unknown.bin"),
+    ],
+)
+def test_taxonomy_kind_parity_with_core_server(mime: str, filename: str) -> None:
+    assert addon_taxonomy.classify_kind(mime, filename) == core_taxonomy.classify_asset_kind(
+        mime, filename
+    )
+
+
+def test_asset_thumbs_skips_oversized_remote_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    addon_server.clear_all_caches()
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "MAX_VIDEO_THUMB_BYTES", 1024)
+
+    big_video_entry = {
+        "uid": "vid-big",
+        "media": [
+            {
+                "media_id": 99,
+                "rel_path": "big.mp4",
+                "mime_type": "video/mp4",
+                "sha256": "deadbeef1234",
+                "size_bytes": 10 * 1024 * 1024,
+            }
+        ],
+    }
+    with (
+        patch.object(addon_server, "_asset_get_cached", return_value=big_video_entry),
+        patch.object(addon_server, "_ensure_media_local") as mock_dl,
+    ):
+        res = addon_server.asset_thumbs(["vid-big"])
+    assert res == {"thumbs": {}}
+    mock_dl.assert_not_called()
+
+
+def test_bootstrap_omits_media_token_derives_overview_and_token_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    monkeypatch.setenv("AGENT_VAULT_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("AGENT_VAULT_TOKEN", "test-token")
+
+    # Token-Zero contract: only `agent_vault_open` visible to the LLM
+    model_visible = [
+        t["name"]
+        for t in addon_server.MCP_TOOLS
+        if ((t.get("_meta") or {}).get("ui") or {}).get("visibility") != ["app"]
+    ]
+    assert model_visible == ["agent_vault_open"]
+
+    srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        addon_server._VAULT_ENTRY_CACHE.set("stale", {"uid": "stale"})
+        with (
+            patch.object(
+                addon_server,
+                "memory_list",
+                return_value={
+                    "memories": [],
+                    "total": 0,
+                    "total_available": 12,
+                    "offset": 0,
+                    "has_more": False,
+                    "scopes": [],
+                    "top_tags": [],
+                },
+            ) as mock_mem,
+            patch.object(
+                addon_server,
+                "asset_list",
+                return_value={
+                    "entries": [],
+                    "total": 7,
+                    "offset": 0,
+                    "has_more": False,
+                    "collections": [{"collection": "public", "count": 7}],
+                    "kinds": [{"kind": "image", "count": 7}],
+                },
+            ) as mock_ast,
+        ):
+            payload = srv._bootstrap_payload()
+
+        assert "media_token" not in payload
+        assert "media_origin" not in payload
+        assert payload["overview"]["memory"]["total"] == 12
+        assert payload["overview"]["assets"]["total"] == 7
+        assert payload["overview"]["assets"]["collections"] == {"public": 7}
+        assert mock_mem.call_args.kwargs["limit"] == 50
+        assert mock_ast.call_args.kwargs["limit"] == 50
+        assert addon_server._VAULT_ENTRY_CACHE.get("stale") is None
+    finally:
+        srv.close()
+
+
+def test_memory_get_parallelizes_around_and_related() -> None:
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def _fake_vault(name: str, args: dict[str, object]) -> dict[str, object]:
+        if name == "memory_get":
+            return {"uid": "m1", "ts": "2026-01-01", "scope": "note", "title": "T", "body": "B"}
+        if name == "memory_around":
+            barrier.wait()
+            return {"entries": [{"uid": "m1", "title": "T", "ts": "2026-01-01", "is_target": True}]}
+        if name == "memory_related":
+            barrier.wait()
+            return {"related": [], "source": "graph"}
+        raise AssertionError(f"Unexpected call {name}")
+
+    with (
+        patch.object(addon_server, "_vault_call", side_effect=_fake_vault),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        res = addon_server.memory_get("m1", io_pool=pool)
+    assert res["memory"]["uid"] == "m1"
+    assert res["memory"]["related_source"] == "graph"
+
+
+def test_addon_versions_synced_to_023() -> None:
+    plugin_json = json.loads((ADDON_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    pkg_json = json.loads((ADDON_ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
+    app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
+
+    assert plugin_json["version"] == "0.2.3"
+    assert addon_server.APP_VERSION == "0.2.3"
+    assert addon_client.CLIENT_VERSION == "0.2.3"
+    assert pkg_json["version"] == "0.2.3"
+    assert "'0.2.3'" in app_js

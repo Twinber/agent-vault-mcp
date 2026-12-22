@@ -1,3 +1,12 @@
+# Standalone single-file k3s manifest, aligned with deploy/k8s/base/.
+# Prefer `kubectl apply -k deploy/k8s/overlays/k3s-vps` for Kustomize deployments.
+# Secrets are intentionally NOT committed to Git; create `agent-vault-secrets`
+# out-of-band before applying:
+#   kubectl -n agent-vault create secret generic agent-vault-secrets \
+#     --from-literal=AGENT_VAULT_TOKEN="$(openssl rand -hex 32)" \
+#     --from-literal=AGENT_VAULT_SIGNING_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=POSTGRES_PASSWORD="$DB_PASSWORD" \
+#     --from-literal=AGENT_VAULT_DATABASE_URL="postgresql://vault:${DB_PASSWORD}@agent-vault-postgres:5432/agent_vault"
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -27,17 +36,28 @@ spec:
     requests:
       storage: 2Gi
 ---
-apiVersion: v1
-kind: Secret
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
-  name: agent-vault-secrets
+  name: isolate-agent-vault-postgres
   namespace: agent-vault
-type: Opaque
-stringData:
-  AGENT_VAULT_TOKEN: "replace-with-strong-random-token"
-  AGENT_VAULT_SIGNING_SECRET: "replace-with-strong-signing-secret"
-  POSTGRES_PASSWORD: "replace-with-strong-db-password"
-  AGENT_VAULT_DATABASE_URL: "postgresql://vault:replace-with-strong-db-password@agent-vault-postgres:5432/agent_vault"
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-vault-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: agent-vault-mcp
+        - podSelector:
+            matchLabels:
+              app: agent-vault-backup
+      ports:
+        - protocol: TCP
+          port: 5432
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -56,9 +76,23 @@ spec:
       labels:
         app: agent-vault-postgres
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: pgvector/pgvector:pg17
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 5432
               name: postgres
@@ -86,22 +120,37 @@ spec:
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
+            - name: tmp
+              mountPath: /tmp
+            - name: pg-run
+              mountPath: /var/run/postgresql
           resources:
             requests:
               cpu: 50m
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 512Mi
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vault", "-d", "agent_vault"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
       volumes:
         - name: pgdata
           persistentVolumeClaim:
             claimName: agent-vault-pgdata
+        - name: tmp
+          emptyDir: {}
+        - name: pg-run
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -133,10 +182,24 @@ spec:
       labels:
         app: agent-vault-mcp
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+          image: ghcr.io/your-org/agent-vault-mcp:v0.6.2
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8765
               name: http
@@ -157,6 +220,18 @@ spec:
               value: "minishlab/potion-multilingual-128M"
             - name: AGENT_VAULT_EMBEDDING_DIM
               value: "256"
+            - name: AGENT_VAULT_ALLOWED_SCOPES
+              value: "note,decision,milestone,project,technical,journal,identity,asset"
+            - name: AGENT_VAULT_SCOPE_POLICY
+              value: "guided"
+            - name: AGENT_VAULT_TAG_POLICY
+              value: "guided"
+            - name: AGENT_VAULT_MAX_TAGS
+              value: "8"
+            - name: AGENT_VAULT_MAX_UPLOAD_BYTES
+              value: "52428800"
+            - name: AGENT_VAULT_MAX_MCP_UPLOAD_BYTES
+              value: "10485760"
             - name: AGENT_VAULT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -175,6 +250,8 @@ spec:
           volumeMounts:
             - name: vault-data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 100m
@@ -182,22 +259,33 @@ spec:
             limits:
               cpu: 1000m
               memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8765
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8765
-            initialDelaySeconds: 15
+            initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8765
-            initialDelaySeconds: 30
+            initialDelaySeconds: 15
             periodSeconds: 30
+            timeoutSeconds: 5
       volumes:
         - name: vault-data
           persistentVolumeClaim:
             claimName: agent-vault-data
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -244,21 +332,40 @@ metadata:
   namespace: agent-vault
 spec:
   schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 1800
       template:
+        metadata:
+          labels:
+            app: agent-vault-backup
         spec:
           restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:0.4.0
+              image: ghcr.io/your-org/agent-vault-mcp:v0.6.2
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
               command:
                 - /bin/sh
                 - -c
                 - >-
-                  agent-vault backup --out /data/backups &&
+                  agent-vault backup --out /data/backups --include-assets &&
                   find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +
               env:
                 - name: AGENT_VAULT_DATA_DIR
@@ -270,10 +377,21 @@ spec:
                     secretKeyRef:
                       name: agent-vault-secrets
                       key: AGENT_VAULT_DATABASE_URL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
               volumeMounts:
                 - name: vault-data
                   mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
           volumes:
             - name: vault-data
               persistentVolumeClaim:
                 claimName: agent-vault-data
+            - name: tmp
+              emptyDir: {}

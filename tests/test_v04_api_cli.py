@@ -37,6 +37,9 @@ class FakeMemoryStore:
         self._seq += 1
         return f"mem-{self._seq:04d}"
 
+    def health_ping(self) -> bool:
+        return True
+
     def integrity_check(self) -> bool:
         return True
 
@@ -341,7 +344,14 @@ class FakeMemoryStore:
     def get_linked_asset_uids(self) -> set[str]:
         return {lk["asset_uid"] for lk in self.links}
 
-    def list_tags(self, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    def list_tags(
+        self,
+        status: str | None = None,
+        limit: int = 50,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
         self.calls.append(("list_tags", {"status": status, "limit": limit}))
         items = [v for v in self.tags_vocab.values() if status is None or v["status"] == status]
         return {"count": len(items[:limit]), "tags": items[:limit]}
@@ -374,6 +384,9 @@ class FakeAssetStore:
         self._seq += 1
         return f"ast-{self._seq:04d}"
 
+    def health_ping(self) -> bool:
+        return True
+
     def integrity_check(self) -> bool:
         return True
 
@@ -383,11 +396,13 @@ class FakeAssetStore:
         filename: str,
         data: bytes,
         mime_type: str | None = None,
+        *,
+        owner_id: str = "default",
     ) -> dict[str, Any]:
         self.calls.append(
-            ("save_upload", {"collection": collection, "filename": filename, "size": len(data), "mime_type": mime_type})
+            ("save_upload", {"collection": collection, "filename": filename, "size": len(data), "mime_type": mime_type, "owner_id": owner_id})
         )
-        rel = f"{collection}/{filename}"
+        rel = f"{owner_id}/{collection}/{filename}"
         full = self.root / rel
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(data)
@@ -410,6 +425,10 @@ class FakeAssetStore:
         kind: str | None = None,
         owner_id: str = "legacy",
         visibility: str = "private",
+        *,
+        is_admin: bool = False,
+        allow_collection_mismatch: bool = False,
+        cleanup_on_error: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
             (
@@ -555,7 +574,7 @@ class FakeAssetStore:
             for e in self.entries.values()
         ]
 
-    def tag_counts(self) -> dict[str, int]:
+    def tag_counts(self, *, principal_id: str | None = None, is_admin: bool = False) -> dict[str, int]:
         counts: dict[str, int] = {}
         for e in self.entries.values():
             for t in e["tags"]:
@@ -628,7 +647,7 @@ def _start_test_server(
     token = "v04-test-token"
     mem = FakeMemoryStore()
     ast = FakeAssetStore(tmp_path / "assets_root")
-    monkeypatch.setattr(server_mod, "build_stores", lambda _settings: (mem, ast, "mock"))
+    monkeypatch.setattr(server_mod, "build_stores", lambda _settings, pool=None: (mem, ast, "mock"))
     settings = Settings(
         token=token,
         data_dir=tmp_path / "data",
@@ -767,9 +786,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
     try:
         with httpx.Client(base_url=base, timeout=10.0) as client:
             health = client.get("/healthz").json()
-            assert health["scope_policy"] == "strict"
-            assert health["tag_policy"] == "guided"
-            assert health["allowed_scopes"] == ["asset", "decision", "note"]
+            assert health == {"status": "ok"}
 
             mcp_headers = _init_mcp_session(client, token)
 
@@ -806,7 +823,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             assert not up_res.get("isError")
             up_payload = json.loads(up_res["content"][0]["text"])
             assert up_payload["origin_memory_uid"] in mem.entries
-            assert up_payload["rel_path"] == "public/notes.md"
+            assert up_payload["rel_path"] == "admin/public/notes.md"
             assert up_payload["size_bytes"] == len(b"# Hello v0.4.0\n")
 
             # asset_upload with multiline base64 & explicit memory_uid
@@ -966,17 +983,22 @@ def test_http_upload_limits_and_signed_download_headers(tmp_path: Path, monkeypa
             assert r_html.headers["x-content-type-options"] == "nosniff"
             assert r_html.headers["cache-control"] == "private, no-store"
             assert r_html.headers["content-disposition"].startswith("attachment")
+            assert r_html.headers["content-type"].startswith("application/octet-stream")
+            assert r_html.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
             r_svg = client.get("/assets/signed/tok-svg")
             assert r_svg.status_code == 200
             assert r_svg.headers["x-content-type-options"] == "nosniff"
             assert r_svg.headers["content-disposition"].startswith("attachment")
+            assert r_svg.headers["content-type"].startswith("application/octet-stream")
+            assert r_svg.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
             r_png = client.get("/assets/signed/tok-png")
             assert r_png.status_code == 200
             assert r_png.headers["x-content-type-options"] == "nosniff"
             assert r_png.headers["cache-control"] == "private, no-store"
             assert r_png.headers["content-disposition"].startswith("inline")
+            assert r_png.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
             # Guided policy documents recommended scopes without locking enum
             mcp_headers = _init_mcp_session(client, token)
@@ -1000,11 +1022,11 @@ def test_http_upload_post_read_limit_413(tmp_path: Path, monkeypatch: pytest.Mon
 
     mem = FakeMemoryStore()
     ast = FakeAssetStore(tmp_path / "assets_root")
-    monkeypatch.setattr(server_mod, "build_stores", lambda _settings: (mem, ast, "mock"))
-    settings = Settings(token="tok", data_dir=tmp_path / "data", max_upload_bytes=1024)
+    monkeypatch.setattr(server_mod, "build_stores", lambda _settings, pool=None: (mem, ast, "mock"))
+    settings = Settings(token="tok", data_dir=tmp_path / "data", max_upload_bytes=1024, allowed_hosts=["127.0.0.1:*", "localhost:*"])
     app = server_mod.build_app(settings)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         resp = client.post(
             "/assets/upload",
             headers={"Authorization": "Bearer tok"},
@@ -1040,7 +1062,7 @@ def test_cli_backfill_and_tags_commands(
         tags=["legacy-tag"],
     )
 
-    monkeypatch.setattr(cli_mod, "build_stores", lambda _s: (mem, ast, "sqlite"))
+    monkeypatch.setattr(cli_mod, "build_stores", lambda _s, pool=None: (mem, ast, "sqlite"))
 
     # 1. Dry run leaves state untouched
     assert cli_mod.main(["backfill-asset-origins", "--dry-run"]) == 0
@@ -1084,9 +1106,12 @@ def test_cli_migrate_sqlite_to_pg_legacy_and_v04_schemas(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from agent_vault_mcp.pg_asset_store import PostgresAssetStore
+    from agent_vault_mcp.pg_memory_store import PostgresMemoryStore
+
     captured_rows: list[list[dict[str, Any]]] = []
 
-    class FakePgMem(cli_mod.PostgresMemoryStore):
+    class FakePgMem(PostgresMemoryStore):
         def __init__(self) -> None:
             pass
 
@@ -1094,13 +1119,16 @@ def test_cli_migrate_sqlite_to_pg_legacy_and_v04_schemas(
             captured_rows.append(rows)
             return {"imported": len(rows)}
 
+        def import_metadata(self, metadata: dict[str, Any]) -> dict[str, int]:
+            return {}
+
         def backfill_embeddings(self, force: bool = False) -> int:
             return 0
 
         def stats(self) -> dict[str, Any]:
             return {"total": 1}
 
-    class FakePgAst(cli_mod.PostgresAssetStore):
+    class FakePgAst(PostgresAssetStore):
         def __init__(self) -> None:
             pass
 
@@ -1114,7 +1142,9 @@ def test_cli_migrate_sqlite_to_pg_legacy_and_v04_schemas(
             return {"total": 0}
 
     monkeypatch.setenv("AGENT_VAULT_DATABASE_URL", "postgresql://u:p@localhost/db")
-    monkeypatch.setattr(cli_mod, "build_stores", lambda _s: (FakePgMem(), FakePgAst(), "postgres"))
+    monkeypatch.setattr(cli_mod, "build_stores", lambda _s, pool=None: (FakePgMem(), FakePgAst(), "postgres"))
+    monkeypatch.setattr(cli_mod, "build_auth_store", lambda _s, pool=None: object())
+    monkeypatch.setattr(cli_mod, "_import_pg_auth_tables", lambda _url, _payload: {})
 
     def _seed_sqlite(db_dir: Path, include_v04_cols: bool) -> None:
         db_dir.mkdir(parents=True, exist_ok=True)

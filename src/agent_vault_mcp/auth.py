@@ -7,7 +7,7 @@ import re
 import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 TOKEN_SCOPES: tuple[str, ...] = ("read", "write", "admin")
 SCOPE_SET: frozenset[str] = frozenset(TOKEN_SCOPES)
@@ -41,15 +41,10 @@ TOOL_REQUIRED_SCOPES: dict[str, str] = {
     "resource_revoke": "write",
 }
 
-ENDPOINT_REQUIRED_SCOPES: dict[tuple[str, str], str] = {
-    ("GET", "/healthz"): "read",
-    ("POST", "/assets/upload"): "write",
-}
-
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp as an ISO-8601 string with trailing Z."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_iso_utc(value: str) -> datetime:
@@ -61,20 +56,20 @@ def parse_iso_utc(value: str) -> datetime:
         raw = raw[:-1] + "+00:00"
     dt = datetime.fromisoformat(raw)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def format_iso_utc(dt: datetime) -> str:
     """Format a datetime as a UTC ISO-8601 string with trailing Z."""
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def is_expired(expires_at: str | None, *, now: datetime | None = None) -> bool:
     """Return True if expires_at is set and is at or before now."""
     if not expires_at:
         return False
-    ref = now or datetime.now(timezone.utc)
+    ref = now or datetime.now(UTC)
     return parse_iso_utc(expires_at) <= ref
 
 
@@ -134,7 +129,7 @@ def generate_pairing_code(ttl_seconds: int = 600) -> tuple[str, str, str]:
     raw = "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(8))
     display_code = f"{raw[:4]}-{raw[4:]}"
     code_hash = hash_token(normalize_pairing_code(display_code))
-    expires_at = format_iso_utc(datetime.now(timezone.utc) + timedelta(seconds=int(ttl_seconds)))
+    expires_at = format_iso_utc(datetime.now(UTC) + timedelta(seconds=int(ttl_seconds)))
     return display_code, code_hash, expires_at
 
 

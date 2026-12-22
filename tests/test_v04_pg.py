@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import psycopg
@@ -84,8 +84,10 @@ def pg_schema_url() -> Iterator[str]:
             con.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
-def _make_asset_file(root: Path, col: str, name: str, data: bytes, mime: str | None = None) -> dict:
-    store_dir = root / col
+def _make_asset_file(
+    root: Path, col: str, name: str, data: bytes, mime: str | None = None, owner_id: str = "default"
+) -> dict:
+    store_dir = root / owner_id / col
     store_dir.mkdir(parents=True, exist_ok=True)
     path = store_dir / name
     path.write_bytes(data)
@@ -248,7 +250,7 @@ def test_supersede_chain_assets_search_and_graph(pg_schema_url: str) -> None:
 
     # Inherited origin role preserved
     m2_full = store.get(m2["uid"])
-    roles = {l["asset_uid"]: l["role"] for l in m2_full["asset_links"]}
+    roles = {lk["asset_uid"]: lk["role"] for lk in m2_full["asset_links"]}
     assert roles == {"asset_keep": "origin", "asset_new": "attachment"}
     assert m2_full["supersedes_uid"] == m1["uid"]
 
@@ -325,7 +327,7 @@ def test_supersede_chain_assets_search_and_graph(pg_schema_url: str) -> None:
     # Link queries & unlink
     assert store.get_linked_asset_uids() == {"asset_keep", "asset_drop", "asset_new"}
     links_for_keep = store.get_memory_links_for_asset("asset_keep")
-    assert {l["uid"] for l in links_for_keep} == {m1["uid"], m2["uid"], m3["uid"]}
+    assert {lk["uid"] for lk in links_for_keep} == {m1["uid"], m2["uid"], m3["uid"]}
     assert store.unlink_asset(m3["uid"], "asset_new")["unlinked"] is True
     assert store.unlink_asset(m3["uid"], "asset_new")["unlinked"] is False
 
@@ -365,7 +367,8 @@ def test_tag_governance_and_export_import_parity(pg_schema_url: str) -> None:
 
     audit = store.audit_tags(extra_tag_counts={"deploy-ops": 2, "asset-only": 1})
     assert audit["total_tags"] == 4
-    assert audit["singletons"] >= 1
+    assert isinstance(audit["singletons"], list)
+    assert "asset-only" in audit["singletons"]
     assert any(
         {p["tag_a"], p["tag_b"]} == {"deploy-ops", "deploy-op"} for p in audit["similar_pairs"]
     )

@@ -7,6 +7,7 @@ resources:
   - namespace.yaml
   - pvc.yaml
   - postgres.yaml
+  - networkpolicy.yaml
   - mcp.yaml
   - ingress.yaml
   - backup-cronjob.yaml

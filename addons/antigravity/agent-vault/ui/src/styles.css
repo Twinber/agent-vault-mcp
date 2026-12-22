@@ -1708,3 +1708,31 @@ html, body {
 .linked-memory-card.is-superseded {
   opacity: 0.78;
 }
+
+.load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 4px;
+  grid-column: 1 / -1;
+}
+
+.load-more-btn {
+  background: var(--bg-1);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 7px 18px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.load-more-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.load-more-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

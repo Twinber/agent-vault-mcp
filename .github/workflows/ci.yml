@@ -13,13 +13,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-sqlite:
-    name: Test (SQLite)
+  quality:
+    name: Lint, Typecheck & Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -31,8 +31,52 @@ jobs:
       - name: Compile-check server modules
         run: uv run python -m py_compile src/agent_vault_mcp/*.py
 
+      - name: Run ruff check
+        run: uv run ruff check src tests addons/antigravity/agent-vault/mcp_server
+
+      - name: Run mypy
+        run: uv run mypy src
+
+      - name: Run pip-audit
+        run: uv run pip-audit --strict --skip-editable
+
+      - name: Validate Kustomize manifests
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s/base >/dev/null
+          kubectl kustomize deploy/k8s/overlays/k3s-vps >/dev/null
+          kubectl kustomize deploy/k8s/overlays/gke >/dev/null
+          echo "Kustomize validation passed for base, k3s-vps, and gke."
+
+  test-sqlite:
+    name: Test (SQLite, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }} and dependencies
+        run: |
+          uv python install "${{ matrix.python-version }}"
+          uv sync --python "${{ matrix.python-version }}" --extra dev --frozen
+
+      - name: Cache test embedding model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avm-model-cache
+          key: avm-model-cache-${{ runner.os }}-potion-multilingual-128M-v1
+
       - name: Run pytest (SQLite)
-        run: uv run pytest -v
+        env:
+          AGENT_VAULT_TEST_MODEL_CACHE: ${{ runner.temp }}/avm-model-cache
+        run: uv run --python "${{ matrix.python-version }}" pytest -v
 
   test-postgres:
     name: Test (PostgreSQL + pgvector)
@@ -52,9 +96,9 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
@@ -63,25 +107,39 @@ jobs:
           uv python install 3.12
           uv sync --extra dev --frozen
 
+      - name: Cache test embedding model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/avm-model-cache
+          key: avm-model-cache-${{ runner.os }}-potion-multilingual-128M-v1
+
       - name: Run pytest (PostgreSQL + pgvector)
         env:
           AGENT_VAULT_TEST_DATABASE_URL: postgresql://vault:vault@localhost:5432/agent_vault_test
+          AGENT_VAULT_TEST_MODEL_CACHE: ${{ runner.temp }}/avm-model-cache
         run: uv run pytest -v
 
   test-addon:
     name: Test (Antigravity Addon)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Validate plugin.json, mcp_config.json, and bundle
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: addons/antigravity/agent-vault/ui/package-lock.json
+
+      - name: Validate plugin.json, mcp_config.json, version consistency, and bundle
         run: |
           python3 - <<'PY'
           import json
+          import re
           from pathlib import Path
 
           addon_dir = Path("addons/antigravity/agent-vault")
@@ -108,6 +166,34 @@ jobs:
           for required in ("name", "displayName", "version", "description"):
               assert plugin.get(required), f"Missing required plugin.json key: {required}"
 
+          expected_ver = plugin["version"]
+
+          server_py = (addon_dir / "mcp_server" / "server.py").read_text(encoding="utf-8")
+          m_srv = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', server_py, re.MULTILINE)
+          assert m_srv and m_srv.group(1) == expected_ver, (
+              f"mcp_server/server.py APP_VERSION mismatch: got {m_srv and m_srv.group(1)!r}, expected {expected_ver!r}"
+          )
+
+          client_py = (addon_dir / "mcp_server" / "vault_client.py").read_text(encoding="utf-8")
+          m_cli = re.search(
+              r'"clientInfo"\s*:\s*\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"version"\s*:\s*["\']([^"\']+)["\']',
+              client_py,
+          )
+          assert m_cli and m_cli.group(1) == expected_ver, (
+              f"mcp_server/vault_client.py clientInfo.version mismatch: got {m_cli and m_cli.group(1)!r}, expected {expected_ver!r}"
+          )
+
+          ui_pkg = json.loads((addon_dir / "ui" / "package.json").read_text(encoding="utf-8"))
+          assert ui_pkg.get("version") == expected_ver, (
+              f"ui/package.json version mismatch: got {ui_pkg.get('version')!r}, expected {expected_ver!r}"
+          )
+
+          app_js = (addon_dir / "ui" / "src" / "app.js").read_text(encoding="utf-8")
+          m_app = re.search(r"new\s+App\(\s*\{\s*name:\s*['\"][^'\"]+['\"]\s*,\s*version:\s*['\"]([^'\"]+)['\"]", app_js)
+          assert m_app and m_app.group(1) == expected_ver, (
+              f"ui/src/app.js App version mismatch: got {m_app and m_app.group(1)!r}, expected {expected_ver!r}"
+          )
+
           mcp_cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
           servers = mcp_cfg.get("mcpServers")
           assert isinstance(servers, dict) and servers, "mcp_config.json must define mcpServers"
@@ -120,8 +206,19 @@ jobs:
 
           assert bundle_path.is_file(), f"Missing UI bundle: {bundle_path}"
           assert bundle_path.stat().st_size > 0, f"Empty UI bundle: {bundle_path}"
-          print(f"Validated {plugin['name']} v{plugin['version']} (bundle {bundle_path.stat().st_size} bytes)")
+          print(f"Validated {plugin['name']} v{expected_ver} across all addon files (bundle {bundle_path.stat().st_size} bytes)")
           PY
+
+      - name: Build UI, run JS tests, and check bundle drift
+        run: |
+          set -euo pipefail
+          cd addons/antigravity/agent-vault/ui
+          npm ci
+          npm run build
+          if compgen -G "test/*.test.mjs" > /dev/null; then
+            node --test test/*.test.mjs
+          fi
+          git diff --exit-code dist/agent-vault.html
 
       - name: Compile-check addon server
         run: python3 -m py_compile addons/antigravity/agent-vault/mcp_server/*.py
@@ -189,7 +286,7 @@ jobs:
     name: Hygiene & Secret Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -201,7 +298,7 @@ jobs:
             -e GIT_CONFIG_VALUE_0=/repo \
             -v "${{ github.workspace }}:/repo" \
             -w /repo \
-            ghcr.io/gitleaks/gitleaks:latest \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
             detect --source . --redact --no-banner --exit-code 1
 
       - name: Check agnosticism and forbidden tracked files
@@ -235,17 +332,30 @@ jobs:
           echo "Hygiene and agnosticism checks passed."
 
   docker-build:
-    name: Docker Build
+    name: Docker Build & Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          load: true
           push: false
           tags: agent-vault-mcp:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify runtime image tools (pg_dump present, uv absent)
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh agent-vault-mcp:ci -c 'pg_dump --version && ! command -v uv'
+
+      - name: Scan container image with Trivy
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.77.0 \
+            image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 agent-vault-mcp:ci

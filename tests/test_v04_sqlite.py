@@ -53,12 +53,14 @@ class DownEmbedder:
         raise EmbeddingError("offline")
 
 
-def _write_asset_file(root: Path, collection: str, name: str, data: bytes) -> dict[str, object]:
-    dest = root / collection / name
+def _write_asset_file(
+    root: Path, collection: str, name: str, data: bytes, owner_id: str = "default"
+) -> dict[str, object]:
+    dest = root / owner_id / collection / name
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     return {
-        "rel_path": f"{collection}/{name}",
+        "rel_path": f"{owner_id}/{collection}/{name}",
         "sha256": hashlib.sha256(data).hexdigest(),
         "size_bytes": len(data),
     }
@@ -296,9 +298,9 @@ def test_supersede_chain_asset_inheritance_and_active_filtering(tmp_path: Path) 
     old = store.get(v1["uid"])
     assert old["status"] == "superseded"
     assert old["superseded_by_uid"] == v2["uid"]
-    assert [l["asset_uid"] for l in store.get_asset_links(v2["uid"])] == ["asset_new_3", "asset_origin_1"]
+    assert [lk["asset_uid"] for lk in store.get_asset_links(v2["uid"])] == ["asset_new_3", "asset_origin_1"]
     # Origin role preserved on inherited asset link
-    roles = {l["asset_uid"]: l["role"] for l in store.get_asset_links(v2["uid"])}
+    roles = {lk["asset_uid"]: lk["role"] for lk in store.get_asset_links(v2["uid"])}
     assert roles["asset_origin_1"] == "origin"
     assert roles["asset_new_3"] == "attachment"
 

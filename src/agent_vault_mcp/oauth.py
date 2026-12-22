@@ -1,4 +1,4 @@
-"""OAuth 2.1 (PKCE + DCR), Device Flow (RFC 8628), Google OIDC, and HTML UI helpers (stdlib only)."""
+"""OAuth 2.1 (PKCE + DCR), Device Flow (RFC 8628), Google OIDC, and HTML UI helpers."""
 
 from __future__ import annotations
 
@@ -7,16 +7,21 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import re
 import secrets
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
+
+import httpx
+import jwt
 
 from .auth import TOKEN_SCOPES
 from .config import Settings
+
+logger = logging.getLogger("agent_vault_mcp.oauth")
 
 SESSION_COOKIE_NAME = "avm_session"
 OIDC_STATE_COOKIE_NAME = "avm_oidc_state"
@@ -25,6 +30,26 @@ DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+_GOOGLE_ISSUERS = frozenset({"https://accounts.google.com", "accounts.google.com"})
+_ALLOWED_ID_TOKEN_ALGS = ("RS256", "ES256")
+_JWKS_CACHE_TTL_SECONDS = 3600.0
+_JWKS_LOCK = threading.Lock()
+_JWKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def derive_subkey(secret: str, purpose: str) -> bytes:
+    """Derive a 32-byte domain-separated subkey via HKDF-SHA256 (RFC 5869, stdlib only)."""
+    if not secret:
+        raise ValueError("secret must not be empty")
+    if not purpose:
+        raise ValueError("purpose must not be empty")
+    ikm = secret.encode("utf-8")
+    salt = b"agent-vault-mcp-hkdf-v1"
+    # HKDF-Extract
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    # HKDF-Expand (single 32-byte SHA-256 block)
+    info = purpose.encode("utf-8") + b"\x01"
+    return hmac.new(prk, info, hashlib.sha256).digest()
 
 
 def _b64u_encode(data: bytes) -> str:
@@ -116,21 +141,25 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
-def sign_payload(payload: dict[str, Any], secret: str, ttl_seconds: int) -> str:
+def _key_bytes(secret: str | bytes) -> bytes:
+    return secret if isinstance(secret, bytes) else secret.encode("utf-8")
+
+
+def sign_payload(payload: dict[str, Any], secret: str | bytes, ttl_seconds: int) -> str:
     """Serialize, add expiration, and HMAC-SHA256 sign a JSON payload."""
     body = {**payload, "exp": int(time.time()) + max(1, int(ttl_seconds))}
     encoded = _b64u_encode(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+    sig = hmac.new(_key_bytes(secret), encoded.encode("ascii"), hashlib.sha256).digest()
     return f"{encoded}.{_b64u_encode(sig)}"
 
 
-def verify_signed_payload(token: str, secret: str) -> dict[str, Any]:
+def verify_signed_payload(token: str, secret: str | bytes) -> dict[str, Any]:
     """Verify signature and expiration of a token created by sign_payload."""
     parts = (token or "").strip().split(".")
     if len(parts) != 2:
         raise ValueError("Malformed signed payload")
     encoded, sig_b64 = parts
-    expected = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+    expected = hmac.new(_key_bytes(secret), encoded.encode("ascii"), hashlib.sha256).digest()
     if not hmac.compare_digest(sig_b64, _b64u_encode(expected)):
         raise ValueError("Invalid signed payload signature")
     try:
@@ -145,12 +174,62 @@ def verify_signed_payload(token: str, secret: str) -> dict[str, Any]:
     return data
 
 
+def sign_session_payload(
+    payload: dict[str, Any],
+    secret: str,
+    ttl_seconds: int,
+    *,
+    session_version: int = 1,
+) -> str:
+    """Sign an interactive session cookie payload using HKDF 'session' subkey and version claim."""
+    session_key = derive_subkey(secret, "session")
+    body = {**payload, "sv": int(session_version)}
+    return sign_payload(body, session_key, ttl_seconds)
+
+
+def verify_session_payload(
+    token: str,
+    secret: str,
+    *,
+    expected_session_version: int | None = None,
+) -> dict[str, Any]:
+    """Verify an interactive session cookie payload and optionally enforce session_version (sv)."""
+    session_key = derive_subkey(secret, "session")
+    data = verify_signed_payload(token, session_key)
+    raw_sv = data.get("sv")
+    if raw_sv is None:
+        raise ValueError("Session payload missing session version (sv)")
+    try:
+        sv = int(raw_sv)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid session version (sv)") from exc
+    if expected_session_version is not None and sv != int(expected_session_version):
+        raise ValueError("Session has been revoked (version mismatch)")
+    return data
+
+
+def sign_oidc_state(payload: dict[str, Any], secret: str, ttl_seconds: int = 600) -> str:
+    """Sign an OIDC state cookie payload using HKDF 'oidc-state' subkey."""
+    return sign_payload(payload, derive_subkey(secret, "oidc-state"), ttl_seconds)
+
+
+def verify_oidc_state(token: str, secret: str) -> dict[str, Any]:
+    """Verify an OIDC state cookie payload using HKDF 'oidc-state' subkey."""
+    return verify_signed_payload(token, derive_subkey(secret, "oidc-state"))
+
+
 def is_google_email_allowed(
     email: str,
     allowed_emails: set[str],
     allowed_domains: set[str],
+    *,
+    hosted_domain: str | None = None,
 ) -> bool:
-    """Check whether a verified Google email is permitted (fail-closed if allowlists are empty)."""
+    """Check whether a verified Google account is permitted (fail-closed if allowlists are empty).
+
+    For ``allowed_domains``, requires a matching Google Workspace ``hd`` claim
+    equal to both an allowlisted domain and the email's domain (prevents email-suffix bypass).
+    """
     norm_email = (email or "").strip().lower()
     if not norm_email or "@" not in norm_email:
         return False
@@ -160,8 +239,11 @@ def is_google_email_allowed(
         return False
     if "*" in emails or norm_email in emails:
         return True
-    domain = norm_email.rsplit("@", 1)[1]
-    return domain in domains
+    if not domains:
+        return False
+    norm_hd = (hosted_domain or "").strip().lower().lstrip("@")
+    email_domain = norm_email.rsplit("@", 1)[1]
+    return bool(norm_hd and norm_hd in domains and norm_hd == email_domain)
 
 
 def derive_slug_from_email(email: str) -> str:
@@ -173,8 +255,113 @@ def derive_slug_from_email(email: str) -> str:
     return cleaned[:48] or "user"
 
 
+def clear_jwks_cache() -> None:
+    """Clear the cached Google OIDC JWKS documents."""
+    with _JWKS_LOCK:
+        _JWKS_CACHE.clear()
+
+
+def fetch_google_jwks(
+    jwks_url: str = "https://www.googleapis.com/oauth2/v3/certs",
+    *,
+    timeout: float = 10.0,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Fetch and cache Google's OIDC JWKS JSON document with TTL."""
+    now = time.monotonic()
+    with _JWKS_LOCK:
+        cached = _JWKS_CACHE.get(jwks_url)
+        if not force_refresh and cached is not None and (now - cached[0]) < _JWKS_CACHE_TTL_SECONDS:
+            return cached[1]
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.get(jwks_url, headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        doc = resp.json()
+    if not isinstance(doc, dict) or not isinstance(doc.get("keys"), list):
+        raise RuntimeError("Invalid JWKS document received from Google")
+    with _JWKS_LOCK:
+        _JWKS_CACHE[jwks_url] = (time.monotonic(), doc)
+    return doc
+
+
+def _find_jwk_by_kid(jwks: dict[str, Any], kid: str | None) -> dict[str, Any] | None:
+    keys = jwks.get("keys")
+    if not isinstance(keys, list):
+        return None
+    for entry in keys:
+        if not isinstance(entry, dict):
+            continue
+        if kid is None or entry.get("kid") == kid:
+            return entry
+    return None
+
+
+def verify_google_id_token(
+    id_token: str,
+    *,
+    client_id: str,
+    expected_nonce: str | None = None,
+    jwks: dict[str, Any] | None = None,
+    jwks_url: str = "https://www.googleapis.com/oauth2/v3/certs",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Cryptographically verify a Google OIDC id_token against JWKS (iss, aud, exp, nonce)."""
+    token = (id_token or "").strip()
+    if not token:
+        raise ValueError("Missing Google id_token")
+    if not client_id:
+        raise ValueError("Missing google_client_id for id_token verification")
+
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"Malformed Google id_token header: {exc}") from exc
+
+    alg = str(header.get("alg") or "")
+    if alg not in _ALLOWED_ID_TOKEN_ALGS:
+        raise ValueError(f"Unsupported Google id_token signing algorithm: {alg!r}")
+    kid = header.get("kid")
+    kid_str = str(kid) if kid is not None else None
+
+    active_jwks = jwks if jwks is not None else fetch_google_jwks(jwks_url, timeout=timeout)
+    jwk_entry = _find_jwk_by_kid(active_jwks, kid_str)
+    if jwk_entry is None and jwks is None:
+        # Handle key rotation by refreshing the cache once on unknown kid.
+        active_jwks = fetch_google_jwks(jwks_url, timeout=timeout, force_refresh=True)
+        jwk_entry = _find_jwk_by_kid(active_jwks, kid_str)
+    if jwk_entry is None:
+        raise ValueError(f"No matching JWKS key found for kid={kid_str!r}")
+
+    signing_key = jwt.PyJWK.from_dict(jwk_entry, algorithm=alg).key
+    try:
+        claims = jwt.decode(
+            token,
+            key=signing_key,
+            algorithms=list(_ALLOWED_ID_TOKEN_ALGS),
+            audience=client_id,
+            options={"require": ["exp", "iss", "aud", "sub"]},
+            leeway=60,
+        )
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"Invalid Google id_token: {exc}") from exc
+
+    iss = str(claims.get("iss") or "")
+    if iss not in _GOOGLE_ISSUERS:
+        raise ValueError(f"Unexpected Google id_token issuer: {iss!r}")
+
+    if expected_nonce is not None:
+        actual_nonce = str(claims.get("nonce") or "")
+        if not actual_nonce or not hmac.compare_digest(actual_nonce, str(expected_nonce)):
+            raise ValueError("Google id_token nonce mismatch")
+
+    if claims.get("email_verified") is not True:
+        raise PermissionError("Google account email is not verified")
+
+    return dict(claims)
+
+
 class GoogleOIDCClient:
-    """Minimal stdlib OAuth2/OIDC client for Google sign-in."""
+    """OAuth2/OIDC client for Google sign-in with cryptographic ID token verification."""
 
     @staticmethod
     def build_authorize_url(
@@ -201,58 +388,82 @@ class GoogleOIDCClient:
         code: str,
         redirect_uri: str,
         *,
+        expected_nonce: str | None = None,
+        jwks: dict[str, Any] | None = None,
         timeout: float = 15.0,
     ) -> dict[str, Any]:
-        form = urllib.parse.urlencode(
-            {
-                "code": code,
-                "client_id": settings.google_client_id,
-                "client_secret": settings.google_client_secret,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            }
-        ).encode("utf-8")
-        token_req = urllib.request.Request(
-            settings.google_token_endpoint,
-            data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(token_req, timeout=timeout) as resp:
-                token_data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Google token exchange failed (HTTP {exc.code}): {detail}") from exc
+        with httpx.Client(timeout=timeout) as client:
+            try:
+                tok_resp = client.post(
+                    settings.google_token_endpoint,
+                    data={
+                        "code": code,
+                        "client_id": settings.google_client_id,
+                        "client_secret": settings.google_client_secret,
+                        "redirect_uri": redirect_uri,
+                        "grant_type": "authorization_code",
+                    },
+                    headers={"Accept": "application/json"},
+                )
+                tok_resp.raise_for_status()
+                token_data = tok_resp.json()
+            except httpx.HTTPStatusError as exc:
+                detail = exc.response.text[:300]
+                raise RuntimeError(
+                    f"Google token exchange failed (HTTP {exc.response.status_code}): {detail}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"Google token exchange network error: {exc}") from exc
 
-        access_token = str(token_data.get("access_token") or "").strip()
-        if not access_token:
-            raise RuntimeError("Google token response did not include access_token")
+            if not isinstance(token_data, dict):
+                raise RuntimeError("Invalid Google token response payload")
 
-        ui_req = urllib.request.Request(
-            settings.google_userinfo_endpoint,
-            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(ui_req, timeout=timeout) as resp:
-                userinfo = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"Google userinfo fetch failed (HTTP {exc.code}): {detail}") from exc
+            id_token = str(token_data.get("id_token") or "").strip()
+            access_token = str(token_data.get("access_token") or "").strip()
 
-        if not isinstance(userinfo, dict):
-            raise RuntimeError("Invalid Google userinfo payload")
-        sub = str(userinfo.get("sub") or "").strip()
-        email = str(userinfo.get("email") or "").strip().lower()
+            verified_claims: dict[str, Any] | None = None
+            if id_token:
+                verified_claims = verify_google_id_token(
+                    id_token,
+                    client_id=settings.google_client_id,
+                    expected_nonce=expected_nonce,
+                    jwks=jwks,
+                    jwks_url=settings.google_jwks_url,
+                    timeout=timeout,
+                )
+            else:
+                raise RuntimeError("Google token response did not include id_token")
+
+            userinfo: dict[str, Any] = {}
+            if access_token and settings.google_userinfo_endpoint:
+                try:
+                    ui_resp = client.get(
+                        settings.google_userinfo_endpoint,
+                        headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+                    )
+                    ui_resp.raise_for_status()
+                    parsed_ui = ui_resp.json()
+                    if isinstance(parsed_ui, dict):
+                        userinfo = parsed_ui
+                except httpx.HTTPError as exc:
+                    logger.warning("Google userinfo fetch failed; falling back to verified id_token claims: %s", exc)
+
+        sub = str(verified_claims.get("sub") or "").strip()
+        email = str(verified_claims.get("email") or userinfo.get("email") or "").strip().lower()
         if not sub or not email:
-            raise RuntimeError("Google userinfo missing required 'sub' or 'email'")
-        if userinfo.get("email_verified") is not True:
-            raise PermissionError("Google account email is not verified")
+            raise RuntimeError("Google id_token missing required 'sub' or 'email'")
+        if userinfo.get("sub") and str(userinfo["sub"]).strip() != sub:
+            raise PermissionError("Google userinfo subject does not match verified id_token")
+        if userinfo.get("email") and str(userinfo["email"]).strip().lower() != email:
+            raise PermissionError("Google userinfo email does not match verified id_token")
+
+        hd = str(verified_claims.get("hd") or userinfo.get("hd") or "").strip().lower().lstrip("@")
+        name = str(verified_claims.get("name") or userinfo.get("name") or email.split("@", 1)[0]).strip()
         return {
             "sub": sub,
             "email": email,
-            "name": str(userinfo.get("name") or email.split("@", 1)[0]).strip(),
+            "name": name,
+            "hd": hd,
             "email_verified": True,
         }
 
@@ -370,6 +581,7 @@ def render_login_page(
     google_enabled: bool,
     local_enabled: bool,
     error: str = "",
+    csrf: str = "",
 ) -> str:
     parts = ["<h1>Sign in</h1>", "<p>Authenticate to authorize MCP clients or manage your connected devices.</p>"]
     if error:
@@ -380,8 +592,10 @@ def render_login_page(
     if google_enabled and local_enabled:
         parts.append("<div class='divider'>or sign in with local credentials</div>")
     if local_enabled:
+        csrf_input = f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>" if csrf else ""
         parts.append(
             "<form method='post' action='/login'>"
+            f"{csrf_input}"
             f"<input type='hidden' name='next' value='{_esc(next_path)}'>"
             "<label for='username'>Username</label>"
             "<input id='username' name='username' type='text' autocomplete='username' required>"
@@ -492,7 +706,7 @@ def render_devices_page(
             f"<div><strong>API Token created:</strong> {_esc(tok_label)} {tok_scopes}</div>"
             "<div style='margin:8px 0'><code id='new-api-token' style='word-break:break-all'>"
             f"{_esc(tok_plain)}</code></div>"
-            f"<input type='text' readonly value='{_esc(tok_plain)}' onclick='this.select()' aria-label='New API token'>"
+            f"<input type='text' readonly value='{_esc(tok_plain)}' style='user-select:all' aria-label='New API token'>"
             "<div class='meta' style='margin-top:6px'>Copy this token now — it will not be shown again.</div>"
             "</div>"
         )
