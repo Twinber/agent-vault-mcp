@@ -51,6 +51,58 @@ jobs:
           kubectl kustomize deploy/k8s/overlays/gke >/dev/null
           echo "Kustomize validation passed for base, k3s-vps, and gke."
 
+      - name: Check release version, docs, and ROADMAP sync
+        run: |
+          python3 - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = pyproject["project"]["version"]
+
+          init_py = Path("src/agent_vault_mcp/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_py, re.MULTILINE)
+          assert m_init and m_init.group(1) == version, (
+              f"src/agent_vault_mcp/__init__.py version mismatch: "
+              f"got {m_init and m_init.group(1)!r}, expected {version!r}"
+          )
+
+          is_stable = not any(tag in version for tag in ("-dev", "alpha", "beta", "rc"))
+          if is_stable:
+              changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+              assert f"## [{version}]" in changelog, (
+                  f"CHANGELOG.md missing section '## [{version}]'"
+              )
+
+              readme = Path("README.md").read_text(encoding="utf-8")
+              assert f"(v{version})" in readme, (
+                  f"README.md missing version marker '(v{version})'"
+              )
+
+              roadmap = Path("plan/ROADMAP.md").read_text(encoding="utf-8")
+              status_lines = [ln for ln in roadmap.splitlines() if ln.lstrip().startswith("> **Status:**")]
+              assert status_lines and f"v{version}" in status_lines[0], (
+                  f"plan/ROADMAP.md '> **Status:**' header does not mention 'v{version}'"
+              )
+
+              manifests = [
+                  "deploy/k8s/base/mcp.yaml",
+                  "deploy/k8s/base/backup-cronjob.yaml",
+                  "deploy/k8s/overlays/k3s-vps/patch-mcp.yaml",
+                  "deploy/k3s/deployment.yaml",
+                  "docker-compose.yml",
+                  "deploy/compose/docker-compose.yml",
+              ]
+              for rel in manifests:
+                  content = Path(rel).read_text(encoding="utf-8")
+                  assert f":v{version}" in content, (
+                      f"{rel} does not reference image tag ':v{version}'"
+                  )
+
+          print(f"Release version, docs, ROADMAP, and manifests are in sync for v{version}.")
+          PY
+
   test-sqlite:
     name: Test (SQLite, Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest

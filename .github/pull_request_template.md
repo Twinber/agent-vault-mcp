@@ -13,7 +13,8 @@
 ## Checklist
 
 - [ ] Scope is documented in `plan/` (for new features or milestones)
-- [ ] `CHANGELOG.md` updated under `[Unreleased]`
+- [ ] `CHANGELOG.md` updated under `[Unreleased]` (or `## [X.Y.Z]` on release)
+- [ ] `README.md`, `.env.example`, and `plan/ROADMAP.md` synced if version, tools, CLI, routes, or env vars changed
 - [ ] Dual-backend parity verified (SQLite **and** PostgreSQL + `pgvector`) if data/schema/search changed
 - [ ] Tests pass locally (`uv run pytest -v`; note if PostgreSQL integration tests were skipped)
 - [ ] Modified Python modules compile cleanly (`python3 -m py_compile ...`)

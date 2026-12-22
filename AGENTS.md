@@ -11,6 +11,7 @@ These rules apply to every AI or human contributor working inside `agent-vault-m
 
 - **Plan before implementing:** Do not modify production source code for a new feature or milestone until its scope is documented in `plan/` and explicitly approved by the maintainer.
 - **Track every change in `CHANGELOG.md`:** Update `[Unreleased]` using [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`) in the same turn/PR as any notable change.
+- **Release & Documentation Sync (Mandatory):** In the same commit as any version bump or milestone close, ALWAYS update `pyproject.toml`, `src/agent_vault_mcp/__init__.py`, `uv.lock`, `CHANGELOG.md` (`## [X.Y.Z]`), `README.md` (including `(vX.Y.Z)`, tools, CLI, HTTP routes, and env vars), `.env.example`, `plan/ROADMAP.md` (the `> **Status:**` header and `*(Shipped)*` / `*(Next)*` markers), and all deployment manifests (`deploy/k8s/**`, `deploy/k3s/deployment.yaml`, `docker-compose.yml`, `deploy/compose/docker-compose.yml`, and `.github/workflows/deploy.yml`). Never leave docs or roadmap status for the maintainer to request manually.
 - **Do not touch remote infrastructure or deploy without approval:** Validate everything locally first. Never run remote VPS/Kubernetes commands or release tags unless explicitly asked.
 
 ## 3. Agnostic Open-Source Standard
@@ -44,8 +45,8 @@ These rules apply to every AI or human contributor working inside `agent-vault-m
 
 ## 6. Verification Checklist (Before Finishing Work)
 
-- Run the Python test suite: `uv run pytest -v` (or document clearly if PostgreSQL-gated tests were skipped).
-- Compile-check modified Python modules (`python3 -m py_compile ...`).
+- Run lint, typing, and tests: `uv run ruff check src tests addons/antigravity/agent-vault/mcp_server`, `uv run mypy src`, and `uv run pytest -v` (noting clearly if PostgreSQL-gated tests were skipped).
+- Compile-check modified Python modules (`python3 -m py_compile ...`) and run `gitleaks` when adding credentials/test fixtures.
 - For addon changes: run `npm run build` in `addons/antigravity/agent-vault/ui`, validate `plugin.json` and `mcp_config.json`, verify zero personal references, and run a stdio JSON-RPC smoke test.
-- Confirm `CHANGELOG.md` `[Unreleased]` reflects the changes made.
+- Verify version, `CHANGELOG.md`, `README.md`, `.env.example`, `plan/ROADMAP.md`, and deployment manifests are all in sync (enforced automatically by CI).
 - Never commit secrets, `.env` files, local `.db` files, or `node_modules/`.
