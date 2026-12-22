@@ -176,6 +176,7 @@ def _cmd_serve(_args: argparse.Namespace) -> int:
         "host": settings.host,
         "port": settings.port,
         "log_level": log_level.lower(),
+        "server_header": False,
     }
     raw_conc = os.environ.get("AGENT_VAULT_UVICORN_LIMIT_CONCURRENCY", "").strip()
     if raw_conc:

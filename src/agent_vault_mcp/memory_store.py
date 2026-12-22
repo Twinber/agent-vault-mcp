@@ -1469,9 +1469,9 @@ class MemoryStore:
 
         clamped_limit = max(1, min(int(limit), 25))
         clean_scope = scope.strip().lower() if scope and scope.strip() else None
-        clean_tag = normalize_tag(tag) if tag and tag.strip() else None
-        if clean_tag == "":
-            clean_tag = None
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        clean_tag = normalize_tag(raw_tag) if has_tag_filter else None
 
         strategy = clean_mode
         if clean_mode == "relevant":
@@ -1481,6 +1481,8 @@ class MemoryStore:
             fts_expr = _sanitize_fts_query(query)
             if not fts_expr:
                 raise ValueError("query must contain searchable terms")
+            if has_tag_filter and not clean_tag:
+                return {"query": query.strip(), "mode": clean_mode, "count": 0, "results": []}
             with self._connect() as con:
                 rows = self._lexical_rows(
                     con,
@@ -1503,6 +1505,8 @@ class MemoryStore:
 
         if self.embedder is None:
             raise ValueError(f"mode '{clean_mode}' requires an embeddings provider")
+        if has_tag_filter and not clean_tag:
+            return {"query": query.strip(), "mode": clean_mode, "strategy": strategy, "count": 0, "results": []}
         clean_query = query.strip()
         if not clean_query:
             raise ValueError("query must not be empty")
@@ -2395,9 +2399,9 @@ class MemoryStore:
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
         clean_scope = scope.strip().lower() if scope and scope.strip() else None
-        clean_tag = normalize_tag(tag) if tag and tag.strip() else None
-        if clean_tag == "":
-            clean_tag = None
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        clean_tag = normalize_tag(raw_tag) if has_tag_filter else None
 
         with self._connect() as con:
             active_sql = self._active_sql_clause(include_superseded, alias="m")
@@ -2441,7 +2445,9 @@ class MemoryStore:
             join_tag = ""
             where_parts = [f"1=1{active_sql}"]
             params: list[Any] = []
-            if clean_tag:
+            if has_tag_filter and not clean_tag:
+                where_parts.append("1 = 0")
+            elif clean_tag:
                 join_tag = "JOIN memory_tag mt ON mt.memory_uid = m.uid"
                 where_parts.append("mt.tag = ?")
                 params.append(clean_tag)

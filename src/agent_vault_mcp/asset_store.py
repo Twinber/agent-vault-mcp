@@ -803,6 +803,8 @@ class AssetStore:
                 join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
                 where_clauses.append("t.tag = ?")
                 params.append(clean_tag)
+            else:
+                where_clauses.append("1 = 0")
         if vis_sql:
             where_clauses.append(vis_sql.removeprefix(" AND "))
             params.extend(vis_params)
@@ -898,6 +900,8 @@ class AssetStore:
                 join_tag = "JOIN asset_tag t ON t.entry_id = e.id"
                 filters += " AND t.tag = ?"
                 params.append(clean_tag)
+            else:
+                filters += " AND 1 = 0"
         vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
         filters += vis_sql
         params.extend(vis_params)

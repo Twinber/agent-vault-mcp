@@ -246,7 +246,7 @@ def test_parity_supersede_blocks_visibility_change_by_non_owner(
 def test_parity_tag_visibility_and_like_escape_memory(
     parity_backend: tuple[str, Any, Any, Any],
 ) -> None:
-    _kind, mem, _ast, _auth = parity_backend
+    _kind, mem, ast, _auth = parity_backend
     mem.append("Alice Secret", "Hidden", scope="note", tags=["secret-alpha"], owner_id="alice", visibility="private")
     mem.append("Bob Open", "Visible", scope="note", tags=["open-beta"], owner_id="bob", visibility="public")
 
@@ -263,6 +263,29 @@ def test_parity_tag_visibility_and_like_escape_memory(
         mem.get("%", principal_id="alice")
     with pytest.raises(ValueError, match="not found"):
         mem.get("_" * 4, principal_id="alice")
+
+    # Non-empty tag normalizing to empty string (e.g. "%") returns 0 results (never drops filter)
+    assert mem.search("Alice", mode="lexical", tag="%", principal_id="alice")["count"] == 0
+    assert mem.search("Alice", mode="lexical", tag="   ", principal_id="alice")["count"] >= 1
+    assert mem.search("Alice", mode="lexical", tag=None, principal_id="alice")["count"] >= 1
+    assert mem.index(tag="%", principal_id="alice")["count"] == 0
+    assert mem.index(tag="   ", principal_id="alice")["count"] >= 1
+    assert mem.index(tag=None, principal_id="alice")["count"] >= 1
+
+    up = ast.save_upload("public", "tagcheck.txt", b"hello tag filter", owner_id="alice")
+    ast.register(
+        title="TagCheck",
+        collection="public",
+        media_items=[{"role": "file", "rel_path": up["rel_path"]}],
+        tags=["alpha"],
+        owner_id="alice",
+    )
+    assert ast.list_entries(tag="%", principal_id="alice")["total"] == 0
+    assert ast.list_entries(tag="   ", principal_id="alice")["total"] >= 1
+    assert ast.list_entries(tag=None, principal_id="alice")["total"] >= 1
+    assert ast.search("TagCheck", tag="%", principal_id="alice")["count"] == 0
+    assert ast.search("TagCheck", tag="   ", principal_id="alice")["count"] >= 1
+    assert ast.search("TagCheck", tag=None, principal_id="alice")["count"] >= 1
 
 
 def test_pg_vector_search_filters_by_model_and_repeatable_read_export() -> None:

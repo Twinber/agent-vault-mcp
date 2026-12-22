@@ -584,8 +584,12 @@ class PostgresAssetStore:
         if kind and kind.strip():
             where_clauses.append("e.kind = %s")
             params.append(kind.strip().lower())
-        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
-        if norm_tag:
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        norm_tag = normalize_tag(raw_tag) if has_tag_filter else ""
+        if has_tag_filter and not norm_tag:
+            where_clauses.append("FALSE")
+        elif norm_tag:
             where_clauses.append(
                 "EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = e.id AND t.tag = %s)"
             )
@@ -674,8 +678,12 @@ class PostgresAssetStore:
         if kind and kind.strip():
             filter_clauses.append(" AND kind = %s")
             filter_params.append(kind.strip().lower())
-        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
-        if norm_tag:
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        norm_tag = normalize_tag(raw_tag) if has_tag_filter else ""
+        if has_tag_filter and not norm_tag:
+            filter_clauses.append(" AND FALSE")
+        elif norm_tag:
             filter_clauses.append(
                 " AND EXISTS (SELECT 1 FROM asset_tag t WHERE t.entry_id = asset_entry.id AND t.tag = %s)"
             )

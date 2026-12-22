@@ -1234,7 +1234,13 @@ class PostgresMemoryStore:
         priv_sql, priv_params = self._private_sql(exclude_private, alias="")
         status_sql = self._status_sql(include_superseded, alias="")
         vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
-        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        norm_tag = normalize_tag(raw_tag) if has_tag_filter else ""
+        if has_tag_filter and not norm_tag:
+            if strategy == "recent":
+                return {"query": clean_query, "mode": clean_mode, "count": 0, "results": []}
+            return {"query": clean_query, "mode": clean_mode, "strategy": strategy, "count": 0, "results": []}
         tag_sql = (
             " AND EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
             if norm_tag
@@ -1412,8 +1418,12 @@ class PostgresMemoryStore:
         if exclude_private and self.private_scopes:
             where_parts.append("NOT (memory.scope = ANY(%s))")
             params.append(sorted(self.private_scopes))
-        norm_tag = normalize_tag(tag) if (tag and tag.strip()) else ""
-        if norm_tag:
+        raw_tag = tag.strip() if tag else ""
+        has_tag_filter = bool(raw_tag)
+        norm_tag = normalize_tag(raw_tag) if has_tag_filter else ""
+        if has_tag_filter and not norm_tag:
+            where_parts.append("FALSE")
+        elif norm_tag:
             where_parts.append(
                 "EXISTS (SELECT 1 FROM memory_tag mt WHERE mt.memory_uid = memory.uid AND mt.tag = %s)"
             )
