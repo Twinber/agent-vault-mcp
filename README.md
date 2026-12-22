@@ -84,7 +84,7 @@ uv run agent-vault serve
 |---|---|---|
 | `memory_index(limit=30, offset=0, scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Fast low-token index: total count, scope counts, `top_tags`, and `uid \| ts \| scope \| status \| tags \| title` list without bodies. |
 | `memory_digest(budget=400, exclude_private=False)` | Read | Compact startup pulse: 1 older active entry + up to 3 recent active entries. |
-| `memory_search(query, limit=8, mode="hybrid", scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Hybrid search (`hybrid`/`relevant` via RRF, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
+| `memory_search(query, limit=8, mode="relevant", scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Hybrid search (`relevant` uses RRF when an embedder is configured and lexical otherwise; explicit `hybrid`, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
 | `memory_get(uid)` | Read | Retrieve full entry content, version chain (`status`, `supersedes_uid`, `superseded_by_uid`), `tags`, and linked `assets`. |
 | `memory_around(uid, window=2, include_superseded=False)` | Read | Retrieve chronological entries surrounding a target memory via keyset pagination. |
 | `memory_related(uid, limit=5, min_similarity=0.35, exclude_private=False, include_superseded=False)` | Read | Retrieve semantically linked memories from `memory_link` (or live kNN fallback). |
@@ -115,10 +115,12 @@ uv run agent-vault serve
 | `asset_upload(filename, collection="public", title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None, visibility=None)` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`). |
 | `POST /assets/upload` | Write (HTTP) | Streaming multipart upload (`file`, `collection`) protected by Bearer token and `AGENT_VAULT_MAX_UPLOAD_BYTES` (`413` if exceeded). |
 | `GET /assets/signed/{token}` | Read (HTTP) | Serves file bytes with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and strict inline allowlist. |
-| `GET /login`, `POST /logout` | Auth (HTTP) | Local/admin sign-in and server-side session revocation. |
-| `GET /oauth/authorize`, `POST /oauth/token`, `POST /oauth/register`, `POST /oauth/revoke` | Auth (HTTP) | OAuth 2.1 Authorization Code + PKCE (`S256`), DCR, refresh rotation, and revocation. |
-| `GET /auth/google/login`, `GET /auth/google/callback` | Auth (HTTP) | Google OIDC login with `id_token`/JWKS/`nonce`/`hd` verification. |
-| `POST /oauth/device/code`, `GET/POST /device`, `GET/POST /devices`, `GET/POST /auth/pair` | Auth (HTTP) | RFC 8628 Device Flow, one-time pairing codes, and device/token management. |
+| `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | Auth (HTTP) | RFC 9728 Protected Resource Metadata (also under `/mcp`) and RFC 8414 Authorization Server Metadata. |
+| `GET /login`, `POST /login`, `POST /logout` | Auth (HTTP) | Local/admin sign-in (CSRF-protected) and server-side session revocation (`session_version` bump). |
+| `GET/POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/register`, `POST /oauth/revoke` | Auth (HTTP) | OAuth 2.1 Authorization Code + PKCE (`S256`), DCR, refresh rotation, and revocation. |
+| `GET /oauth/google/start`, `GET /oauth/google/callback` | Auth (HTTP) | Google OIDC login with `id_token`/JWKS/`nonce`/`hd` verification. |
+| `POST /oauth/device/code`, `GET/POST /device`, `POST /auth/pair` | Auth (HTTP) | RFC 8628 Device Flow (with `slow_down` backoff) and single-use pairing code redemption. |
+| `GET /devices`, `POST /devices/token`, `POST /devices/revoke` | Auth (HTTP) | Self-service device/token console (list active tokens/sessions, create API token, revoke device). |
 | `GET /healthz` | Read (HTTP) | Lightweight unauthenticated DB + auth-store health probe (`{"status": "ok"}` or `503`). |
 
 ---
@@ -130,17 +132,40 @@ uv run agent-vault serve
 ```bash
 uv run agent-vault serve
 uv run agent-vault reindex --batch-size 32
+uv run agent-vault backfill-embeddings
 uv run agent-vault weave --top-k 5 --min-similarity 0.45
 uv run agent-vault backfill-asset-origins --dry-run
 uv run agent-vault backfill-asset-origins
 uv run agent-vault tags audit
 uv run agent-vault tags merge <old-tag> <new-tag>
 uv run agent-vault tags alias <old-tag> <canonical-tag>
+uv run agent-vault principal create <slug> --display-name "Alice" --role agent
+uv run agent-vault principal list
+uv run agent-vault principal set-password <slug>
+uv run agent-vault token create <slug> --label laptop --scopes read,write
+uv run agent-vault token list
+uv run agent-vault token revoke <token-id-or-prefix>
+uv run agent-vault token pair <slug> --label phone --scopes read,write
+uv run agent-vault auth prune
+uv run agent-vault transfer-owner --to <principal-slug> --from default --dry-run
 uv run agent-vault migrate-sqlite-to-pg --sqlite-dir ./data/db
 uv run agent-vault backup --out ./backups --include-assets
 uv run agent-vault restore --from ./backups/<timestamp>
 uv run agent-vault verify
 ```
+
+### Environment Variables
+
+See [`.env.example`](.env.example) for a ready-to-edit template. Key variables:
+
+| Group | Variables |
+|---|---|
+| Core & Storage | `AGENT_VAULT_DATA_DIR`, `AGENT_VAULT_DATABASE_URL`, `AGENT_VAULT_HOST`, `AGENT_VAULT_PORT`, `AGENT_VAULT_PUBLIC_URL`, `AGENT_VAULT_ALLOWED_HOSTS` |
+| Embeddings | `AGENT_VAULT_EMBEDDING_PROVIDER` (`model2vec` \| `fastembed` \| `openai` \| `none`), `AGENT_VAULT_EMBEDDING_MODEL`, `AGENT_VAULT_EMBEDDING_DIM`, `AGENT_VAULT_MODEL_CACHE_DIR`, `AGENT_VAULT_EMBEDDING_BASE_URL`, `AGENT_VAULT_EMBEDDING_API_KEY`, `AGENT_VAULT_EMBEDDING_TIMEOUT`, `AGENT_VAULT_DEDUP_THRESHOLD` |
+| Taxonomy & Privacy | `AGENT_VAULT_ALLOWED_SCOPES`, `AGENT_VAULT_SCOPE_POLICY`, `AGENT_VAULT_TAG_POLICY`, `AGENT_VAULT_MAX_TAGS`, `AGENT_VAULT_PRIVATE_MEMORY_SCOPES`, `AGENT_VAULT_PRIVATE_COLLECTIONS` |
+| Uploads & Signed URLs | `AGENT_VAULT_SIGNING_SECRET`, `AGENT_VAULT_SIGNED_URL_TTL`, `AGENT_VAULT_MAX_SIGNED_URL_TTL` (cap `<= 3600`), `AGENT_VAULT_MAX_UPLOAD_BYTES` (`50 MiB`), `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES` (`10 MiB`) |
+| Auth, OAuth 2.1 & Google OIDC | `AGENT_VAULT_TOKEN` *(optional)*, `AGENT_VAULT_OAUTH_ENABLED`, `AGENT_VAULT_OAUTH_ACCESS_TTL`, `AGENT_VAULT_OAUTH_REFRESH_TTL`, `AGENT_VAULT_OAUTH_DEVICE_TTL`, `AGENT_VAULT_ADMIN_USERNAME`, `AGENT_VAULT_ADMIN_PASSWORD`, `AGENT_VAULT_GOOGLE_CLIENT_ID`, `AGENT_VAULT_GOOGLE_CLIENT_SECRET`, `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS`, `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, `AGENT_VAULT_GOOGLE_ADMIN_EMAILS`, `AGENT_VAULT_GOOGLE_AUTO_PROVISION`, `AGENT_VAULT_GOOGLE_JWKS_URL` |
+| Logging & Runtime | `AGENT_VAULT_LOG_LEVEL` (`INFO`), `AGENT_VAULT_LOG_FORMAT` (`text` \| `json`), `AGENT_VAULT_UVICORN_LIMIT_CONCURRENCY`, `AGENT_VAULT_UVICORN_TIMEOUT_KEEP_ALIVE` |
 
 ### Remote Client CLI (`agent-vault remote`)
 
