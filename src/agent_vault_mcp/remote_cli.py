@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
+import http.client
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -15,6 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+
+_RETRYABLE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
 
 
 def _profiles_path() -> Path:
@@ -115,6 +127,98 @@ def _resolve_connection(args: argparse.Namespace, *, require_token: bool = True)
     return url, token, chosen_profile
 
 
+def _decode_response_bytes(raw: bytes, headers: dict[str, str]) -> str:
+    if "gzip" in headers.get("content-encoding", "").lower() and raw:
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+class _KeepAliveHTTPClient:
+    """Single persistent HTTP/HTTPS keep-alive connection with transparent gzip decoding."""
+
+    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+        parsed = urllib.parse.urlparse(_validate_http_url(base_url))
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._timeout = timeout
+        self._conn: http.client.HTTPConnection | None = None
+
+    def __enter__(self) -> _KeepAliveHTTPClient:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._host,
+                    self._port,
+                    timeout=self._timeout,
+                    context=ssl.create_default_context(),
+                )
+            else:
+                self._conn = http.client.HTTPConnection(
+                    self._host,
+                    self._port,
+                    timeout=self._timeout,
+                )
+        return self._conn
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _resolve_path(self, path: str) -> str:
+        rel = path if path.startswith("/") else f"/{path}"
+        return f"{self._base_path}{rel}" if self._base_path else rel
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], str]:
+        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req_headers = dict(headers or {})
+        req_headers.setdefault("Accept-Encoding", "gzip")
+        req_headers.setdefault("Connection", "keep-alive")
+        if payload is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        target_path = self._resolve_path(path)
+
+        for attempt in range(2):
+            conn = self._get_conn()
+            try:
+                conn.request(method, target_path, body=body_bytes, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = int(resp.status)
+                if resp_headers.get("connection", "").lower() == "close":
+                    self.close()
+                return status, resp_headers, _decode_response_bytes(raw, resp_headers)
+            except _RETRYABLE_CONN_ERRORS:
+                self.close()
+                if attempt == 0:
+                    continue
+                raise
+        raise RuntimeError("Unreachable retry state")
+
+
 def _http_json(
     method: str,
     url: str,
@@ -125,17 +229,18 @@ def _http_json(
 ) -> tuple[int, dict[str, str], str]:
     body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = dict(headers or {})
+    req_headers.setdefault("Accept-Encoding", "gzip")
     if payload is not None:
         req_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw_text = _decode_response_bytes(resp.read(), resp_headers)
             return int(resp.status), resp_headers, raw_text
     except urllib.error.HTTPError as exc:
-        raw_text = exc.read().decode("utf-8", errors="replace")
         resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        raw_text = _decode_response_bytes(exc.read(), resp_headers)
         return int(exc.code), resp_headers, raw_text
 
 
@@ -193,69 +298,66 @@ def mcp_call_tool(
     *,
     timeout: float = 30.0,
 ) -> tuple[bool, Any]:
-    """Call an MCP tool over Streamable HTTP using Python stdlib only."""
-    mcp_url = f"{url.rstrip('/')}/mcp"
+    """Call an MCP tool over Streamable HTTP using stdlib keep-alive + gzip."""
     base_headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json, text/event-stream",
     }
-    status, headers, text = _http_json(
-        "POST",
-        mcp_url,
-        payload={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "agent-vault-remote", "version": __version__},
-            },
-        },
-        headers=base_headers,
-        timeout=timeout,
-    )
-    if status >= 400:
-        return True, {"http_status": status, "detail": text}
-
-    session_id = headers.get("mcp-session-id")
-    session_headers = dict(base_headers)
-    if session_id:
-        session_headers["mcp-session-id"] = session_id
-
-    try:
-        init_status, _init_headers, init_text = _http_json(
+    with _KeepAliveHTTPClient(url, timeout=timeout) as client:
+        status, headers, text = client.request(
             "POST",
-            mcp_url,
-            payload={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            headers=session_headers,
-            timeout=timeout,
-        )
-        if init_status >= 400:
-            return True, {"http_status": init_status, "detail": init_text}
-        call_status, call_headers, call_text = _http_json(
-            "POST",
-            mcp_url,
+            "/mcp",
             payload={
                 "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "agent-vault-remote", "version": __version__},
+                },
             },
-            headers=session_headers,
-            timeout=timeout,
+            headers=base_headers,
         )
-        if call_status >= 400:
-            return True, {"http_status": call_status, "detail": call_text}
-        parsed = _parse_sse_or_json(call_headers.get("content-type", ""), call_text)
-        return _extract_tool_output(parsed)
-    finally:
+        if status >= 400:
+            return True, {"http_status": status, "detail": text}
+
+        session_id = headers.get("mcp-session-id")
+        session_headers = dict(base_headers)
         if session_id:
-            try:
-                _http_json("DELETE", mcp_url, headers=session_headers, timeout=5.0)
-            except (urllib.error.URLError, OSError) as exc:
-                if os.environ.get("AGENT_VAULT_DEBUG"):
-                    print(f"debug: DELETE /mcp cleanup failed: {exc}", file=sys.stderr)
+            session_headers["mcp-session-id"] = session_id
+
+        try:
+            init_status, _init_headers, init_text = client.request(
+                "POST",
+                "/mcp",
+                payload={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=session_headers,
+            )
+            if init_status >= 400:
+                return True, {"http_status": init_status, "detail": init_text}
+            call_status, call_headers, call_text = client.request(
+                "POST",
+                "/mcp",
+                payload={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                },
+                headers=session_headers,
+            )
+            if call_status >= 400:
+                return True, {"http_status": call_status, "detail": call_text}
+            parsed = _parse_sse_or_json(call_headers.get("content-type", ""), call_text)
+            return _extract_tool_output(parsed)
+        finally:
+            if session_id:
+                try:
+                    client.request("DELETE", "/mcp", headers=session_headers)
+                except (http.client.HTTPException, OSError) as exc:
+                    if os.environ.get("AGENT_VAULT_DEBUG"):
+                        print(f"debug: DELETE /mcp cleanup failed: {exc}", file=sys.stderr)
 
 
 def _print_result(data: Any, *, is_error: bool = False) -> int:

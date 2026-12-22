@@ -12,6 +12,7 @@ from typing import Any
 
 import anyio
 from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -425,3 +426,51 @@ class PathAwareTrustedHostMiddleware:
             await self.app(scope, receive, send)
             return
         await self._trusted(scope, receive, send)
+
+
+_MCP_POST_EXCLUDED_CONTENT_TYPES: tuple[str, ...] = tuple(
+    ct for ct in DEFAULT_EXCLUDED_CONTENT_TYPES if ct != "text/event-stream"
+)
+
+
+class SelectiveGZipMiddleware:
+    """GZip large HTTP responses while skipping signed downloads and open GET /mcp SSE streams.
+
+    Compresses large ``POST /mcp`` responses (including ``text/event-stream`` tool replies such as
+    ``memory_graph``) using Starlette's ``Z_SYNC_FLUSH`` streaming gzip responder.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        minimum_size: int = 1024,
+        compresslevel: int = 6,
+    ) -> None:
+        self.app = app
+        self._default_gzip = GZipMiddleware(
+            app,
+            minimum_size=minimum_size,
+            compresslevel=compresslevel,
+        )
+        self._mcp_gzip = GZipMiddleware(
+            app,
+            minimum_size=minimum_size,
+            compresslevel=compresslevel,
+            exclude_content_types=_MCP_POST_EXCLUDED_CONTENT_TYPES,
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = str(scope.get("method", "")).upper()
+        norm_path = path.rstrip("/") or "/"
+        if path.startswith("/assets/signed/") or (method == "GET" and norm_path == "/mcp"):
+            await self.app(scope, receive, send)
+            return
+        if method == "POST" and norm_path == "/mcp":
+            await self._mcp_gzip(scope, receive, send)
+            return
+        await self._default_gzip(scope, receive, send)

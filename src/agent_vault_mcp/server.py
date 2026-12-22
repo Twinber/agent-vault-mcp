@@ -33,6 +33,7 @@ from .http_security import (
     PathAwareTrustedHostMiddleware,
     PayloadTooLargeError,
     SecurityHeadersMiddleware,
+    SelectiveGZipMiddleware,
     build_rate_limiters,
     check_rate_limit,
     client_ip,
@@ -1435,6 +1436,7 @@ def build_app(settings: Settings) -> Starlette:
         public_url=settings.public_url,
         oauth_enabled=settings.oauth_enabled,
     )
+    app.add_middleware(SelectiveGZipMiddleware, minimum_size=1024, compresslevel=6)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         PathAwareTrustedHostMiddleware,

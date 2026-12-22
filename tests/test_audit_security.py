@@ -703,8 +703,9 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
                 ent = ast.register(title=fname, collection="public", media_items=[{"rel_path": up["rel_path"]}], owner_id="alice", visibility="public")
                 mid = ast.get(ent["uid"], principal_id="alice")["media"][0]["media_id"]
                 tok = ast.create_signed_token(mid, principal_id="alice")["token"]
-                resp = c.get(f"/assets/signed/{tok}")
+                resp = c.get(f"/assets/signed/{tok}", headers={"Accept-Encoding": "gzip"})
                 assert resp.status_code == 200
+                assert "gzip" not in resp.headers.get("content-encoding", "").lower()
                 assert resp.headers["x-content-type-options"] == "nosniff"
                 assert resp.headers["content-security-policy"] == "default-src 'none'; sandbox"
                 if expect_inline:
@@ -767,6 +768,67 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
             # P1-S5: rate limiting on /auth/pair returns HTTP 429 with Retry-After
             statuses = [c.post("/auth/pair", json={"code": "BAD0-0000"}).status_code for _ in range(25)]
             assert 429 in statuses
+
+            # Small /healthz is never gzipped
+            hz_ok = c.get("/healthz", headers={"Accept-Encoding": "gzip"})
+            assert hz_ok.status_code == 200
+            assert "gzip" not in hz_ok.headers.get("content-encoding", "").lower()
+
+            # SelectiveGZipMiddleware compresses large POST /mcp responses & remote_cli decodes via keep-alive
+            mem = app.state.memory_store
+            for idx in range(25):
+                mem.append(
+                    f"GZip bench note {idx} — {'semantic-graph-' * 6}",
+                    f"Body content for gzip test #{idx} " * 4,
+                    scope="note",
+                    owner_id=alice["id"],
+                    visibility="private",
+                )
+            init_r = c.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {alice_tok['token']}",
+                    "Accept": "application/json, text/event-stream",
+                    "Accept-Encoding": "gzip",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "gz", "version": "1"}},
+                },
+            )
+            assert init_r.status_code == 200
+            sid = init_r.headers["mcp-session-id"]
+            c.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {alice_tok['token']}",
+                    "Accept": "application/json, text/event-stream",
+                    "mcp-session-id": sid,
+                },
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            gz_r = c.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {alice_tok['token']}",
+                    "Accept": "application/json, text/event-stream",
+                    "Accept-Encoding": "gzip",
+                    "mcp-session-id": sid,
+                },
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memory_index", "arguments": {"limit": 25}}},
+            )
+            assert gz_r.status_code == 200
+            assert gz_r.headers.get("content-encoding", "").lower() == "gzip"
+            assert "GZip bench note 24" in gz_r.text
+            c.delete("/mcp", headers={"Authorization": f"Bearer {alice_tok['token']}", "mcp-session-id": sid})
+
+            from agent_vault_mcp.remote_cli import mcp_call_tool
+
+            is_err, idx_out = mcp_call_tool(base_url, alice_tok["token"], "memory_index", {"limit": 25})
+            assert is_err is False
+            assert idx_out["total"] >= 25
 
             # /healthz degrades to 503 when auth_store health_ping fails
             monkeypatch.setattr(auth, "health_ping", lambda: False)
