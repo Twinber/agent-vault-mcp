@@ -1,8 +1,9 @@
-"""Unit & integration tests for the hardened Antigravity Agent Vault addon (v0.2.3)."""
+"""Unit & integration tests for the hardened Antigravity Agent Vault addon (v0.2.4)."""
 
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import stat
@@ -680,13 +681,90 @@ def test_memory_get_parallelizes_around_and_related() -> None:
     assert res["memory"]["related_source"] == "graph"
 
 
-def test_addon_versions_synced_to_023() -> None:
+def test_addon_versions_synced() -> None:
     plugin_json = json.loads((ADDON_ROOT / "plugin.json").read_text(encoding="utf-8"))
     pkg_json = json.loads((ADDON_ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
+    state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.2.3"
-    assert addon_server.APP_VERSION == "0.2.3"
-    assert addon_client.CLIENT_VERSION == "0.2.3"
-    assert pkg_json["version"] == "0.2.3"
-    assert "'0.2.3'" in app_js
+    assert plugin_json["version"] == "0.2.4"
+    assert addon_server.APP_VERSION == "0.2.4"
+    assert addon_client.CLIENT_VERSION == "0.2.4"
+    assert pkg_json["version"] == "0.2.4"
+    assert "'0.2.4'" in state_js
+    assert "'0.2.4'" in app_js
+
+
+def test_write_private_file_and_download_without_os_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "fchmod", raising=False)
+
+    cache_target = tmp_path / "private.bin"
+    addon_cache.write_private_file(cache_target, b"hello")
+    assert cache_target.read_bytes() == b"hello"
+
+    payload = b"signed-payload-bytes"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        origin = f"http://127.0.0.1:{port}"
+        client = addon_client.VaultMCPClient(origin, "test-token")
+        dl_target = tmp_path / "downloads" / "asset.bin"
+        client.download_signed(f"{origin}/assets/signed/abc", dl_target)
+        assert dl_target.read_bytes() == payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_send_unicode_safe_on_cp1252_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = io.BytesIO()
+    cp1252_stdout = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", cp1252_stdout)
+
+    server = addon_server.AgentVaultMCPAppServer.__new__(addon_server.AgentVaultMCPAppServer)
+    server._write_lock = threading.Lock()
+    expected = "\u2194 (\u2194) and emoji \U0001f680"
+    server._send({"jsonrpc": "2.0", "id": 1, "result": {"text": expected}})
+
+    decoded = raw.getvalue().decode("cp1252")
+    assert json.loads(decoded)["result"]["text"] == expected
+
+
+def test_configure_stdio_utf8_reconfigures_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str | None, str | None]] = []
+
+    class _FakeStream:
+        def __init__(self, name: str, exc: Exception | None = None) -> None:
+            self._name = name
+            self._exc = exc
+
+        def reconfigure(self, *, encoding: str | None = None, errors: str | None = None) -> None:
+            if self._exc is not None:
+                raise self._exc
+            calls.append((self._name, encoding, errors))
+
+    class _NoReconfigure:
+        pass
+
+    monkeypatch.setattr(sys, "stdin", _FakeStream("stdin"))
+    monkeypatch.setattr(sys, "stdout", _FakeStream("stdout", exc=OSError("unsupported")))
+    monkeypatch.setattr(sys, "stderr", _NoReconfigure())
+
+    addon_server._configure_stdio_utf8()
+    assert calls == [("stdin", "utf-8", "replace")]

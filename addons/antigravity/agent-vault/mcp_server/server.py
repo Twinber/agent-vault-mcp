@@ -70,7 +70,19 @@ logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.2.3"
+APP_VERSION = "0.2.4"
+
+
+def _configure_stdio_utf8() -> None:
+    """Reconfigure stdio streams to UTF-8 so Windows cp1252 consoles never fail."""
+    for stream_name, err_mode in (("stdin", "replace"), ("stdout", "strict"), ("stderr", "replace")):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors=err_mode)
+            except (OSError, ValueError):
+                pass
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 
@@ -1306,7 +1318,7 @@ class AgentVaultMCPAppServer:
         self.media_server.close()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        line = json.dumps(payload, ensure_ascii=True) + "\n"
         with self._write_lock:
             sys.stdout.write(line)
             sys.stdout.flush()
@@ -1644,6 +1656,7 @@ class AgentVaultMCPAppServer:
                 self._send_error(req_id, -32601, f"Method '{method}' not found")
 
     def run(self) -> None:
+        _configure_stdio_utf8()
         try:
             for line in sys.stdin:
                 line = line.strip()
@@ -1664,6 +1677,7 @@ class AgentVaultMCPAppServer:
 
 
 if __name__ == "__main__":
+    _configure_stdio_utf8()
     logging.basicConfig(
         level=os.environ.get("AGENT_VAULT_APP_LOG_LEVEL", "WARNING").upper(),
         format="[agent-vault] %(levelname)s %(name)s: %(message)s",

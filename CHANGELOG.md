@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Antigravity addon Windows compatibility (`addons/antigravity/agent-vault/` → `v0.2.4`):**
+  - Reconfigured stdio streams to UTF-8 and switched JSON-RPC serialization in `mcp_server/server.py` to `ensure_ascii=True` so Windows `cp1252` consoles do not raise `UnicodeEncodeError` when sending `ui://agent-vault/app.html` (e.g., `\u2194`).
+  - Guarded `os.fchmod()` behind `chmod_private_fd()` in `mcp_server/cache.py` and reused it in `mcp_server/vault_client.py` so cache writes and signed downloads do not fail with `AttributeError` on Windows.
+
 ## [0.6.3] - 2026-12-22
 
 ### Added

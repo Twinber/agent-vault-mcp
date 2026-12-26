@@ -13,11 +13,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from cache import ensure_private_dir
+from cache import chmod_private_fd, ensure_private_dir
 
 logger = logging.getLogger("agent_vault_app.vault_client")
 
-CLIENT_VERSION = "0.2.3"
+CLIENT_VERSION = "0.2.4"
 _MAX_REDIRECTS = 3
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
@@ -337,7 +337,7 @@ class VaultMCPClient:
                     delete=False,
                 ) as out:
                     tmp_path = Path(out.name)
-                    os.fchmod(out.fileno(), 0o600)
+                    chmod_private_fd(out.fileno(), 0o600)
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:

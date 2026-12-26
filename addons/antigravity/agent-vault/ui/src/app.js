@@ -41,7 +41,7 @@ import {
   stopConstellationOrbit,
 } from './constellation3d.js';
 
-export const UI_VERSION = '0.2.3';
+export const UI_VERSION = '0.2.4';
 
 let searchDebounce = null;
 

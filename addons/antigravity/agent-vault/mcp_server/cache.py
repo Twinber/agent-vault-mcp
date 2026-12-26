@@ -32,6 +32,17 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
+def chmod_private_fd(fd: int, mode: int = 0o600) -> None:
+    """Apply owner-only permissions to an open file descriptor when supported (POSIX)."""
+    fchmod = getattr(os, "fchmod", None)
+    if not callable(fchmod):
+        return
+    try:
+        fchmod(fd, mode)
+    except OSError as exc:
+        logger.debug("Could not fchmod %o on fd %s: %s", mode, fd, exc)
+
+
 def write_private_file(path: Path, data: bytes) -> Path:
     """Atomically write bytes to *path* with owner-only permissions (0o600)."""
     ensure_private_dir(path.parent)
@@ -44,7 +55,7 @@ def write_private_file(path: Path, data: bytes) -> Path:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-            os.fchmod(fh.fileno(), 0o600)
+            chmod_private_fd(fh.fileno(), 0o600)
             fh.write(data)
             fh.flush()
         os.replace(tmp_path, path)

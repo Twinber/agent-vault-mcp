@@ -1,4 +1,4 @@
-# Agent Vault — Antigravity MCP App Addon (`v0.2.3`)
+# Agent Vault — Antigravity MCP App Addon (`v0.2.4`)
 
 A **client-agnostic MCP App** plugin for [Antigravity](https://antigravity.google) that connects to any self-hosted [`agent-vault-mcp`](https://github.com/Twinber/agent-vault-mcp) server (remote HTTPS or local HTTP).
 
@@ -9,6 +9,9 @@ It renders directly inside the IDE (side pane, global sidebar view, or inline) w
 - **Episodic Memory** — hybrid search (`⚡ Hybrid`, `✨ Semantic`, `🔎 Exact`), scope filter, canonical **tag chips** (with cross-filtering to Assets), opt-in **Include history** toggle for superseded memories, **version chain banner** with previous/newer jump buttons, discreet mode (`🔒 Discreet`), temporal navigation (`memory_around`), clickable semantic links (`memory_related`), **incremental pagination** (`50` items/page + **Load more**), and **linked assets** with role badges (`origin` / `attachment` / `reference`) that jump directly to the Assets tab.
 - **3D Semantic Constellation** — powered by the server-side single-query `memory_graph` tool (`agent-vault-mcp >= v0.6.1`, with graceful `ToolNotFoundError`-only fallback to `memory_index` + `memory_related` for older servers). Interactive force-directed 3D graph rendered on pure Canvas 2D with orbit rotation, pan, zoom, scope legend filtering, neighbor jumping, and automatic `requestAnimationFrame` pause when `document.hidden` is true.
 - **Unified Asset Vault** — dynamic collections, **kind filters** (`image`, `video`, `audio`, `document`, `code`, `archive`, `other` — including `.svg` classified as `image` in parity with server `taxonomy.py`, while still treated as an active file type), shared tag cross-filtering to Memory, discreet blur toggle for private assets, **incremental pagination** (`50` items/page + **Load more**), lazy batched thumbnails for visual media (never auto-downloading oversized multi-MB videos for grid thumbnails), high-res image viewer, inline audio playback, loopback HTTP `Range (206)` streaming for video, **safe escaped `<pre><code>` text preview** for code/documents, and **linked memories** that jump directly to the Memory tab.
+- **Windows Compatibility (`v0.2.4`)**:
+  - Reconfigures `stdin`/`stdout`/`stderr` to UTF-8 and serializes JSON-RPC responses with `ensure_ascii=True` so `cp1252` consoles never fail when serving Unicode UI assets (`ui://agent-vault/app.html`).
+  - Guards `os.fchmod()` behind a POSIX availability helper (`chmod_private_fd()`) in `cache.py` and `vault_client.py` so cache writes and signed downloads work on Windows.
 - **Security Hardening (`v0.2.3`)**:
   - **No master `media_token`** exposed in `agent_vault_open` / `structuredContent` — `LocalMediaServer` issues short-TTL **per-file HMAC-SHA256 signed URLs**.
   - **Strict inline MIME allowlist** on `LocalMediaServer` (raster images verified by magic bytes, audio, video, and plain text); `.svg`, `.svgz`, `.pdf`, HTML, XML, XSL, JS, and unknown types are forced to `Content-Disposition: attachment` + `application/octet-stream`.
@@ -102,7 +105,7 @@ For fast UI iteration without restarting the host, set `AGENT_VAULT_APP_HTML=/ab
 
 ```text
 addons/antigravity/agent-vault/
-├── plugin.json                # Marketplace manifest (v0.2.3)
+├── plugin.json                # Marketplace manifest (v0.2.4)
 ├── mcp_config.json            # Stdio MCP server + user-facing variables
 ├── README.md                  # This guide
 ├── assets/
@@ -115,7 +118,7 @@ addons/antigravity/agent-vault/
 │   ├── vault_client.py        # Persistent keep-alive Streamable HTTP MCP client + DELETE /mcp
 │   └── server.py              # Token-Zero MCP App server + persistent ThreadPoolExecutors
 └── ui/
-    ├── package.json           # v0.2.3 + test script
+    ├── package.json           # v0.2.4 + test script
     ├── build.mjs              # esbuild single-file bundler
     ├── src/
     │   ├── template.html
