@@ -293,7 +293,6 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             ast_store = AssetStore(
                 data_dir / "db" / "assets.db",
                 data_dir / "assets",
-                private_collections={"private"},
                 signing_secret="test-sign",
             )
             auth_seed = AuthStore(data_dir / "db" / "auth.db")
@@ -302,12 +301,12 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
             ast_store = PostgresAssetStore(
                 db_url,
                 data_dir / "assets",
-                private_collections={"private"},
                 signing_secret="test-sign",
             )
             auth_seed = PostgresAuthStore(db_url)
 
-        m1 = mem_store.append("Origin Note", "Historic memory before OAuth rollout.", scope="milestone", tags=["core"])
+        mem_store.create_tag("default", "core", "Core architecture")
+        m1 = mem_store.append("Origin Note", "Historic memory before OAuth rollout.", scope="project", tags=["core"])
         m1_v2 = mem_store.supersede(m1["uid"], body="Updated memory preserving history.")
         up = ast_store.save_upload("public", "diagram.txt", b"architecture diagram text", "text/plain")
         a1 = ast_store.register(

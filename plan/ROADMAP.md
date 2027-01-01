@@ -2,7 +2,7 @@
 
 This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
 
-> **Status:** `v0.4.0` through `v0.6.3` (and Antigravity addon `v0.3.0`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
+> **Status:** `v0.4.0` through `v0.6.4` (and Antigravity plugin `v0.4.0`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
 > **Rule:** Never break existing contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
 
 ---
@@ -189,7 +189,45 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.7.0` — Groups, Directory Governance & Generic OIDC / Active Directory (Entra ID) *(Next)*
+### `v0.7.0` — Memory Quality, Runtime Privacy & Consolidation *(Next)*
+
+**Goal:** Prevent memory decay and accidental secret ingestion, improve recall on long technical notes, and support bounded, reversible memory consolidation while keeping the dual-backend (SQLite / PostgreSQL) contract intact. *(Draft scope — to be refined item by item before implementation.)*
+
+- **Runtime secret & privacy redaction:**
+  - Strip `<private>...</private>` blocks and deterministically redact common credential shapes (API keys, private keys, JWTs, URL credentials, `Authorization` headers, key/password assignments) before persistence, deduplication, or embedding on `memory_append` and `memory_supersede`.
+  - Guarantee linear-time regex evaluation (no catastrophic backtracking) with a corpus of false-positive fixtures (git SHAs, UUIDs, SHA-256 digests).
+- **Heading-aware chunking for long-memory embeddings:**
+  - Split long memories (e.g. >2,400 chars) into Markdown heading/paragraph-aware chunks (~700–2,000 chars) preserving ancestor heading context on each chunk, while keeping search results collapsed to one hit per memory (scored by its best-matching chunk) across both SQLite `memory_vec` and PostgreSQL `pgvector`.
+- **Composite ranking (freshness, scope confidence & usefulness) + accent/code-aware lexical search:**
+  - Combine relevance with scope-aware freshness decay (e.g., evergreen `decision` / `identity` vs. gentle half-life on transient `note` / `journal`), optional pinning, and lightweight usefulness signals without bloating the MCP tool surface.
+  - Normalize accents (`unaccent` / Unicode folding) while preserving technical identifiers (`v0.6.3`, issue IDs, `18/2026`) in full-text queries across both backends.
+- **Bounded, reversible consolidation pass ("Sleep" / memory hygiene):**
+  - Provide a bounded consolidation workflow (CLI + optional MCP flow) that surfaces fragmented near-duplicates, stale memories, and potential contradictions, merges/refines them via immutable `memory_supersede` chains grouped under a single consolidation batch ID for one-shot rollback, and leaves ambiguous decisions on a short human review list.
+
+---
+
+### `v0.8.0` — Conflict Surfacing, Topic Keys, Obsidian Export & Operator UX *(Planned)*
+
+**Goal:** Improve write-time conflict awareness, make evolving topics effortless to update, expose the vault as a navigable Obsidian knowledge graph, and reduce client onboarding and diagnostic friction. *(Draft scope — to be refined item by item before implementation.)*
+
+- **Semantic conflict surfacing on write (`memory_append` / `memory_supersede`):**
+  - Leverage local/pgvector embeddings and hybrid search on write to return related or potentially conflicting `candidates[]` alongside a structured verdict vocabulary (`related`, `compatible`, `scoped`, `conflicts_with`, `supersedes`, `not_conflict`).
+  - Include a clear escalation rule: resolve silently only on high-confidence non-conflicting relations, and ask the user when confidence is low or when `conflicts_with` / `supersedes` touches `decision` or `architecture` memories.
+- **Two-step Preview + Fingerprint consolidation contract:**
+  - Require a `confirm=false` preview returning source entries, the proposed surviving memory, and a deterministic state `fingerprint`.
+  - Require `confirm=true` with that exact `fingerprint`, aborting safely with a fresh preview if any source memory changed in the meantime (integrating directly with the `v0.7.0` consolidation pass).
+- **Stable `topic_key` upsert workflow:**
+  - Support an optional canonical `topic_key` (e.g. `architecture/auth-model`) on `memory_append` so evolving topics automatically chain immutable `memory_supersede` revisions without requiring a prior lookup for `target_uid`.
+- **One-way Obsidian graph exporter (`agent-vault export-obsidian`):**
+  - Export a non-destructive one-way mirror under `{vault}/<namespace>/` emitting Markdown notes with YAML frontmatter, wikilinks, automatic `_topics/` hub notes (only for topics with >=2 memories to avoid orphan clutter), linked `assets` references, and optional `.obsidian/graph.json` presets.
+- **Operator UX (`doctor`, `setup`, IDE hooks & pinning):**
+  - Add read-only diagnostics with explicit `--plan` / `--dry-run` / `--apply` repair modes (`agent-vault remote doctor`).
+  - Add automated client onboarding (`agent-vault remote setup <client>`) and lightweight native IDE hooks (e.g. `SessionStart` protocol injection without dumping memories into context).
+  - Add explicit `memory_pin` / `memory_unpin` support and concise compaction-recovery guidance paired with `memory_digest`.
+
+---
+
+### `v0.9.0` — Groups, Directory Governance & Generic OIDC / Active Directory (Entra ID) *(Planned)*
 
 **Goal:** Govern discoverability and sharing strictly within shared groups/projects, ready for enterprise identity directories.
 

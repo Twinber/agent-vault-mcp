@@ -6,7 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.4] - 2027-01-02
+
 ### Added
+- **Antigravity all-in-one plugin (`addons/antigravity/agent-vault/` → `v0.4.0`):**
+  - Exposed all 25 agent MCP tools (memory, human-confirmation-gated taxonomy, grants, and assets including local-file multipart `asset_upload(file_path=...)` and SHA-256 verified `asset_download`) directly through the active in-app profile alongside `agent_vault_open` (26 model-visible tools + 20 app-only UI tools), clearing caches on writes.
+  - Added `VaultMCPClient.upload_file()` (stdlib-only multipart `POST /assets/upload` with HTTP 401 auto-refresh retry).
+  - Added visual **Taxonomy Manager** modal (`ui/src/taxonomyView.js`) to create, edit, merge, and delete per-user scopes and tags across memories and assets, with graceful fallback on older servers.
+  - Removed legacy `is_private` / `exclude_private` / `hidePrivate` flags from the addon server and UI in favor of `visibility` (`private` | `shared` | `public`).
+  - Bundled the official `skills/agent-vault/SKILL.md` inside the plugin and deterministic `.zip` packager (`addons/antigravity/package_addon.py`), and updated CI/release smoke tests and docs (also replacing a stray personal domain example in `.github/workflows/release-addon.yml`).
+- **Per-user strictly enforced scopes and tags (`taxonomy.py`, `memory_store.py`, `pg_memory_store.py`, `mcp_tools.py`, `cli.py`, `remote_cli.py`):**
+  - Replaced global scope/tag policies with per-owner `user_scope` (`name`, `description`, lazily seeded with `journal`, `technical`, `project`, `personal`) and `user_tag` (`tag`, `description`) tables across SQLite and PostgreSQL.
+  - Added MCP tools `vault_scopes`, `vault_scope_manage`, and `vault_tag_manage` (24 tools total) requiring explicit human confirmation before mutating scopes or tags; unknown tags return close-match suggestions and the owner's allowed tags.
+  - Added CLI management commands `agent-vault scopes list|create|update|merge|delete`, `agent-vault tags list|create|update|merge|delete`, `agent-vault normalize-ts`, `agent-vault purge-asset-origins`, and `agent-vault remote scopes`.
+- **UTC ISO-8601 timestamp normalization (`taxonomy.py`, `memory_store.py`, `pg_memory_store.py`, `asset_store.py`, `pg_asset_store.py`):** Normalized `ts` to `YYYY-MM-DDTHH:MM:SSZ` on write across memories and assets, with `normalize_timestamps()` for existing rows.
 - **Antigravity addon zero-env multi-profile switcher (`addons/antigravity/agent-vault/` → `v0.3.0`):**
   - Removed legacy `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` plugin variables and `AGENT_VAULT_ENV_FILE` loading from `mcp_config.json` and `vault_client.py`; all connections are now managed directly in-app via `${PLUGIN_DATA}/profiles.json` (`0o600` atomic writes via `mcp_server/profiles.py`).
   - Added header profile dropdown, onboarding welcome screen, and **Vault Connections** modal (`ui/src/profilesView.js`) supporting **Browser Sign-In (RFC 8628 Device Flow with RFC 7591 DCR `redirect_uris` & `_REFRESH_LOCK`-serialized `refresh_token` rotation on HTTP 401)**, **one-time pairing codes** (`POST /auth/pair`), and **Bearer API tokens** (verified before save), plus in-place reconnect by `(label, url)`, inline rename/remove actions, copy fallback with selectable approval URL input, and persistent **Session expired / Reconnect vault** notice on `401`.
@@ -18,7 +31,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added stdlib-only deterministic packager emitting `agent-vault-antigravity-v<version>.zip` (runtime-only, prefixed `agent-vault/`) plus `.sha256` checksum sidecar.
   - Added CI archive verification + extracted-zip stdio JSON-RPC smoke test, attached the addon `.zip` + `.sha256` to `v*` server GitHub Releases, and added an independent `Release Addon` workflow (`addon-v*` tags) that publishes standalone addon releases without triggering `deploy.yml`.
 
+### Changed
+- **Single privacy model (`visibility`):** Standardized on `visibility` (`private` | `shared` | `public`) across memories and assets; `asset_signed_url(public_only=True)` now checks `visibility == "public"` exclusively.
+- **Explicit memory-asset linking:** `asset_register` and `asset_upload` no longer auto-create synthetic `scope="asset"` origin memories; pass `memory_uid` or use `memory_link_asset` to link assets to real memories. `memory_append` now requires an explicit `scope`.
+- **Owner-scoped asset tag mutations (`asset_store.py`, `pg_asset_store.py`):** Scoped `tag_counts`, `rename_tag`, and new `delete_tag` by optional `owner_id`.
+
+### Removed
+- Removed legacy global taxonomy/privacy configuration (`AGENT_VAULT_ALLOWED_SCOPES`, `AGENT_VAULT_SCOPE_POLICY`, `AGENT_VAULT_TAG_POLICY`, `AGENT_VAULT_PRIVATE_MEMORY_SCOPES`, `AGENT_VAULT_PRIVATE_COLLECTIONS`) from `config.py`, `.env.example`, `README.md`, `docker-compose.yml`, and Kubernetes manifests.
+- Removed `is_private`, `exclude_private`, signed-token `colpub` scope, global `tag_vocab` creation, synthetic `_create_origin_memory` helpers, and legacy CLI subcommands (`backfill-asset-origins`, `tags audit`, `tags alias`).
+
 ### Fixed
+- **`vault_tags` omitted asset-only tags (`mcp_tools.py`, `memory_store.py`, `pg_memory_store.py`):** Merged `assets.tag_counts(owner_id=owner_id)` into `vault_tags` so responses accurately report both `memory_count` and `asset_count`.
+- **`README.md` grant tool signatures:** Aligned documented parameters for `resource_grant`, `resource_revoke`, and `resource_grants` with `mcp_tools.py` (`resource_uid`, `principal_slug`).
 - **Antigravity addon Windows compatibility (`addons/antigravity/agent-vault/` → `v0.2.4`):**
   - Reconfigured stdio streams to UTF-8 and switched JSON-RPC serialization in `mcp_server/server.py` to `ensure_ascii=True` so Windows `cp1252` consoles do not raise `UnicodeEncodeError` when sending `ui://agent-vault/app.html` (e.g., `\u2194`).
   - Guarded `os.fchmod()` behind `chmod_private_fd()` in `mcp_server/cache.py` and reused it in `mcp_server/vault_client.py` so cache writes and signed downloads do not fail with `AttributeError` on Windows.

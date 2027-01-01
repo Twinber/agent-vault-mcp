@@ -41,7 +41,7 @@ from .multiuser import (
     normalize_visibility,
 )
 from .oauth import derive_subkey
-from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
+from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags, normalize_ts_utc
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,6 @@ class PostgresAssetStore:
         self,
         database_url: str,
         assets_root: Path,
-        private_collections: set[str],
         signing_secret: str,
         signed_url_ttl: int = 300,
         embedder: EmbeddingProvider | None = None,
@@ -142,7 +141,6 @@ class PostgresAssetStore:
         self.pool = pool
         self.assets_root = Path(assets_root).resolve()
         self.assets_root.mkdir(parents=True, exist_ok=True)
-        self.private_collections = {c.lower() for c in private_collections}
         self._signing_key = derive_subkey(signing_secret, "signed-url")
         self.max_signed_url_ttl = max(30, min(int(max_signed_url_ttl), DEFAULT_MAX_SIGNED_URL_TTL))
         self.signed_url_ttl = max(30, min(int(signed_url_ttl), self.max_signed_url_ttl))
@@ -444,8 +442,8 @@ class PostgresAssetStore:
             clean_desc = description.strip()
 
             now_utc = datetime.now(UTC)
-            entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
-            created_at = now_utc.isoformat(timespec="seconds")
+            entry_ts = normalize_ts_utc(ts)
+            created_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
             base_seed = f"{clean_owner}\n{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
 
             with self._connect() as con:
@@ -639,7 +637,6 @@ class PostgresAssetStore:
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
                 "tags": tag_map.get(int(r["id"]), []),
-                "is_private": r["collection"].lower() in self.private_collections,
             }
             for r in rows
         ]
@@ -717,7 +714,6 @@ class PostgresAssetStore:
                     "title": r["title"],
                     "description": r["description"],
                     "ts": r["ts"],
-                    "is_private": r["collection"].lower() in self.private_collections,
                 }
                 for r in raw_lex
             ]
@@ -749,7 +745,6 @@ class PostgresAssetStore:
                             "title": r["title"],
                             "description": r["description"],
                             "ts": r["ts"],
-                            "is_private": r["collection"].lower() in self.private_collections,
                             "vector_similarity": round(float(r["similarity"]), 4),
                         }
                         for r in raw_vec
@@ -798,14 +793,12 @@ class PostgresAssetStore:
                 (entry["id"],),
             ).fetchall()
 
-        is_private = entry["collection"].lower() in self.private_collections
         return {
             "uid": entry["uid"],
             "collection": entry["collection"],
             "kind": entry["kind"],
             "owner_id": entry["owner_id"],
             "visibility": entry["visibility"],
-            "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
             "ts": entry["ts"],
@@ -858,7 +851,6 @@ class PostgresAssetStore:
                 "visibility": r["visibility"],
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
-                "is_private": r["collection"].lower() in self.private_collections,
                 "primary_media_id": r["primary_media_id"],
                 "primary_mime_type": r["primary_mime_type"],
                 "primary_rel_path": r["primary_rel_path"],
@@ -994,57 +986,96 @@ class PostgresAssetStore:
     def tag_counts(
         self,
         *,
+        owner_id: str | None = None,
         principal_id: str | None = None,
         is_admin: bool = False,
     ) -> dict[str, int]:
-        """Return tag usage counts across visible asset_tag rows."""
-        vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
+        """Return tag usage counts across asset_tag rows (scoped by owner_id or visibility)."""
+        eff_owner = (owner_id or "").strip()
         with self._connect() as con:
-            if vis_sql:
+            if eff_owner:
                 rows = con.execute(
-                    f"""
+                    """
                     SELECT t.tag, COUNT(*) AS cnt
                     FROM asset_tag t
                     JOIN asset_entry e ON e.id = t.entry_id
-                    WHERE 1=1{vis_sql}
+                    WHERE e.owner_id = %s
                     GROUP BY t.tag
                     ORDER BY cnt DESC, t.tag ASC
                     """,
-                    vis_params,
+                    (eff_owner,),
                 ).fetchall()
             else:
-                rows = con.execute(
-                    "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
-                ).fetchall()
+                vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="e")
+                if vis_sql:
+                    rows = con.execute(
+                        f"""
+                        SELECT t.tag, COUNT(*) AS cnt
+                        FROM asset_tag t
+                        JOIN asset_entry e ON e.id = t.entry_id
+                        WHERE 1=1{vis_sql}
+                        GROUP BY t.tag
+                        ORDER BY cnt DESC, t.tag ASC
+                        """,
+                        vis_params,
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
+                    ).fetchall()
         return {r["tag"]: int(r["cnt"]) for r in rows}
 
-    def rename_tag(self, old_tag: str, new_tag: str) -> int:
-        """Rewrite asset_tag rows from normalized old_tag to normalized new_tag using set-based SQL."""
+    def rename_tag(self, old_tag: str, new_tag: str, *, owner_id: str | None = None) -> int:
+        """Rewrite asset_tag rows from normalized old_tag to normalized new_tag (optionally scoped by owner_id)."""
         old = normalize_tag(old_tag)
         new = normalize_tag(new_tag)
         if not old or not new:
             raise ValueError("old_tag and new_tag must not be empty")
         if old == new:
             return 0
+        eff_owner = (owner_id or "").strip()
 
         with self._connect() as con:
-            affected_rows = con.execute(
-                """
-                WITH affected AS (
-                    SELECT DISTINCT entry_id FROM asset_tag WHERE tag = %s
-                ),
-                ins AS (
-                    INSERT INTO asset_tag (entry_id, tag)
-                    SELECT entry_id, %s FROM affected
-                    ON CONFLICT DO NOTHING
-                ),
-                del AS (
-                    DELETE FROM asset_tag WHERE tag = %s
-                )
-                SELECT entry_id FROM affected
-                """,
-                (old, new, old),
-            ).fetchall()
+            if eff_owner:
+                affected_rows = con.execute(
+                    """
+                    WITH affected AS (
+                        SELECT DISTINCT t.entry_id
+                        FROM asset_tag t
+                        JOIN asset_entry e ON e.id = t.entry_id
+                        WHERE t.tag = %s AND e.owner_id = %s
+                    ),
+                    ins AS (
+                        INSERT INTO asset_tag (entry_id, tag)
+                        SELECT entry_id, %s FROM affected
+                        ON CONFLICT DO NOTHING
+                    ),
+                    del AS (
+                        DELETE FROM asset_tag
+                        WHERE tag = %s AND entry_id IN (SELECT entry_id FROM affected)
+                    )
+                    SELECT entry_id FROM affected
+                    """,
+                    (old, eff_owner, new, old),
+                ).fetchall()
+            else:
+                affected_rows = con.execute(
+                    """
+                    WITH affected AS (
+                        SELECT DISTINCT entry_id FROM asset_tag WHERE tag = %s
+                    ),
+                    ins AS (
+                        INSERT INTO asset_tag (entry_id, tag)
+                        SELECT entry_id, %s FROM affected
+                        ON CONFLICT DO NOTHING
+                    ),
+                    del AS (
+                        DELETE FROM asset_tag WHERE tag = %s
+                    )
+                    SELECT entry_id FROM affected
+                    """,
+                    (old, new, old),
+                ).fetchall()
             affected_ids = [int(r["entry_id"]) for r in affected_rows]
             if affected_ids:
                 con.execute(
@@ -1063,6 +1094,63 @@ class PostgresAssetStore:
                 )
             con.commit()
         return len(affected_ids)
+
+    def delete_tag(self, tag: str, *, owner_id: str | None = None) -> int:
+        """Remove a tag from asset_tag rows (optionally scoped by owner_id) and refresh tags_text."""
+        clean_tag = normalize_tag(tag)
+        if not clean_tag:
+            raise ValueError("tag must not be empty")
+        eff_owner = (owner_id or "").strip()
+        with self._connect() as con:
+            if eff_owner:
+                affected_rows = con.execute(
+                    """
+                    DELETE FROM asset_tag
+                    WHERE tag = %s AND entry_id IN (SELECT id FROM asset_entry WHERE owner_id = %s)
+                    RETURNING entry_id
+                    """,
+                    (clean_tag, eff_owner),
+                ).fetchall()
+            else:
+                affected_rows = con.execute(
+                    "DELETE FROM asset_tag WHERE tag = %s RETURNING entry_id",
+                    (clean_tag,),
+                ).fetchall()
+            affected_ids = list({int(r["entry_id"]) for r in affected_rows})
+            if affected_ids:
+                con.execute(
+                    """
+                    UPDATE asset_entry e
+                    SET tags_text = coalesce((
+                            SELECT string_agg(t.tag, ' ' ORDER BY t.tag ASC)
+                            FROM asset_tag t
+                            WHERE t.entry_id = e.id
+                        ), ''),
+                        embedding = NULL,
+                        embedding_model = NULL
+                    WHERE e.id = ANY(%s)
+                    """,
+                    (affected_ids,),
+                )
+            con.commit()
+        return len(affected_ids)
+
+    def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]:
+        """Normalize legacy asset_entry.ts values to UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)."""
+        with self._connect() as con:
+            rows = con.execute("SELECT id, ts FROM asset_entry").fetchall()
+            updates: list[tuple[str, int]] = []
+            for r in rows:
+                raw = str(r["ts"])
+                norm = normalize_ts_utc(raw)
+                if norm != raw:
+                    updates.append((norm, int(r["id"])))
+            if dry_run or not updates:
+                return {"scanned": len(rows), "updated": 0, "pending": len(updates)}
+            with con.cursor() as cur:
+                cur.executemany("UPDATE asset_entry SET ts = %s WHERE id = %s", updates)
+            con.commit()
+            return {"scanned": len(rows), "updated": len(updates), "pending": 0}
 
     def create_signed_token(
         self,
@@ -1090,10 +1178,10 @@ class PostgresAssetStore:
         if row is None:
             raise ValueError(f"Media id {media_id} not found")
 
-        is_private = row["collection"].lower() in self.private_collections
-        if public_only and is_private:
+        visibility = str(row["visibility"])
+        if public_only and visibility != "public":
             raise PermissionError(
-                f"Collection '{row['collection']}' is private and blocked for public export"
+                f"Asset visibility is '{visibility}' (must be 'public') and is blocked for public export"
             )
 
         self.resolve_safe_path(row["rel_path"])
@@ -1105,9 +1193,7 @@ class PostgresAssetStore:
         )
         expires_at = int(time.time()) + effective_ttl
         scope = _compute_token_scope(
-            is_private=is_private,
-            visibility=str(row["visibility"]),
-            public_only=public_only,
+            visibility=visibility,
             principal_id=principal_id,
             is_admin=is_admin,
         )
@@ -1118,7 +1204,7 @@ class PostgresAssetStore:
             "media_id": row["id"],
             "entry_uid": row["uid"],
             "collection": row["collection"],
-            "is_private": is_private,
+            "visibility": visibility,
             "mime_type": row["mime_type"],
             "sha256": row["sha256"],
             "expires_at": expires_at,
@@ -1150,8 +1236,6 @@ class PostgresAssetStore:
             scope=scope,
             owner_id=str(row["owner_id"]),
             visibility=str(row["visibility"]),
-            collection=str(row["collection"]),
-            private_collections=self.private_collections,
             grants=grants,
         )
 

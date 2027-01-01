@@ -28,7 +28,7 @@ from .multiuser import (
     normalize_visibility,
 )
 from .oauth import derive_subkey
-from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags
+from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags, normalize_ts_utc
 
 logger = logging.getLogger(__name__)
 
@@ -323,16 +323,12 @@ def _parse_signed_token(signing_key: bytes, token: str) -> tuple[int, int, str |
 
 def _compute_token_scope(
     *,
-    is_private: bool,
     visibility: str,
-    public_only: bool,
     principal_id: str | None,
     is_admin: bool,
 ) -> str | None:
-    if visibility == "public" and not is_private:
+    if visibility == "public":
         return "pub"
-    if public_only:
-        return "colpub"
     if principal_id and not is_admin:
         return f"p:{principal_id}"
     return None
@@ -343,17 +339,10 @@ def _check_token_scope_access(
     scope: str | None,
     owner_id: str,
     visibility: str,
-    collection: str,
-    private_collections: set[str],
     grants: dict[str, str],
 ) -> None:
-    is_private = collection.lower() in private_collections
     if scope == "pub":
-        if is_private or visibility != "public":
-            raise ValueError("Signed URL access has been revoked")
-        return
-    if scope == "colpub":
-        if is_private:
+        if visibility != "public":
             raise ValueError("Signed URL access has been revoked")
         return
     if scope is not None and scope.startswith("p:"):
@@ -366,13 +355,12 @@ def _check_token_scope_access(
 
 
 class AssetStore:
-    """Multimedia asset catalog with collection privacy boundaries and signed URLs."""
+    """Multimedia asset catalog with visibility-based access control and signed URLs."""
 
     def __init__(
         self,
         db_path: Path,
         assets_root: Path,
-        private_collections: set[str],
         signing_secret: str,
         signed_url_ttl: int = 300,
         max_signed_url_ttl: int = DEFAULT_MAX_SIGNED_URL_TTL,
@@ -380,7 +368,6 @@ class AssetStore:
         self.db_path = Path(db_path)
         self.assets_root = Path(assets_root).resolve()
         self.assets_root.mkdir(parents=True, exist_ok=True)
-        self.private_collections = {c.lower() for c in private_collections}
         self._signing_key = derive_subkey(signing_secret, "signed-url")
         self.max_signed_url_ttl = max(30, min(int(max_signed_url_ttl), DEFAULT_MAX_SIGNED_URL_TTL))
         self.signed_url_ttl = max(30, min(int(signed_url_ttl), self.max_signed_url_ttl))
@@ -681,8 +668,8 @@ class AssetStore:
             clean_tags, _ = normalize_tags(tags, max_tags=32)
 
             now_utc = datetime.now(UTC)
-            entry_ts = ts.strip() if ts and ts.strip() else now_utc.strftime("%Y-%m-%d")
-            created_at = now_utc.isoformat(timespec="seconds")
+            entry_ts = normalize_ts_utc(ts)
+            created_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
             seed = f"{clean_owner}\n{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
             uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
 
@@ -854,7 +841,6 @@ class AssetStore:
                 "ts": r["ts"],
                 "media_count": int(r["media_count"]),
                 "tags": tags_map.get(int(r["id"]), []),
-                "is_private": r["collection"].lower() in self.private_collections,
                 "matched_by": ["lexical"],
             }
             for r in rows
@@ -931,7 +917,6 @@ class AssetStore:
                 "description": r["description"],
                 "ts": r["ts"],
                 "tags": tags_map.get(int(r["id"]), []),
-                "is_private": r["collection"].lower() in self.private_collections,
                 "matched_by": ["lexical"],
             }
             for r in rows
@@ -962,14 +947,12 @@ class AssetStore:
                 (entry["id"],),
             ).fetchall()
 
-        is_private = entry["collection"].lower() in self.private_collections
         return {
             "uid": entry["uid"],
             "collection": entry["collection"],
             "kind": entry["kind"],
             "owner_id": entry["owner_id"],
             "visibility": entry["visibility"],
-            "is_private": is_private,
             "title": entry["title"],
             "description": entry["description"],
             "ts": entry["ts"],
@@ -1020,7 +1003,6 @@ class AssetStore:
                         "visibility": str(r["visibility"]),
                         "ts": str(r["ts"]),
                         "media_count": int(r["media_count"]),
-                        "is_private": str(r["collection"]).lower() in self.private_collections,
                         "primary_media_id": int(r["primary_media_id"])
                         if r["primary_media_id"] is not None
                         else None,
@@ -1165,39 +1147,86 @@ class AssetStore:
     def tag_counts(
         self,
         *,
+        owner_id: str | None = None,
         principal_id: str | None = None,
         is_admin: bool = False,
     ) -> dict[str, int]:
-        """Return tag usage counts across visible asset_tag rows."""
-        vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
+        """Return tag usage counts across asset_tag rows (scoped by owner_id or visibility)."""
+        eff_owner = (owner_id or "").strip()
         with self._connect() as con:
-            if vis_sql:
+            if eff_owner:
                 rows = con.execute(
-                    f"""
+                    """
                     SELECT t.tag, COUNT(*) AS cnt
                     FROM asset_tag t
                     JOIN asset_entry e ON e.id = t.entry_id
-                    WHERE 1=1{vis_sql}
+                    WHERE e.owner_id = ?
                     GROUP BY t.tag
                     ORDER BY cnt DESC, t.tag ASC
                     """,
-                    vis_params,
+                    (eff_owner,),
                 ).fetchall()
             else:
-                rows = con.execute(
-                    "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
-                ).fetchall()
+                vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="e")
+                if vis_sql:
+                    rows = con.execute(
+                        f"""
+                        SELECT t.tag, COUNT(*) AS cnt
+                        FROM asset_tag t
+                        JOIN asset_entry e ON e.id = t.entry_id
+                        WHERE 1=1{vis_sql}
+                        GROUP BY t.tag
+                        ORDER BY cnt DESC, t.tag ASC
+                        """,
+                        vis_params,
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT tag, COUNT(*) AS cnt FROM asset_tag GROUP BY tag ORDER BY cnt DESC, tag ASC"
+                    ).fetchall()
         return {str(r["tag"]): int(r["cnt"]) for r in rows}
 
-    def rename_tag(self, old_tag: str, new_tag: str) -> int:
-        """Rewrite asset_tag rows from old_tag to new_tag avoiding PK conflicts."""
+    def rename_tag(self, old_tag: str, new_tag: str, *, owner_id: str | None = None) -> int:
+        """Rewrite asset_tag rows from old_tag to new_tag avoiding PK conflicts (optionally scoped by owner_id)."""
         old = normalize_tag(old_tag)
         new = normalize_tag(new_tag)
         if not old or not new:
             raise ValueError("old_tag and new_tag must not be empty")
         if old == new:
             return 0
+        eff_owner = (owner_id or "").strip()
         with self._connect() as con:
+            if eff_owner:
+                affected = int(
+                    con.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM asset_tag t
+                        JOIN asset_entry e ON e.id = t.entry_id
+                        WHERE t.tag = ? AND e.owner_id = ?
+                        """,
+                        (old, eff_owner),
+                    ).fetchone()[0]
+                )
+                if affected > 0:
+                    con.execute(
+                        """
+                        INSERT OR IGNORE INTO asset_tag (entry_id, tag)
+                        SELECT t.entry_id, ?
+                        FROM asset_tag t
+                        JOIN asset_entry e ON e.id = t.entry_id
+                        WHERE t.tag = ? AND e.owner_id = ?
+                        """,
+                        (new, old, eff_owner),
+                    )
+                    con.execute(
+                        """
+                        DELETE FROM asset_tag
+                        WHERE tag = ? AND entry_id IN (SELECT id FROM asset_entry WHERE owner_id = ?)
+                        """,
+                        (old, eff_owner),
+                    )
+                return affected
             affected = int(
                 con.execute("SELECT COUNT(*) FROM asset_tag WHERE tag = ?", (old,)).fetchone()[0]
             )
@@ -1207,6 +1236,40 @@ class AssetStore:
             )
             con.execute("DELETE FROM asset_tag WHERE tag = ?", (old,))
         return affected
+
+    def delete_tag(self, tag: str, *, owner_id: str | None = None) -> int:
+        """Remove a tag from asset_tag rows (optionally scoped by owner_id)."""
+        clean_tag = normalize_tag(tag)
+        if not clean_tag:
+            raise ValueError("tag must not be empty")
+        eff_owner = (owner_id or "").strip()
+        with self._connect() as con:
+            if eff_owner:
+                cur = con.execute(
+                    """
+                    DELETE FROM asset_tag
+                    WHERE tag = ? AND entry_id IN (SELECT id FROM asset_entry WHERE owner_id = ?)
+                    """,
+                    (clean_tag, eff_owner),
+                )
+                return int(cur.rowcount)
+            cur = con.execute("DELETE FROM asset_tag WHERE tag = ?", (clean_tag,))
+            return int(cur.rowcount)
+
+    def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]:
+        """Normalize legacy asset_entry.ts values to UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)."""
+        with self._connect() as con:
+            rows = con.execute("SELECT id, ts FROM asset_entry").fetchall()
+            updates: list[tuple[str, int]] = []
+            for r in rows:
+                raw = str(r["ts"])
+                norm = normalize_ts_utc(raw)
+                if norm != raw:
+                    updates.append((norm, int(r["id"])))
+            if dry_run or not updates:
+                return {"scanned": len(rows), "updated": 0, "pending": len(updates)}
+            con.executemany("UPDATE asset_entry SET ts = ? WHERE id = ?", updates)
+            return {"scanned": len(rows), "updated": len(updates), "pending": 0}
 
     def create_signed_token(
         self,
@@ -1234,10 +1297,10 @@ class AssetStore:
         if row is None:
             raise ValueError(f"Media id {media_id} not found")
 
-        is_private = row["collection"].lower() in self.private_collections
-        if public_only and is_private:
+        visibility = str(row["visibility"])
+        if public_only and visibility != "public":
             raise PermissionError(
-                f"Collection '{row['collection']}' is private and blocked for public export"
+                f"Asset visibility is '{visibility}' (must be 'public') and is blocked for public export"
             )
 
         self.resolve_safe_path(row["rel_path"])
@@ -1249,9 +1312,7 @@ class AssetStore:
         )
         expires_at = int(time.time()) + effective_ttl
         scope = _compute_token_scope(
-            is_private=is_private,
-            visibility=str(row["visibility"]),
-            public_only=public_only,
+            visibility=visibility,
             principal_id=principal_id,
             is_admin=is_admin,
         )
@@ -1262,7 +1323,7 @@ class AssetStore:
             "media_id": row["id"],
             "entry_uid": row["uid"],
             "collection": row["collection"],
-            "is_private": is_private,
+            "visibility": visibility,
             "mime_type": row["mime_type"],
             "sha256": row["sha256"],
             "expires_at": expires_at,
@@ -1294,8 +1355,6 @@ class AssetStore:
             scope=scope,
             owner_id=str(row["owner_id"]),
             visibility=str(row["visibility"]),
-            collection=str(row["collection"]),
-            private_collections=self.private_collections,
             grants=grants,
         )
 

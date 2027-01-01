@@ -593,7 +593,6 @@ def _cmd_memory_index(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "limit": args.limit,
         "offset": args.offset,
-        "exclude_private": bool(args.exclude_private),
         "include_superseded": bool(args.include_superseded),
     }
     if args.scope:
@@ -607,7 +606,7 @@ def _cmd_memory_digest(args: argparse.Namespace) -> int:
     return _run_tool(
         args,
         "memory_digest",
-        {"budget": args.budget, "exclude_private": bool(args.exclude_private)},
+        {"budget": args.budget},
     )
 
 
@@ -616,7 +615,6 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
         "query": args.query,
         "limit": args.limit,
         "mode": args.mode,
-        "exclude_private": bool(args.exclude_private),
         "include_superseded": bool(args.include_superseded),
     }
     if args.scope:
@@ -729,11 +727,12 @@ def _cmd_asset_upload(args: argparse.Namespace) -> int:
     return _run_tool(args, "asset_upload", payload)
 
 
+def _cmd_scopes(args: argparse.Namespace) -> int:
+    return _run_tool(args, "vault_scopes", {})
+
+
 def _cmd_tags(args: argparse.Namespace) -> int:
-    payload: dict[str, Any] = {"limit": args.limit}
-    if args.status:
-        payload["status"] = args.status
-    return _run_tool(args, "vault_tags", payload)
+    return _run_tool(args, "vault_tags", {"limit": args.limit})
 
 
 def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argparse.ArgumentParser:
@@ -807,9 +806,12 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_pair.add_argument("--label", default=None, help="Optional override for device token label")
     p_pair.set_defaults(func=_cmd_pair)
 
+    # scopes
+    p_scopes = remote_sub.add_parser("scopes", help="List configured scopes for the active user", parents=[conn_opts])
+    p_scopes.set_defaults(func=_cmd_scopes)
+
     # tags
-    p_tags = remote_sub.add_parser("tags", help="List governed vocabulary tags", parents=[conn_opts])
-    p_tags.add_argument("--status", default=None, help="Filter by status (canonical, alias, proposed)")
+    p_tags = remote_sub.add_parser("tags", help="List allowed tags with memory and asset counts", parents=[conn_opts])
     p_tags.add_argument("--limit", type=int, default=50, help="Maximum tags to return")
     p_tags.set_defaults(func=_cmd_tags)
 
@@ -822,13 +824,11 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_m_idx.add_argument("--offset", type=int, default=0)
     p_m_idx.add_argument("--scope", default=None)
     p_m_idx.add_argument("--tag", default=None)
-    p_m_idx.add_argument("--exclude-private", action="store_true")
     p_m_idx.add_argument("--include-superseded", action="store_true")
     p_m_idx.set_defaults(func=_cmd_memory_index)
 
     p_m_dig = mem_sub.add_parser("digest", help="Fetch startup memory digest", parents=[conn_opts])
     p_m_dig.add_argument("--budget", type=int, default=400)
-    p_m_dig.add_argument("--exclude-private", action="store_true")
     p_m_dig.set_defaults(func=_cmd_memory_digest)
 
     p_m_search = mem_sub.add_parser("search", help="Search episodic memories", parents=[conn_opts])
@@ -837,7 +837,6 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_m_search.add_argument("--mode", default="relevant")
     p_m_search.add_argument("--scope", default=None)
     p_m_search.add_argument("--tag", default=None)
-    p_m_search.add_argument("--exclude-private", action="store_true")
     p_m_search.add_argument("--include-superseded", action="store_true")
     p_m_search.set_defaults(func=_cmd_memory_search)
 
@@ -848,7 +847,7 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_m_app = mem_sub.add_parser("append", help="Append a new memory", parents=[conn_opts])
     p_m_app.add_argument("--title", required=True)
     p_m_app.add_argument("--body", required=True)
-    p_m_app.add_argument("--scope", default="note")
+    p_m_app.add_argument("--scope", default="journal")
     p_m_app.add_argument("--ts", default=None)
     p_m_app.add_argument("--tags", default=None, help="Comma-separated tags")
     p_m_app.add_argument("--idempotency-key", default=None)

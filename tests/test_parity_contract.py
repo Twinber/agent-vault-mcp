@@ -44,7 +44,6 @@ def parity_backend(
         ast = AssetStore(
             db_path=db_dir / "assets.db",
             assets_root=tmp_path / "assets",
-            private_collections={"private"},
             signing_secret="parity-secret",
         )
         auth = AuthStore(db_dir / "auth.db")
@@ -61,7 +60,6 @@ def parity_backend(
     ast = PostgresAssetStore(
         database_url=schema_url,
         assets_root=tmp_path / "assets",
-        private_collections={"private"},
         signing_secret="parity-secret",
         embedding_dim=4,
     )
@@ -102,36 +100,45 @@ def test_store_protocols_and_health_ping(
     assert auth.integrity_check() is True
 
 
-def test_parity_audit_tags_transitive_alias_and_index_scope(
+def test_parity_scopes_tags_and_index_scope(
     parity_backend: tuple[str, Any, Any, Any],
 ) -> None:
-    _kind, mem, _ast, _auth = parity_backend
+    _kind, mem, ast, _auth = parity_backend
 
-    mem.append("A", "Body A", scope="project", tags=["alpha-tag", "alph-tag", "only-project"])
-    mem.append("B", "Body B", scope="note", tags=["alpha-tag", "only-note"])
+    mem.create_tag("default", "alpha-tag", "Primary alpha tag")
+    mem.create_tag("default", "only-project", "Project tag")
+    mem.create_tag("default", "only-journal", "Journal tag")
+    mem.create_tag("default", "asset-only", "Asset tag")
 
-    # audit_tags parity: singletons is sorted list[str], similarity rounded to 4 decimals
-    audit = mem.audit_tags(extra_tag_counts={"asset-only": 1, "alpha-tag": 2})
-    assert isinstance(audit["singletons"], list)
-    assert audit["singletons"] == sorted(audit["singletons"])
-    assert "asset-only" in audit["singletons"]
-    assert "only-note" in audit["singletons"]
-    assert "only-project" in audit["singletons"]
-    pair = next(p for p in audit["similar_pairs"] if {p["tag_a"], p["tag_b"]} == {"alpha-tag", "alph-tag"})
-    assert round(pair["similarity"], 4) == pair["similarity"]
+    mem.append("A", "Body A", scope="project", tags=["alpha-tag", "only-project"])
+    mem.append("B", "Body B", scope="journal", tags=["alpha-tag", "only-journal"])
 
-    # Transitive alias flattening parity: old1 -> old2, then old2 -> canon => old1 -> canon
-    mem.alias_tag("old-one", "old-two")
-    mem.alias_tag("old-two", "alpha-tag")
-    assert mem.resolve_tags(["old-one"], persist=False)["tags"] == ["alpha-tag"]
+    up = ast.save_upload("public", "parity-tag.txt", b"hello", "text/plain")
+    ast.register(
+        title="Asset Tag",
+        collection="public",
+        media_items=[{"rel_path": up["rel_path"]}],
+        tags=["alpha-tag", "asset-only"],
+    )
 
-    # index(scope=...) filters top_tags by scope in both SQLite and PG
+    listed = mem.list_tags(owner_id="default", extra_tag_counts=ast.tag_counts(owner_id="default"))
+    by_tag = {item["tag"]: item for item in listed["tags"]}
+    assert by_tag["alpha-tag"]["memory_count"] == 2
+    assert by_tag["alpha-tag"]["asset_count"] == 1
+    assert by_tag["alpha-tag"]["total_count"] == 3
+    assert by_tag["asset-only"]["memory_count"] == 0
+    assert by_tag["asset-only"]["asset_count"] == 1
+
+    with pytest.raises(ValueError, match="Unknown scope"):
+        mem.append("Bad", "Body", scope="unknown-scope")
+    with pytest.raises(ValueError, match="alpha-tag"):
+        mem.append("BadTag", "Body", scope="journal", tags=["alpha-ta"])
+
     idx_proj = mem.index(scope="project")
     top_proj = {item["tag"] for item in idx_proj["top_tags"]}
     assert "only-project" in top_proj
-    assert "only-note" not in top_proj
+    assert "only-journal" not in top_proj
 
-    # include_facets=False omits expensive facet aggregations while preserving total & filtered entries
     idx_no_facets = mem.index(scope="project", include_facets=False)
     assert idx_no_facets["total"] == 2
     assert len(idx_no_facets["entries"]) == 1
@@ -143,16 +150,16 @@ def test_parity_append_idempotency_scope_and_payload(
     parity_backend: tuple[str, Any, Any, Any],
 ) -> None:
     _kind, mem, _ast, _auth = parity_backend
+    mem.create_tag("alice", "t1")
+    mem.create_tag("bob", "t2")
 
-    # Same idempotency_key across different owners must NOT collide
-    a1 = mem.append("Alice", "Alice body", scope="note", tags=["t1"], idempotency_key="shared-key", owner_id="alice")
-    b1 = mem.append("Bob", "Bob body", scope="note", tags=["t2"], idempotency_key="shared-key", owner_id="bob")
+    a1 = mem.append("Alice", "Alice body", scope="journal", tags=["t1"], idempotency_key="shared-key", owner_id="alice")
+    b1 = mem.append("Bob", "Bob body", scope="journal", tags=["t2"], idempotency_key="shared-key", owner_id="bob")
     assert a1["created"] is True
     assert b1["created"] is True
     assert a1["uid"] != b1["uid"]
 
-    # Repeating idempotency_key for SAME owner returns consistent status & tags payload
-    a1_dup = mem.append("Alice", "Different", scope="note", idempotency_key="shared-key", owner_id="alice")
+    a1_dup = mem.append("Alice", "Different", scope="journal", idempotency_key="shared-key", owner_id="alice")
     assert a1_dup["created"] is False
     assert a1_dup["reason"] == "idempotency_key"
     assert a1_dup["uid"] == a1["uid"]
@@ -170,11 +177,12 @@ def test_parity_search_default_mode_matched_by_and_around_keyset(
         r = mem.append(
             f"Event {i}",
             f"Chronicle entry number {i} for keyset window.",
-            scope="note",
+            scope="journal",
             ts=f"2026-01-0{i + 1}",
             owner_id="alice",
         )
         uids.append(r["uid"])
+        assert r["ts"] == f"2026-01-0{i + 1}T00:00:00Z"
 
     # Default search mode aligned to 'relevant' across SQLite and PG
     res = mem.search("Chronicle", mode="lexical", principal_id="alice")
@@ -228,16 +236,14 @@ def test_parity_supersede_blocks_visibility_change_by_non_owner(
     parity_backend: tuple[str, Any, Any, Any],
 ) -> None:
     _kind, mem, _ast, _auth = parity_backend
-    orig = mem.append("Team Doc", "Initial draft", scope="note", owner_id="alice", visibility="shared")
+    orig = mem.append("Team Doc", "Initial draft", scope="journal", owner_id="alice", visibility="shared")
     mem.grant_access("memory", orig["uid"], "bob", permission="write")
 
-    # Bob has write grant, NOT owner/admin -> cannot escalate/flip visibility to public or private
     with pytest.raises(PermissionError):
         mem.supersede(orig["uid"], body="Flipped", visibility="public", principal_id="bob")
     with pytest.raises(PermissionError):
         mem.supersede(orig["uid"], body="Flipped", visibility="private", principal_id="bob")
 
-    # Same visibility or None succeeds
     ok = mem.supersede(orig["uid"], body="Updated draft", visibility=None, principal_id="bob")
     assert ok["visibility"] == "shared"
     assert ok["owner_id"] == "alice"
@@ -247,10 +253,12 @@ def test_parity_tag_visibility_and_like_escape_memory(
     parity_backend: tuple[str, Any, Any, Any],
 ) -> None:
     _kind, mem, ast, _auth = parity_backend
-    mem.append("Alice Secret", "Hidden", scope="note", tags=["secret-alpha"], owner_id="alice", visibility="private")
-    mem.append("Bob Open", "Visible", scope="note", tags=["open-beta"], owner_id="bob", visibility="public")
+    mem.create_tag("alice", "secret-alpha")
+    mem.create_tag("bob", "open-beta")
+    mem.append("Alice Secret", "Hidden", scope="journal", tags=["secret-alpha"], owner_id="alice", visibility="private")
+    mem.append("Bob Open", "Visible", scope="journal", tags=["open-beta"], owner_id="bob", visibility="public")
 
-    bob_tags = {t["tag"] for t in mem.list_tags(principal_id="bob")["tags"]}
+    bob_tags = {t["tag"] for t in mem.list_tags(owner_id="bob")["tags"]}
     assert "open-beta" in bob_tags
     assert "secret-alpha" not in bob_tags
 
@@ -302,8 +310,8 @@ def test_pg_vector_search_filters_by_model_and_repeatable_read_export() -> None:
         store_a = PostgresMemoryStore(schema_url, embedder=emb_a, embedding_dim=4)
         store_b = PostgresMemoryStore(schema_url, embedder=emb_b, embedding_dim=4)
 
-        m_a = store_a.append("Doc A", "Embedded with model A", scope="note", owner_id="alice")
-        m_b = store_b.append("Doc B", "Embedded with model B", scope="note", owner_id="alice")
+        m_a = store_a.append("Doc A", "Embedded with model A", scope="journal", owner_id="alice")
+        m_b = store_b.append("Doc B", "Embedded with model B", scope="journal", owner_id="alice")
 
         res_a = store_a.search("unrelated query", mode="semantic", principal_id="alice")
         assert [r["uid"] for r in res_a["results"]] == [m_a["uid"]]
@@ -314,8 +322,9 @@ def test_pg_vector_search_filters_by_model_and_repeatable_read_export() -> None:
         snap = store_a.export_snapshot()
         assert len(snap) == 2
         meta = store_a.export_metadata()
+        assert "user_scope" in meta
+        assert "user_tag" in meta
         assert "memory_asset" in meta
-        assert "tag_vocab" in meta
         assert "memory_link" in meta
         assert "resource_grant" in meta
 

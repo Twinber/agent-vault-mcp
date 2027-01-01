@@ -10,7 +10,7 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
 
 ---
 
-## Key Features (v0.6.3)
+## Key Features (v0.6.4)
 
 - **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients, desktop IDEs, and CLI agents over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
 - **Multi-User Isolation & OAuth 2.1**:
@@ -25,17 +25,18 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
   - **Non-blocking writes & graceful degradation**: memories are committed before vector generation (`"embedded": false` if the endpoint is down, never losing a write), and hybrid search falls back cleanly to lexical search with a `"degraded"` notice if embeddings fail.
   - **Model-aware `reindex`**: tracks `embedding_model` per vector (`agent-vault reindex [--batch-size N] [--limit N] [--force]`) and filters vector search by active model.
   - **Owner-scoped duplicate detection & kNN graph**: `memory_append` checks nearest active neighbors against `AGENT_VAULT_DEDUP_THRESHOLD` (`0.85` default); `agent-vault weave` and `memory_related` traverse semantic links.
-  - **Private memory scopes**: scopes listed in `AGENT_VAULT_PRIVATE_MEMORY_SCOPES` carry `is_private=true` and are excluded whenever `exclude_private=true` is passed.
+  - **UTC ISO-8601 timestamps**: `ts` is normalized to `YYYY-MM-DDTHH:MM:SSZ` on write across both memories and assets, with `agent-vault normalize-ts` to clean legacy records.
 - **Unified Asset Vault & N:M `memory_asset` Links**:
   - Physically isolates uploads under `assets_root/<owner_id>/<collection>/`.
   - Classifies every file by normalized `kind` (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`) across collections with resilient hybrid search and pagination (`total`, `collections`, `kinds`, up to 100 items per page).
-  - **Origin-memory guarantee**: standalone `asset_register` and `asset_upload` automatically create and link a lightweight `scope="asset"` origin memory (`role="origin"`). Use `memory_link_asset` / `memory_unlink_asset` for additional N:M links; `memory_get` returns linked `assets` and `asset_get` returns linked `memories`.
+  - **Explicit N:M memory links**: standalone `asset_register` and `asset_upload` do **not** create synthetic `scope="asset"` origin memories. Pass `memory_uid` on register/upload or use `memory_link_asset` / `memory_unlink_asset` to connect assets to real memories; `memory_get` returns linked `assets` and `asset_get` returns linked `memories`.
   - **Pure-MCP upload (`asset_upload`)**: accepts UTF-8 `content_text` or `content_base64` (bounded by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`, default `10 MiB`), alongside streaming HTTP `POST /assets/upload` (bounded by `AGENT_VAULT_MAX_UPLOAD_BYTES`, default `50 MiB`, returning HTTP `413` if exceeded).
   - **Safe signed asset delivery**: `GET /assets/signed/{token}` enforces a TTL cap (`<= 3600s`), access revalidation for non-public assets, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and a strict inline allowlist (forcing SVG/SVGZ/HTML/XML/MathML/XSL/PDF/JS and unknown types to `Content-Disposition: attachment` + `application/octet-stream`).
-  - **Hard privacy boundary**: collections listed in `AGENT_VAULT_PRIVATE_COLLECTIONS` are blocked when generating `public_only=True` export links.
-- **Controlled Taxonomy (`scope` & Shared Guided `tags`)**:
-  - Configurable `AGENT_VAULT_ALLOWED_SCOPES` and `AGENT_VAULT_SCOPE_POLICY` (`guided` default, `strict` injects JSON Schema `enum` and rejects unknown scopes).
-  - Shared normalized kebab-case tag vocabulary (`tag_vocab` + `memory_tag` + `asset_tag`) governed by `AGENT_VAULT_TAG_POLICY` (`guided` | `strict`) and `AGENT_VAULT_MAX_TAGS` (default `8`), with alias rewriting, similarity suggestions, and visibility-scoped `vault_tags`.
+  - **Single privacy model (`visibility`)**: `visibility` (`private` | `shared` | `public`) is the sole privacy gate for both memories and assets. Export links generated with `public_only=True` require `visibility == "public"`.
+- **Per-User Controlled Taxonomy (`user_scope` & `user_tag`)**:
+  - Each principal manages its own strictly enforced `user_scope` table (seeded lazily with `journal`, `technical`, `project`, and `personal`, carrying `name` + `description` only). Unknown scopes are rejected on write with the account's allowed scopes and descriptions.
+  - Each principal manages its own strictly enforced normalized kebab-case `user_tag` vocabulary (`tag` + optional `description`, bounded by `AGENT_VAULT_MAX_TAGS`, default `8`) shared across memories and assets. Unknown tags are rejected with close-match suggestions and existing tags; `vault_tags` reports combined `memory_count` and `asset_count`.
+  - Both scopes and tags are manageable via MCP (`vault_scope_manage`, `vault_tag_manage`) **only after explicit human confirmation**, and via CLI (`agent-vault scopes ...`, `agent-vault tags ...`).
 
 ---
 
@@ -76,32 +77,35 @@ uv run agent-vault serve
 
 ---
 
-## MCP Tool Reference (21 Tools)
+## MCP Tool Reference (24 Tools)
 
-### Memory, Graph & Relation Tools
+### Memory, Graph, Taxonomy & Relation Tools
 
 | Tool | Mode | Description |
 |---|---|---|
-| `memory_index(limit=30, offset=0, scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Fast low-token index: total count, scope counts, `top_tags`, and `uid \| ts \| scope \| status \| tags \| title` list without bodies. |
-| `memory_digest(budget=400, exclude_private=False)` | Read | Compact startup pulse: 1 older active entry + up to 3 recent active entries. |
-| `memory_search(query, limit=8, mode="relevant", scope=None, exclude_private=False, include_superseded=False, tag=None)` | Read | Hybrid search (`relevant` uses RRF when an embedder is configured and lexical otherwise; explicit `hybrid`, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
+| `memory_index(limit=30, offset=0, scope=None, include_superseded=False, tag=None)` | Read | Fast low-token index: total count, scope counts, `top_tags`, and `uid \| ts \| scope \| status \| tags \| title` list without bodies. |
+| `memory_digest(budget=400)` | Read | Compact startup pulse: 1 older active entry + up to 3 recent active entries. |
+| `memory_search(query, limit=8, mode="relevant", scope=None, include_superseded=False, tag=None)` | Read | Hybrid search (`relevant` uses RRF when an embedder is configured and lexical otherwise; explicit `hybrid`, `semantic`, `lexical`, or `recent`) with graceful lexical fallback. |
 | `memory_get(uid)` | Read | Retrieve full entry content, version chain (`status`, `supersedes_uid`, `superseded_by_uid`), `tags`, and linked `assets`. |
 | `memory_around(uid, window=2, include_superseded=False)` | Read | Retrieve chronological entries surrounding a target memory via keyset pagination. |
-| `memory_related(uid, limit=5, min_similarity=0.35, exclude_private=False, include_superseded=False)` | Read | Retrieve semantically linked memories from `memory_link` (or live kNN fallback). |
-| `memory_graph(scope=None, limit=120, min_similarity=0.35, max_edges_per_node=5, exclude_private=False, include_superseded=False)` | Read | Return visible memory nodes and deduplicated semantic edges in a single SQL query. |
-| `memory_append(title, body, scope="note", ts=None, idempotency_key=None, on_duplicate="warn", dedup_threshold=None, tags=None, visibility=None)` | Write | Append a memory idempotently (owner-scoped) with scope/tag normalization, dedup check, non-blocking embedding, and auto-weaving. |
+| `memory_related(uid, limit=5, min_similarity=0.35, include_superseded=False)` | Read | Retrieve semantically linked memories from `memory_link` (or live kNN fallback). |
+| `memory_graph(scope=None, limit=300, min_similarity=0.45, max_edges_per_node=4, include_superseded=False)` | Read | Return visible memory nodes and deduplicated semantic edges in a single SQL query. |
+| `memory_append(title, body, scope, ts=None, idempotency_key=None, on_duplicate="warn", dedup_threshold=None, tags=None, visibility="private")` | Write | Append a memory idempotently (owner-scoped) using one of the user's configured scopes and tags, with UTC timestamp normalization, dedup check, non-blocking embedding, and auto-weaving. |
 | `memory_supersede(target_uid, title=None, body=None, scope=None, ts=None, tags=None, attach_asset_uids=None, detach_asset_uids=None, replace_assets=False, visibility=None)` | Write | Create a new `active` version superseding `target_uid` while preserving history, tags, grants, and `memory_asset` links. |
 | `memory_link_asset(memory_uid, asset_uid, role="attachment")` | Write | Link an existing memory and asset (`origin` \| `attachment` \| `reference`). |
 | `memory_unlink_asset(memory_uid, asset_uid)` | Write | Remove a `memory_asset` relation. |
-| `vault_tags(status=None, limit=50)` | Read | List governed shared tags (`canonical`, `alias`, `proposed`) scoped to visible active resources. |
+| `vault_scopes()` | Read | List allowed scopes and descriptions for the authenticated user. |
+| `vault_scope_manage(action, name, description="", target_name=None)` | Write | Manage the authenticated user's scopes (`create` \| `update` \| `merge` \| `delete`). **Requires explicit human confirmation before calling.** |
+| `vault_tags(limit=50)` | Read | List the authenticated user's allowed tags with combined `memory_count` and `asset_count`. |
+| `vault_tag_manage(action, tag, description="", target_tag=None)` | Write | Manage the authenticated user's allowed tags across memories and assets (`create` \| `update` \| `merge` \| `delete`). **Requires explicit human confirmation before calling.** |
 
 ### Multi-User Grant Tools
 
 | Tool | Mode | Description |
 |---|---|---|
-| `resource_grant(resource_type, uid, grantee_principal_id, permission="read")` | Write (Owner/Admin) | Grant `read` or `write` access on a `memory` or `asset` to another principal. |
-| `resource_revoke(resource_type, uid, grantee_principal_id)` | Write (Owner/Admin) | Revoke a principal's grant on a `memory` or `asset`. |
-| `resource_grants(resource_type, uid)` | Read (Owner/Admin) | List active grants for a `memory` or `asset`. |
+| `resource_grant(resource_type, resource_uid, principal_slug, permission="read")` | Write (Owner/Admin) | Grant `read` or `write` access on a `memory` or `asset` to another principal by slug. |
+| `resource_revoke(resource_type, resource_uid, principal_slug)` | Write (Owner/Admin) | Revoke a principal's grant on a `memory` or `asset`. |
+| `resource_grants(resource_type, resource_uid)` | Read (Owner/Admin) | List active grants for a `memory` or `asset`. |
 
 ### Asset Tools & HTTP Endpoints
 
@@ -110,9 +114,9 @@ uv run agent-vault serve
 | `asset_list(collection=None, tag=None, kind=None, limit=20, offset=0)` | Read | Paginated asset list (`limit<=100`) returning filtered `total`, `collections`, `kinds`, and entries. |
 | `asset_search(query, collection=None, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search over assets with optional `collection`, `kind`, and `tag` filters. |
 | `asset_get(uid)` | Read | Full entry metadata, `kind`, `tags`, `media_id` descriptors, and linked `memories`. |
-| `asset_signed_url(media_id, public_only=False, ttl_seconds=None)` | Read | Generate an expiring HMAC-SHA256 download URL (capped at `<= 3600s`). |
-| `asset_register(title, collection, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None, visibility=None)` | Write | Register files inside the caller's `assets/<owner_id>/<collection>/` directory (recomputing `sha256`/`size_bytes` from disk) and link/auto-create an origin memory. |
-| `asset_upload(filename, collection="public", title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None, visibility=None)` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`). |
+| `asset_signed_url(media_id, public_only=False, ttl_seconds=None)` | Read | Generate an expiring HMAC-SHA256 download URL (capped at `<= 3600s`; `public_only=True` requires `visibility == "public"`). |
+| `asset_register(title, collection, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None, visibility="private")` | Write | Register files inside the caller's `assets/<owner_id>/<collection>/` directory (recomputing `sha256`/`size_bytes` from disk, validating strict per-user tags), with optional explicit `memory_uid` link. |
+| `asset_upload(filename, collection="public", title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None, visibility="private")` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`), validating strict per-user tags, with optional explicit `memory_uid` link. |
 | `POST /assets/upload` | Write (HTTP) | Streaming multipart upload (`file`, `collection`) protected by Bearer token and `AGENT_VAULT_MAX_UPLOAD_BYTES` (`413` if exceeded). |
 | `GET /assets/signed/{token}` | Read (HTTP) | Serves file bytes with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and strict inline allowlist. |
 | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | Auth (HTTP) | RFC 9728 Protected Resource Metadata (also under `/mcp`) and RFC 8414 Authorization Server Metadata. |
@@ -134,11 +138,18 @@ uv run agent-vault serve
 uv run agent-vault reindex --batch-size 32
 uv run agent-vault backfill-embeddings
 uv run agent-vault weave --top-k 5 --min-similarity 0.45
-uv run agent-vault backfill-asset-origins --dry-run
-uv run agent-vault backfill-asset-origins
-uv run agent-vault tags audit
-uv run agent-vault tags merge <old-tag> <new-tag>
-uv run agent-vault tags alias <old-tag> <canonical-tag>
+uv run agent-vault scopes list
+uv run agent-vault scopes create <name> --description "..."
+uv run agent-vault scopes update <name> --description "..."
+uv run agent-vault scopes merge <old-scope> <target-scope>
+uv run agent-vault scopes delete <name>
+uv run agent-vault tags list
+uv run agent-vault tags create <tag> --description "..."
+uv run agent-vault tags update <tag> --description "..."
+uv run agent-vault tags merge <old-tag> <target-tag>
+uv run agent-vault tags delete <tag>
+uv run agent-vault normalize-ts --dry-run
+uv run agent-vault purge-asset-origins --dry-run
 uv run agent-vault principal create <slug> --display-name "Alice" --role agent
 uv run agent-vault principal list
 uv run agent-vault principal set-password <slug>
@@ -162,7 +173,7 @@ See [`.env.example`](.env.example) for a ready-to-edit template. Key variables:
 |---|---|
 | Core & Storage | `AGENT_VAULT_DATA_DIR`, `AGENT_VAULT_DATABASE_URL`, `AGENT_VAULT_HOST`, `AGENT_VAULT_PORT`, `AGENT_VAULT_PUBLIC_URL`, `AGENT_VAULT_ALLOWED_HOSTS` |
 | Embeddings | `AGENT_VAULT_EMBEDDING_PROVIDER` (`model2vec` \| `fastembed` \| `openai` \| `none`), `AGENT_VAULT_EMBEDDING_MODEL`, `AGENT_VAULT_EMBEDDING_DIM`, `AGENT_VAULT_MODEL_CACHE_DIR`, `AGENT_VAULT_EMBEDDING_BASE_URL`, `AGENT_VAULT_EMBEDDING_API_KEY`, `AGENT_VAULT_EMBEDDING_TIMEOUT`, `AGENT_VAULT_DEDUP_THRESHOLD` |
-| Taxonomy & Privacy | `AGENT_VAULT_ALLOWED_SCOPES`, `AGENT_VAULT_SCOPE_POLICY`, `AGENT_VAULT_TAG_POLICY`, `AGENT_VAULT_MAX_TAGS`, `AGENT_VAULT_PRIVATE_MEMORY_SCOPES`, `AGENT_VAULT_PRIVATE_COLLECTIONS` |
+| Taxonomy | `AGENT_VAULT_MAX_TAGS` |
 | Uploads & Signed URLs | `AGENT_VAULT_SIGNING_SECRET`, `AGENT_VAULT_SIGNED_URL_TTL`, `AGENT_VAULT_MAX_SIGNED_URL_TTL` (cap `<= 3600`), `AGENT_VAULT_MAX_UPLOAD_BYTES` (`50 MiB`), `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES` (`10 MiB`) |
 | Auth, OAuth 2.1 & Google OIDC | `AGENT_VAULT_TOKEN` *(optional)*, `AGENT_VAULT_OAUTH_ENABLED`, `AGENT_VAULT_OAUTH_ACCESS_TTL`, `AGENT_VAULT_OAUTH_REFRESH_TTL`, `AGENT_VAULT_OAUTH_DEVICE_TTL`, `AGENT_VAULT_ADMIN_USERNAME`, `AGENT_VAULT_ADMIN_PASSWORD`, `AGENT_VAULT_GOOGLE_CLIENT_ID`, `AGENT_VAULT_GOOGLE_CLIENT_SECRET`, `AGENT_VAULT_GOOGLE_ALLOWED_EMAILS`, `AGENT_VAULT_GOOGLE_ALLOWED_DOMAINS`, `AGENT_VAULT_GOOGLE_ADMIN_EMAILS`, `AGENT_VAULT_GOOGLE_AUTO_PROVISION`, `AGENT_VAULT_GOOGLE_JWKS_URL` |
 | Logging & Runtime | `AGENT_VAULT_LOG_LEVEL` (`INFO`), `AGENT_VAULT_LOG_FORMAT` (`text` \| `json`), `AGENT_VAULT_UVICORN_LIMIT_CONCURRENCY`, `AGENT_VAULT_UVICORN_TIMEOUT_KEEP_ALIVE` |
@@ -174,6 +185,8 @@ uv run agent-vault remote profile set prod --url https://mcp.example.com
 uv run agent-vault remote login --profile prod          # RFC 8628 Device Flow
 uv run agent-vault remote pair --code XXXX-XXXX         # One-time pairing code
 uv run agent-vault remote health
+uv run agent-vault remote scopes
+uv run agent-vault remote tags
 uv run agent-vault remote memory digest
 uv run agent-vault remote memory search "architecture"
 uv run agent-vault remote asset list --kind image
@@ -197,7 +210,7 @@ uv run mypy src
 
 ## Addons
 
-- **Antigravity MCP App (`addons/antigravity/agent-vault/` v0.3.0):** client-agnostic interactive IDE viewer with zero-env in-app multi-profile vault switching (RFC 8628 Device Flow, pairing codes, API tokens), episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with `kind` filters, safe text/code previews & linked memories, packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
+- **Antigravity All-in-One Plugin (`addons/antigravity/agent-vault/` v0.4.0):** client-agnostic IDE plugin bundling the interactive viewer (zero-env multi-profile switcher, episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery, and visual **Taxonomy Manager** modal), 26 model-visible MCP agent tools (including local `asset_upload(file_path=...)` and SHA-256 verified `asset_download`), and the official `skills/agent-vault/SKILL.md` skill. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
 
 ## Security
 

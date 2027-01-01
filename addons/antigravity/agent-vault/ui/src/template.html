@@ -40,6 +40,7 @@
           </button>
           <div id="profile-dropdown" class="profile-dropdown hidden" role="menu"></div>
         </div>
+        <button id="btn-taxonomy" class="icon-btn" title="Manage scopes &amp; tags">🏷️</button>
         <button id="btn-refresh" class="icon-btn" title="Reload vault data">↻</button>
       </div>
     </header>
@@ -57,7 +58,6 @@
           <option value="all">All scopes</option>
         </select>
         <button id="btn-mem-include-history" class="toggle-btn" title="Include superseded memory versions">🕘 History</button>
-        <button id="btn-mem-hide-private" class="toggle-btn" title="Hide private memories">🔒 Discreet</button>
         <button id="btn-mem-constellation" class="toggle-btn" title="View 3D semantic constellation graph">🌌 Constellation</button>
       </div>
 
@@ -203,6 +203,55 @@
 
         <div class="pm-pane hidden" data-pm-pane="manage">
           <div id="pm-manage-list" class="pm-manage-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="taxonomy-modal" class="pm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tax-title">
+      <div class="pm-dialog">
+        <div class="pm-header">
+          <div>
+            <h2 id="tax-title" class="pm-title">Taxonomy Manager</h2>
+            <p class="pm-subtitle">Manage your personal strict scopes and shared tags across memories and assets.</p>
+          </div>
+          <button id="btn-taxonomy-close" class="icon-btn" type="button" title="Close">✕</button>
+        </div>
+
+        <div class="pm-tabs" role="tablist">
+          <button type="button" class="pm-tab active" data-tax-tab="scopes">Scopes</button>
+          <button type="button" class="pm-tab" data-tax-tab="tags">Tags</button>
+        </div>
+
+        <div id="tax-status" class="pm-status hidden"></div>
+
+        <div class="pm-pane" data-tax-pane="scopes">
+          <form id="tax-scope-form" class="pm-form" style="margin-bottom:14px">
+            <label class="pm-field">
+              <span>New scope name</span>
+              <input id="tax-scope-name" class="pm-input" type="text" placeholder="e.g. research, finance" maxlength="48" required />
+            </label>
+            <label class="pm-field">
+              <span>Description</span>
+              <input id="tax-scope-desc" class="pm-input" type="text" placeholder="What belongs in this scope?" maxlength="200" />
+            </label>
+            <button id="tax-scope-submit" class="pm-primary-btn" type="submit">Create scope</button>
+          </form>
+          <div id="tax-scopes-list" class="pm-manage-list"></div>
+        </div>
+
+        <div class="pm-pane hidden" data-tax-pane="tags">
+          <form id="tax-tag-form" class="pm-form" style="margin-bottom:14px">
+            <label class="pm-field">
+              <span>New tag (kebab-case)</span>
+              <input id="tax-tag-name" class="pm-input" type="text" placeholder="e.g. python, home-lab" maxlength="48" required />
+            </label>
+            <label class="pm-field">
+              <span>Description (optional)</span>
+              <input id="tax-tag-desc" class="pm-input" type="text" placeholder="When to apply this tag" maxlength="200" />
+            </label>
+            <button id="tax-tag-submit" class="pm-primary-btn" type="submit">Create tag</button>
+          </form>
+          <div id="tax-tags-list" class="pm-manage-list"></div>
         </div>
       </div>
     </div>

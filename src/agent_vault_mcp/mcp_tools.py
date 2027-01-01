@@ -102,67 +102,6 @@ def _caller_context() -> tuple[str | None, bool, str]:
     return auth_ctx.principal_id, admin, owner
 
 
-def _create_origin_memory(
-    memory: MemoryStoreProtocol,
-    asset_entry: dict[str, Any],
-    description: str = "",
-    *,
-    owner_id: str = DEFAULT_OWNER_ID,
-    visibility: str = "private",
-) -> dict[str, Any]:
-    """Create a lightweight origin memory for an asset and link it with role='origin'."""
-    asset_uid = str(asset_entry["uid"])
-    title = str(asset_entry.get("title") or asset_uid)
-    collection = str(asset_entry.get("collection") or "public")
-    kind = str(asset_entry.get("kind") or "other")
-    desc = (description or asset_entry.get("description") or "").strip()
-    body_parts = [f"Asset origin [{kind}] in collection '{collection}': {title}"]
-    if desc:
-        body_parts.append(desc)
-    mem = memory.append(
-        title=title,
-        body="\n\n".join(body_parts),
-        scope="asset",
-        ts=asset_entry.get("ts"),
-        idempotency_key=f"asset-origin:{asset_uid}",
-        src="asset-origin",
-        tags=asset_entry.get("tags"),
-        owner_id=owner_id,
-        visibility=visibility,
-    )
-    memory.link_asset(mem["uid"], asset_uid, role="origin", is_admin=True)
-    return mem
-
-
-def _link_or_create_origin_memory(
-    memory: MemoryStoreProtocol,
-    asset_entry: dict[str, Any],
-    *,
-    memory_uid: str | None,
-    description: str,
-    principal_id: str | None,
-    is_admin: bool,
-) -> str:
-    """Link asset to an explicit memory_uid (if given) or create its origin memory."""
-    if memory_uid:
-        link_res = memory.link_asset(
-            memory_uid,
-            asset_entry["uid"],
-            role="origin",
-            principal_id=principal_id,
-            is_admin=is_admin,
-        )
-        return str(link_res.get("memory_uid", memory_uid) if isinstance(link_res, dict) else memory_uid)
-    origin_mem = _create_origin_memory(
-        memory,
-        asset_entry,
-        description=description,
-        owner_id=str(asset_entry.get("owner_id") or DEFAULT_OWNER_ID),
-        visibility=str(asset_entry.get("visibility") or "private"),
-    )
-    return str(origin_mem["uid"])
-
-
 def _strip_untrusted_media_metadata(media_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop client-supplied hash/size fields so stores always recompute truth from disk."""
     cleaned: list[dict[str, Any]] = []
@@ -172,54 +111,6 @@ def _strip_untrusted_media_metadata(media_items: list[dict[str, Any]]) -> list[d
         sanitized = {k: v for k, v in item.items() if k not in ("sha256", "size_bytes")}
         cleaned.append(sanitized)
     return cleaned
-
-
-def _apply_scope_schema_hint(mcp: MCPServer, tool_name: str, settings: Settings) -> None:
-    """Document allowed scopes in a tool schema and enforce enum when scope_policy='strict'."""
-    try:
-        tm = getattr(mcp, "_tool_manager", None)
-        tools = getattr(tm, "_tools", None)
-        if not isinstance(tools, dict):
-            logger.debug("MCPServer tool manager internals changed; skipping schema hint for '%s'", tool_name)
-            return
-        tool = tools.get(tool_name)
-        if tool is None:
-            return
-
-        allowed_sorted = sorted(settings.allowed_scopes)
-        allowed_csv = ", ".join(allowed_sorted)
-        policy_note = (
-            f"Allowed scopes (strict): {allowed_csv}."
-            if settings.scope_policy == "strict"
-            else f"Recommended scopes ({settings.scope_policy}): {allowed_csv}."
-        )
-
-        desc = getattr(tool, "description", None)
-        if isinstance(desc, str) and allowed_csv not in desc:
-            tool.description = f"{desc.rstrip()}\n\n{policy_note}" if desc.strip() else policy_note
-
-        params = getattr(tool, "parameters", None)
-        if not isinstance(params, dict):
-            return
-        props = params.get("properties")
-        if not isinstance(props, dict):
-            return
-        scope_prop = props.get("scope")
-        if not isinstance(scope_prop, dict):
-            return
-
-        existing_desc = str(scope_prop.get("description") or "").strip()
-        scope_prop["description"] = f"{existing_desc} {policy_note}".strip() if existing_desc else policy_note
-
-        if settings.scope_policy == "strict":
-            if scope_prop.get("type") == "string":
-                scope_prop["enum"] = allowed_sorted
-            elif isinstance(scope_prop.get("anyOf"), list):
-                for branch in scope_prop["anyOf"]:
-                    if isinstance(branch, dict) and branch.get("type") == "string":
-                        branch["enum"] = allowed_sorted
-    except Exception as exc:
-        logger.warning("Could not apply scope schema hint to tool '%s': %s", tool_name, exc)
 
 
 def create_mcp_server(
@@ -260,18 +151,20 @@ def create_mcp_server(
         title="Agent Vault MCP",
         description=(
             "Self-hosted MCP server providing hybrid episodic memory (FTS + vector RRF, "
-            "semantic dedup, kNN graph links, immutable supersede chains, private scopes, "
-            "controlled taxonomy) and a unified multimedia/document/code asset vault."
+            "semantic dedup, kNN graph links, immutable supersede chains, per-user strict scopes "
+            "and tags) and a unified visibility-controlled multimedia/document/code asset vault."
         ),
         instructions=(
-            "Use memory_index (fast compact map of titles/scopes/tags) or memory_digest "
-            "before memory_search, memory_related, and memory_get. "
-            "Use memory_append to record durable events idempotently (checks semantic duplicates), "
+            "Use memory_index or memory_digest before memory_search, memory_related, and memory_get. "
+            "Scopes and tags are strictly enforced per user: call vault_scopes and vault_tags before "
+            "writing to reuse existing entries. NEVER call vault_scope_manage or vault_tag_manage "
+            "without first asking the user and receiving explicit confirmation. "
+            "Use memory_append to record durable events idempotently (timestamps are normalized to UTC), "
             "memory_supersede to revise history without overwriting it, and memory_link_asset / "
-            "memory_unlink_asset to connect memories with assets. "
-            "Use vault_tags to inspect governed vocabulary before creating new tags. "
+            "memory_unlink_asset to connect memories with assets when relevant. "
+            "Standalone assets do not create synthetic memories. "
             "Use asset_list or asset_search before asset_get, asset_upload for direct small uploads, "
-            "and asset_signed_url when a download link is needed."
+            "and asset_signed_url when a download link is needed (visibility='public' is required for public_only=True)."
         ),
         version=__version__,
         middleware=[_ScopeEnforcementMiddleware()],
@@ -282,7 +175,6 @@ def create_mcp_server(
         limit: int = 30,
         offset: int = 0,
         scope: str | None = None,
-        exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
     ) -> dict[str, Any]:
@@ -292,7 +184,6 @@ def create_mcp_server(
             limit=limit,
             offset=offset,
             scope=scope,
-            exclude_private=exclude_private,
             include_superseded=include_superseded,
             tag=tag,
             principal_id=principal_id,
@@ -300,12 +191,11 @@ def create_mcp_server(
         )
 
     @mcp.tool()
-    def memory_digest(budget: int = 400, exclude_private: bool = False) -> dict[str, Any]:
+    def memory_digest(budget: int = 400) -> dict[str, Any]:
         """Return a compact startup digest (1 random older memory + up to 3 recent memories)."""
         principal_id, is_admin, _ = _caller_context()
         return memory.digest(
             budget=budget,
-            exclude_private=exclude_private,
             principal_id=principal_id,
             is_admin=is_admin,
         )
@@ -316,7 +206,6 @@ def create_mcp_server(
         limit: int = 8,
         mode: str = "relevant",
         scope: str | None = None,
-        exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
     ) -> dict[str, Any]:
@@ -326,8 +215,7 @@ def create_mcp_server(
             query: Search terms.
             limit: Maximum number of results (1-25).
             mode: 'relevant' (default: hybrid if embeddings configured, else lexical), 'hybrid', 'semantic', 'lexical', or 'recent'.
-            scope: Optional scope filter (e.g. 'note', 'milestone').
-            exclude_private: Exclude scopes listed in AGENT_VAULT_PRIVATE_MEMORY_SCOPES.
+            scope: Optional scope filter (e.g. 'journal', 'technical', 'project', 'personal').
             include_superseded: Include memories that have been superseded by newer revisions.
             tag: Optional normalized tag filter.
         """
@@ -337,7 +225,6 @@ def create_mcp_server(
             limit=limit,
             mode=mode,
             scope=scope,
-            exclude_private=exclude_private,
             include_superseded=include_superseded,
             tag=tag,
             principal_id=principal_id,
@@ -391,7 +278,6 @@ def create_mcp_server(
         uid: str,
         limit: int = 5,
         min_similarity: float = 0.35,
-        exclude_private: bool = False,
         include_superseded: bool = False,
     ) -> dict[str, Any]:
         """Retrieve semantically linked memories from the memory graph (or live kNN fallback)."""
@@ -400,7 +286,6 @@ def create_mcp_server(
             uid=uid,
             limit=limit,
             min_similarity=min_similarity,
-            exclude_private=exclude_private,
             include_superseded=include_superseded,
             principal_id=principal_id,
             is_admin=is_admin,
@@ -412,7 +297,6 @@ def create_mcp_server(
         limit: int = 300,
         min_similarity: float = 0.45,
         max_edges_per_node: int = 4,
-        exclude_private: bool = False,
         include_superseded: bool = False,
     ) -> dict[str, Any]:
         """Return visible memory nodes and deduplicated semantic graph edges in a single query."""
@@ -422,7 +306,6 @@ def create_mcp_server(
             limit=limit,
             min_similarity=min_similarity,
             max_edges_per_node=max_edges_per_node,
-            exclude_private=exclude_private,
             include_superseded=include_superseded,
             principal_id=principal_id,
             is_admin=is_admin,
@@ -432,7 +315,7 @@ def create_mcp_server(
     def memory_append(
         title: str,
         body: str,
-        scope: str = "note",
+        scope: str,
         ts: str | None = None,
         idempotency_key: str | None = None,
         on_duplicate: str = "warn",
@@ -440,7 +323,7 @@ def create_mcp_server(
         tags: list[str] | None = None,
         visibility: str = "private",
     ) -> dict[str, Any]:
-        """Append a new episodic memory idempotently (with SHA-256, idempotency_key, tags, visibility, and semantic duplicate detection)."""
+        """Append a new episodic memory idempotently using one of the user's configured scopes and tags."""
         _, _, owner_id = _caller_context()
         return memory.append(
             title=title,
@@ -532,15 +415,75 @@ def create_mcp_server(
         )
 
     @mcp.tool()
-    def vault_tags(status: str | None = None, limit: int = 50) -> dict[str, Any]:
-        """List tags from the shared governed vocabulary visible to the caller."""
-        principal_id, is_admin, _ = _caller_context()
+    def vault_scopes() -> dict[str, Any]:
+        """List allowed scopes and their descriptions for the authenticated user."""
+        _, _, owner_id = _caller_context()
+        return memory.list_scopes(owner_id=owner_id)
+
+    @mcp.tool()
+    def vault_scope_manage(
+        action: str,
+        name: str,
+        description: str = "",
+        target_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Manage the authenticated user's scopes (action: 'create', 'update', 'merge', or 'delete').
+
+        CRITICAL: NEVER call this tool without first asking the user and receiving explicit human confirmation.
+        """
+        _, _, owner_id = _caller_context()
+        act = (action or "").strip().lower()
+        if act == "create":
+            return memory.create_scope(owner_id, name, description=description)
+        if act == "update":
+            return memory.update_scope(owner_id, name, description=description)
+        if act == "merge":
+            if not target_name or not target_name.strip():
+                raise ValueError("target_name is required when action='merge'")
+            return memory.merge_scope(owner_id, name, target_name)
+        if act == "delete":
+            return memory.delete_scope(owner_id, name)
+        raise ValueError("action must be one of: create, update, merge, delete")
+
+    @mcp.tool()
+    def vault_tags(limit: int = 50) -> dict[str, Any]:
+        """List the authenticated user's allowed tags with combined memory and asset counts."""
+        _, _, owner_id = _caller_context()
+        asset_counts = assets.tag_counts(owner_id=owner_id)
         return memory.list_tags(
-            status=status,
             limit=limit,
-            principal_id=principal_id,
-            is_admin=is_admin,
+            owner_id=owner_id,
+            extra_tag_counts=asset_counts,
         )
+
+    @mcp.tool()
+    def vault_tag_manage(
+        action: str,
+        tag: str,
+        description: str = "",
+        target_tag: str | None = None,
+    ) -> dict[str, Any]:
+        """Manage the authenticated user's allowed tags across memories and assets (action: 'create', 'update', 'merge', or 'delete').
+
+        CRITICAL: NEVER call this tool without first asking the user and receiving explicit human confirmation.
+        """
+        _, _, owner_id = _caller_context()
+        act = (action or "").strip().lower()
+        if act == "create":
+            return memory.create_tag(owner_id, tag, description=description)
+        if act == "update":
+            return memory.update_tag(owner_id, tag, description=description)
+        if act == "merge":
+            if not target_tag or not target_tag.strip():
+                raise ValueError("target_tag is required when action='merge'")
+            mem_res = memory.merge_tag(owner_id, tag, target_tag)
+            assets_updated = assets.rename_tag(tag, target_tag, owner_id=owner_id)
+            return {**mem_res, "assets_updated": assets_updated}
+        if act == "delete":
+            mem_res = memory.delete_tag(owner_id, tag)
+            assets_updated = assets.delete_tag(tag, owner_id=owner_id)
+            return {**mem_res, "assets_updated": assets_updated}
+        raise ValueError("action must be one of: create, update, merge, delete")
 
     @mcp.tool()
     def resource_grant(
@@ -653,7 +596,7 @@ def create_mcp_server(
         """Generate an expiring HMAC-signed HTTPS URL to download a cataloged media file.
 
         Set public_only=True when exporting for public websites to enforce a hard block
-        on collections configured in AGENT_VAULT_PRIVATE_COLLECTIONS.
+        unless asset visibility is 'public'.
         """
         principal_id, is_admin, _ = _caller_context()
         signed = assets.create_signed_token(
@@ -685,6 +628,7 @@ def create_mcp_server(
         recomputed from disk. Non-admins may only register files inside their own directory.
         """
         principal_id, is_admin, owner_id = _caller_context()
+        validated_tags = memory.validate_tags(tags, owner_id=owner_id)
         sanitized_items = _strip_untrusted_media_metadata(media_items)
         res = dict(
             assets.register(
@@ -692,7 +636,7 @@ def create_mcp_server(
                 collection=collection,
                 media_items=sanitized_items,
                 description=description,
-                tags=tags,
+                tags=validated_tags,
                 ts=ts,
                 kind=kind,
                 owner_id=owner_id,
@@ -700,14 +644,17 @@ def create_mcp_server(
                 is_admin=is_admin,
             )
         )
-        res["origin_memory_uid"] = _link_or_create_origin_memory(
-            memory,
-            res,
-            memory_uid=memory_uid,
-            description=description,
-            principal_id=principal_id,
-            is_admin=is_admin,
-        )
+        linked_uid: str | None = None
+        if memory_uid:
+            link_res = memory.link_asset(
+                memory_uid,
+                res["uid"],
+                role="attachment",
+                principal_id=principal_id,
+                is_admin=is_admin,
+            )
+            linked_uid = str(link_res.get("memory_uid", memory_uid) if isinstance(link_res, dict) else memory_uid)
+        res["linked_memory_uid"] = linked_uid
         return res
 
     @mcp.tool()
@@ -725,11 +672,13 @@ def create_mcp_server(
         ts: str | None = None,
         visibility: str = "private",
     ) -> dict[str, Any]:
-        """Upload a small file directly via MCP (UTF-8 text or base64), register it, and link its origin memory.
+        """Upload a small file directly via MCP (UTF-8 text or base64), register it, and optionally link it to a memory.
 
         Provide exactly one of content_text or content_base64. Enforces AGENT_VAULT_MAX_MCP_UPLOAD_BYTES.
+        Standalone assets do not create synthetic memories.
         """
         principal_id, is_admin, owner_id = _caller_context()
+        validated_tags = memory.validate_tags(tags, owner_id=owner_id)
         if (content_text is not None) == (content_base64 is not None):
             raise ValueError("Provide exactly one of content_text or content_base64")
 
@@ -771,7 +720,7 @@ def create_mcp_server(
                 collection=collection,
                 media_items=[media_item],
                 description=description,
-                tags=tags,
+                tags=validated_tags,
                 ts=ts,
                 kind=kind,
                 owner_id=owner_id,
@@ -780,24 +729,23 @@ def create_mcp_server(
                 cleanup_on_error=True,
             )
         )
-        origin_memory_uid = _link_or_create_origin_memory(
-            memory,
-            reg,
-            memory_uid=memory_uid,
-            description=description,
-            principal_id=principal_id,
-            is_admin=is_admin,
-        )
+        linked_uid: str | None = None
+        if memory_uid:
+            link_res = memory.link_asset(
+                memory_uid,
+                reg["uid"],
+                role="attachment",
+                principal_id=principal_id,
+                is_admin=is_admin,
+            )
+            linked_uid = str(link_res.get("memory_uid", memory_uid) if isinstance(link_res, dict) else memory_uid)
         return {
             **reg,
             "rel_path": saved["rel_path"],
             "mime_type": saved["mime_type"],
             "sha256": saved["sha256"],
             "size_bytes": saved["size_bytes"],
-            "origin_memory_uid": origin_memory_uid,
+            "linked_memory_uid": linked_uid,
         }
-
-    _apply_scope_schema_hint(mcp, "memory_append", settings)
-    _apply_scope_schema_hint(mcp, "memory_supersede", settings)
 
     return mcp

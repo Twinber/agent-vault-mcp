@@ -181,6 +181,18 @@ function appendAssetLoadMoreButton() {
   el.galleryGrid.appendChild(wrap);
 }
 
+function isEntryPrivate(entry) {
+  if (entry?.visibility) return String(entry.visibility).toLowerCase() === 'private';
+  return String(entry?.collection || '').toLowerCase() === 'private';
+}
+
+function visibilityBadgeHtml(visibility) {
+  const vis = String(visibility || 'private').toLowerCase();
+  if (vis === 'public') return '<span class="vis-badge vis-public">🌐 Public</span>';
+  if (vis === 'shared') return '<span class="vis-badge vis-shared">👥 Shared</span>';
+  return '<span class="priv-badge">🔒 Private</span>';
+}
+
 export function renderAssetGrid() {
   const { items, query, degraded, kind, tag, totalAvailable } = state.assets;
   const ov = runtime.overview?.assets;
@@ -208,7 +220,7 @@ export function renderAssetGrid() {
 
   for (const entry of items) {
     const card = document.createElement('div');
-    const isPriv = Boolean(entry.is_private || String(entry.collection).toLowerCase() === 'private');
+    const isPriv = isEntryPrivate(entry);
     const entryKind = entry.kind || 'other';
     const canThumb = entryKind === 'image' || entryKind === 'video';
     card.className = `gal-card col-${isPriv ? 'private' : escapeAttr(entry.collection)}`;
@@ -425,7 +437,7 @@ async function renderAssetDetail(entry) {
   const visualMedia = audioOnlyEntry ? [] : allMedia.filter((m) => m.role !== 'audio' && m.kind !== 'audio');
   const audioMedia = allMedia.filter((m) => m.role === 'audio' || m.kind === 'audio');
   const activeItem = visualMedia[state.assets.activeMediaIdx] || visualMedia[0] || null;
-  const isPriv = Boolean(entry.is_private || String(entry.collection).toLowerCase() === 'private');
+  const isPriv = isEntryPrivate(entry);
   const entryKind = entry.kind || (audioOnlyEntry ? 'audio' : 'other');
 
   const canCtx = Boolean(runtime.hostCaps.updateModelContext);
@@ -461,9 +473,8 @@ async function renderAssetDetail(entry) {
           <button class="linked-memory-card${m.status === 'superseded' ? ' is-superseded' : ''}" data-jump-mem="${escapeAttr(m.uid)}" type="button">
             <div class="card-badges-inline">
               ${roleBadgeHtml(m.role)}
-              <span class="pill ${m.is_private ? 'pill-private' : 'pill-accent'}">${escapeHtml(m.scope || 'note')}</span>
+              <span class="pill pill-accent">${escapeHtml(m.scope || 'journal')}</span>
               ${m.status === 'superseded' ? '<span class="status-badge superseded">superseded</span>' : ''}
-              ${m.is_private ? '<span class="priv-badge">🔒</span>' : ''}
             </div>
             <div class="related-title">${escapeHtml(m.title)}</div>
             <div class="related-top"><span>${escapeHtml(formatDate(m.ts))}</span><span>Open →</span></div>
@@ -499,8 +510,9 @@ async function renderAssetDetail(entry) {
     <div class="doc-hero ${isPriv ? 'theme-private' : 'theme-accent'}">
       <div class="hero-eyebrow">
         <span class="card-badges-inline">
-          <span class="pill ${isPriv ? 'pill-private' : 'pill-accent'}">${isPriv ? '🔒 ' : ''}${escapeHtml(entry.collection)}</span>
+          <span class="pill ${isPriv ? 'pill-private' : 'pill-accent'}">${escapeHtml(entry.collection)}</span>
           ${kindBadgeHtml(entryKind)}
+          ${visibilityBadgeHtml(entry.visibility)}
         </span>
         <span>${escapeHtml(formatDate(entry.ts))}</span>
       </div>

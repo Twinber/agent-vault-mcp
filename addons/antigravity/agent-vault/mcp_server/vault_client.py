@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
+import mimetypes
 import os
 import ssl
 import tempfile
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +20,7 @@ from cache import chmod_private_fd, ensure_private_dir
 
 logger = logging.getLogger("agent_vault_app.vault_client")
 
-CLIENT_VERSION = "0.3.0"
+CLIENT_VERSION = "0.4.0"
 _MAX_REDIRECTS = 3
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
@@ -248,6 +251,65 @@ class VaultMCPClient:
                 raise SessionExpiredError(f"MCP session expired: {text}")
             raise RuntimeError(f"Tool '{name}' failed: {text}")
         return json.loads(text)
+
+    def _upload_path(self) -> str:
+        return f"{self._base_path}/assets/upload" if self._base_path else "/assets/upload"
+
+    def upload_file(self, file_path: Path, collection: str) -> dict[str, Any]:
+        """Upload a local file via multipart/form-data POST /assets/upload (stdlib only)."""
+        src = Path(file_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"File not found: {src}")
+        boundary = f"----AgentVaultBoundary{uuid.uuid4().hex}"
+        mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
+        file_bytes = src.read_bytes()
+        safe_name = src.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+
+        body = bytearray()
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(b'Content-Disposition: form-data; name="collection"\r\n\r\n')
+        body.extend(collection.encode("utf-8"))
+        body.extend(b"\r\n")
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode()
+        )
+        body.extend(f"Content-Type: {mime}\r\n\r\n".encode())
+        body.extend(file_bytes)
+        body.extend(f"\r\n--{boundary}--\r\n".encode())
+
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        }
+        scheme, host, port = self._origin
+        upload_conn: http.client.HTTPConnection | None = None
+        try:
+            upload_conn = _make_connection(scheme, host, port, max(self.timeout, 120.0))
+            upload_conn.request("POST", self._upload_path(), body=bytes(body), headers=headers)
+            resp = upload_conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+        except (OSError, http.client.HTTPException) as exc:
+            raise TransportError(f"Upload transport error: {exc}") from exc
+        finally:
+            if upload_conn is not None:
+                try:
+                    upload_conn.close()
+                except OSError:
+                    pass
+
+        if status == 401:
+            err_body = raw.decode("utf-8", errors="replace")
+            raise UnauthorizedError(f"Authentication rejected (HTTP 401): {err_body[:200]}")
+        if status >= 400:
+            err_body = raw.decode("utf-8", errors="replace")
+            raise RuntimeError(f"Upload failed HTTP {status}: {err_body[:400]}")
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        if "sha256" not in parsed:
+            parsed["sha256"] = hashlib.sha256(file_bytes).hexdigest()
+        return parsed
 
     def download_signed(self, url: str, dest: Path, max_bytes: int | None = None) -> Path:
         """Download a signed asset URL enforcing scheme, same-origin, and atomic 0o600 write."""

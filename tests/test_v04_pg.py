@@ -148,68 +148,29 @@ def test_memory_schema_migration_from_v03_is_idempotent(pg_schema_url: str) -> N
 
 
 def test_memory_scope_and_tag_policies(pg_schema_url: str) -> None:
-    guided = PostgresMemoryStore(
-        pg_schema_url,
-        embedding_dim=4,
-        allowed_scopes={"note", "decision"},
-        scope_policy="guided",
-        tag_policy="guided",
-        max_tags=3,
-    )
-    res = guided.append(
+    store = PostgresMemoryStore(pg_schema_url, embedding_dim=4, max_tags=3)
+    store.create_tag("default", "release-notes")
+    store.create_tag("default", "ci-cd")
+    store.create_tag("default", "extra-tag")
+    store.create_tag("default", "overflow")
+
+    res = store.append(
         title="Custom scope memory",
-        body="Testing guided taxonomy warnings.",
-        scope="experimental",
+        body="Testing strict per-owner taxonomy.",
+        scope="project",
+        ts="2026-06-15",
         tags=["#Release Notes", "release-notes", "CI/CD", "Extra Tag", "Overflow"],
     )
     assert res["created"] is True
-    assert res["scope"] == "experimental"
-    assert "scope_warning" in res
+    assert res["scope"] == "project"
+    assert res["ts"] == "2026-06-15T00:00:00Z"
     assert res["tags"] == ["release-notes", "ci-cd", "extra-tag"]
     assert res["tags_truncated"] is True
-    assert res.get("tag_warnings")
 
-    # Strict scope rejects unknown scope
-    strict_scope = PostgresMemoryStore(
-        pg_schema_url,
-        embedding_dim=4,
-        allowed_scopes={"note", "decision"},
-        scope_policy="strict",
-        tag_policy="guided",
-    )
-    with pytest.raises(ValueError, match="Invalid scope"):
-        strict_scope.append(title="Bad scope", body="Should fail.", scope="unknown")
-
-    # Alias rewriting & strict tag policy suggestions
-    guided.alias_tag("rn", "release-notes")
-    resolved = guided.resolve_tags(["#RN", "release-notes"], persist=True)
-    assert resolved["tags"] == ["release-notes"]
-    assert resolved["warnings"] == []
-
-    strict_tags = PostgresMemoryStore(
-        pg_schema_url,
-        embedding_dim=4,
-        allowed_scopes={"note", "decision"},
-        scope_policy="strict",
-        tag_policy="strict",
-    )
+    with pytest.raises(ValueError, match="Unknown scope"):
+        store.append(title="Bad scope", body="Should fail.", scope="unknown")
     with pytest.raises(ValueError, match="release-notes"):
-        strict_tags.append(
-            title="Typo tag",
-            body="Should reject unknown tag with suggestion.",
-            scope="note",
-            tags=["release-note"],
-        )
-
-    # Known canonical tag passes under strict policy
-    ok = strict_tags.append(
-        title="Valid strict memory",
-        body="Uses existing canonical tag.",
-        scope="decision",
-        tags=["rn"],
-    )
-    assert ok["created"] is True
-    assert ok["tags"] == ["release-notes"]
+        store.append(title="Typo tag", body="Should reject unknown tag.", scope="journal", tags=["release-note"])
 
 
 def test_supersede_chain_assets_search_and_graph(pg_schema_url: str) -> None:
@@ -218,6 +179,9 @@ def test_supersede_chain_assets_search_and_graph(pg_schema_url: str) -> None:
         embedder=FakeEmbedder(),
         dedup_threshold=0.99,
     )
+    store.create_tag("default", "deployment")
+    store.create_tag("default", "alpha")
+    store.create_tag("default", "canary")
     m1 = store.append(
         title="Deploy plan v1",
         body="Initial rollout strategy for release pipeline.",
@@ -356,30 +320,25 @@ def test_supersede_is_non_blocking_when_embedder_down(pg_schema_url: str) -> Non
 
 def test_tag_governance_and_export_import_parity(pg_schema_url: str) -> None:
     store = PostgresMemoryStore(pg_schema_url, embedding_dim=4)
+    store.create_tag("default", "deploy-ops")
+    store.create_tag("default", "deploy-op")
+    store.create_tag("default", "unique-tag")
     a = store.append(title="Note A", body="Body A", tags=["deploy-ops", "deploy-op"])
     b = store.append(title="Note B", body="Body B", tags=["deploy-ops", "unique-tag"])
     store.link_asset(a["uid"], "asset-1", role="origin")
 
-    listed = store.list_tags()
-    assert listed["count"] == 3
-    proposed = store.list_tags(status="proposed")
-    assert proposed["count"] == 3
+    listed = store.list_tags(owner_id="default", extra_tag_counts={"deploy-ops": 2, "asset-only": 1})
+    by_tag = {t["tag"]: t for t in listed["tags"]}
+    assert by_tag["deploy-ops"]["memory_count"] == 2
+    assert by_tag["deploy-ops"]["asset_count"] == 2
+    assert by_tag["asset-only"]["asset_count"] == 1
 
-    audit = store.audit_tags(extra_tag_counts={"deploy-ops": 2, "asset-only": 1})
-    assert audit["total_tags"] == 4
-    assert isinstance(audit["singletons"], list)
-    assert "asset-only" in audit["singletons"]
-    assert any(
-        {p["tag_a"], p["tag_b"]} == {"deploy-ops", "deploy-op"} for p in audit["similar_pairs"]
-    )
-
-    merged = store.merge_tag("deploy-op", "deploy-ops")
+    merged = store.merge_tag("default", "deploy-op", "deploy-ops")
     assert merged["old_tag"] == "deploy-op"
     assert merged["new_tag"] == "deploy-ops"
     assert merged["memories_updated"] == 1
     assert store.get(a["uid"])["tags"] == ["deploy-ops"]
 
-    # Export snapshot stays list[dict] with v0.4 fields; export_metadata exports relations & vocab
     snapshot = store.export_snapshot()
     assert isinstance(snapshot, list)
     assert len(snapshot) == 2
@@ -391,7 +350,8 @@ def test_tag_governance_and_export_import_parity(pg_schema_url: str) -> None:
 
     meta = store.export_metadata()
     assert len(meta["memory_asset"]) == 1
-    assert any(v["tag"] == "deploy-op" and v["status"] == "alias" for v in meta["tag_vocab"])
+    assert "user_scope" in meta
+    assert "user_tag" in meta
 
     # Import into fresh schema preserves status, chain, and tags
     fresh_schema = f"avm_imp_{uuid.uuid4().hex[:10]}"
@@ -456,7 +416,6 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
     store = PostgresAssetStore(
         pg_schema_url,
         assets_root=tmp_path / "assets",
-        private_collections={"private"},
         signing_secret="test-secret",
         embedder=FakeEmbedder(),
     )
@@ -529,7 +488,7 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
     assert set(summaries.keys()) == {r_img1["uid"], r_code["uid"]}
     assert summaries[r_img1["uid"]]["kind"] == "image"
     assert summaries[r_img1["uid"]]["primary_mime_type"] == "image/png"
-    assert summaries[r_code["uid"]]["is_private"] is True
+    assert "is_private" not in summaries[r_code["uid"]]
 
     minimal = store.list_all_minimal()
     assert len(minimal) == 4
@@ -555,7 +514,6 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
         fresh = PostgresAssetStore(
             _schema_url(TEST_DB_URL, fresh_schema),
             assets_root=tmp_path / "assets2",
-            private_collections={"private"},
             signing_secret="test-secret",
             embedding_dim=4,
         )

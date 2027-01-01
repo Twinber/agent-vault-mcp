@@ -106,25 +106,31 @@ export function highlightSelectedMemoryCard(uid) {
   });
 }
 
+function visibilityBadgeHtml(visibility) {
+  const vis = String(visibility || 'private').toLowerCase();
+  if (vis === 'public') return '<span class="vis-badge vis-public">🌐 Public</span>';
+  if (vis === 'shared') return '<span class="vis-badge vis-shared">👥 Shared</span>';
+  return '';
+}
+
 function updateMemoryMeta(visibleCount) {
-  const { items, hidePrivate, degraded, includeHistory, tag, totalAvailable } = state.memory;
+  const { items, degraded, includeHistory, tag, totalAvailable } = state.memory;
   const countText = totalAvailable > items.length
     ? `${visibleCount} of ${totalAvailable} memories`
     : `${visibleCount} memories`;
   el.listMeta.textContent = countText
     + (tag ? ` · #${tag}` : '')
     + (includeHistory ? ' · incl. history' : '')
-    + (hidePrivate && visibleCount < items.length ? ` (${items.length - visibleCount} private hidden)` : '')
     + (degraded ? ' · lexical fallback' : '');
 }
 
 function buildMemoryCard(mem, hasQuery) {
   const card = document.createElement('div');
   const isSuperseded = mem.status === 'superseded';
-  card.className = `item-card scope-accent${mem.is_private ? ' scope-private' : ''}${isSuperseded ? ' status-superseded' : ''}${mem.uid === state.memory.selectedUid ? ' active' : ''}`;
+  card.className = `item-card scope-accent${isSuperseded ? ' status-superseded' : ''}${mem.uid === state.memory.selectedUid ? ' active' : ''}`;
   card.dataset.uid = mem.uid;
 
-  const privBadge = mem.is_private ? '<span class="priv-badge">🔒 Private</span>' : '';
+  const visBadge = visibilityBadgeHtml(mem.visibility);
   const statusBadge = isSuperseded ? '<span class="status-badge superseded">superseded</span>' : '';
   const matchBadge = renderMatchBadge(mem, hasQuery);
   const memTags = Array.isArray(mem.tags) ? mem.tags.slice(0, 4) : [];
@@ -132,7 +138,7 @@ function buildMemoryCard(mem, hasQuery) {
     ? `<div class="card-tags">${memTags.map((t) => `<span class="mini-tag clickable${state.memory.tag === t ? ' active' : ''}" data-card-tag="${escapeAttr(t)}">#${escapeHtml(t)}</span>`).join('')}</div>`
     : '';
   card.innerHTML = `
-    <div class="card-top"><span class="card-badges-inline"><span class="card-scope ${mem.is_private ? 'private' : 'accent'}">${escapeHtml(mem.scope)}</span>${statusBadge}${privBadge}${matchBadge}</span><span>${escapeHtml(formatDate(mem.ts))}</span></div>
+    <div class="card-top"><span class="card-badges-inline"><span class="card-scope accent">${escapeHtml(mem.scope)}</span>${statusBadge}${visBadge}${matchBadge}</span><span>${escapeHtml(formatDate(mem.ts))}</span></div>
     <div class="card-title">${escapeHtml(mem.title)}</div>
     ${mem.excerpt ? `<div class="card-excerpt">${escapeHtml(mem.excerpt)}</div>` : ''}
     ${tagsHtml}
@@ -170,8 +176,8 @@ function appendMemoryLoadMoreButton() {
 }
 
 export function renderMemoryList() {
-  const { items, hidePrivate, query } = state.memory;
-  const visible = hidePrivate ? items.filter((m) => !m.is_private) : items;
+  const { items, query } = state.memory;
+  const visible = items;
   const hasQuery = Boolean(query && query.trim());
   updateMemoryMeta(visible.length);
   el.itemsList.innerHTML = '';
@@ -277,7 +283,7 @@ export async function openMemory(uid) {
                   <div class="card-badges-inline">
                     ${roleBadgeHtml(a.role)}
                     ${kindBadgeHtml(aKind)}
-                    ${a.is_private ? '<span class="priv-badge">🔒</span>' : ''}
+                    ${a.visibility === 'private' ? '<span class="priv-badge">🔒</span>' : visibilityBadgeHtml(a.visibility)}
                   </div>
                   <div class="linked-asset-title">${escapeHtml(a.title)}</div>
                   <div class="related-top"><span>${escapeHtml(a.collection || '')}</span><span>${escapeHtml(formatDate(a.ts))}</span></div>
@@ -312,12 +318,12 @@ export async function openMemory(uid) {
 
     el.readerContent.innerHTML = `
       ${versionBannerHtml}
-      <div class="doc-hero ${mem.is_private ? 'theme-private' : 'theme-accent'}">
+      <div class="doc-hero theme-accent">
         <div class="hero-eyebrow">
           <span class="card-badges-inline">
-            <span class="pill ${mem.is_private ? 'pill-private' : 'pill-accent'}">${escapeHtml(mem.scope)}</span>
+            <span class="pill pill-accent">${escapeHtml(mem.scope)}</span>
             ${isSuperseded ? '<span class="status-badge superseded">superseded</span>' : ''}
-            ${mem.is_private ? '<span class="priv-badge">🔒 Private</span>' : ''}
+            ${visibilityBadgeHtml(mem.visibility)}
           </span>
           <span>${escapeHtml(formatDate(mem.ts))}</span>
         </div>
@@ -399,7 +405,6 @@ export async function fetchMemoryList(autoSelect = false, append = false) {
         query: state.memory.query,
         limit: PAGE_SIZE,
         offset: nextOffset,
-        exclude_private: state.memory.hidePrivate,
         include_superseded: state.memory.includeHistory,
       },
     });
@@ -439,7 +444,7 @@ export async function fetchMemoryList(autoSelect = false, append = false) {
     return;
   }
   if (autoSelect && state.memory.items.length) {
-    const visible = state.memory.hidePrivate ? state.memory.items.filter((x) => !x.is_private) : state.memory.items;
+    const visible = state.memory.items;
     if (visible.length) {
       const target = state.memory.selectedUid && visible.some((x) => x.uid === state.memory.selectedUid)
         ? state.memory.selectedUid

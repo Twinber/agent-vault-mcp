@@ -1,8 +1,8 @@
 {
   "name": "agent-vault",
   "displayName": "Agent Vault",
-  "version": "0.3.0",
-  "description": "Interactive MCP App for Agent Vault: browse hybrid episodic memory with tags and version history, explore the 3D semantic constellation graph, and inspect unified privacy-aware assets (images, video, audio, documents, code, and archives) with bi-directional links from any self-hosted Agent Vault MCP server.",
+  "version": "0.4.0",
+  "description": "All-in-one Antigravity plugin for Agent Vault: interactive viewer (episodic memory, 3D semantic constellation, unified asset gallery, and visual Taxonomy Manager), full MCP agent toolset routed through the active profile (including local file upload/download with SHA-256 verification), and the official agent-vault skill.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Twinber",

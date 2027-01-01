@@ -45,7 +45,6 @@ def concurrent_backend(
         ast = AssetStore(
             db_path=db_dir / "assets.db",
             assets_root=assets_root,
-            private_collections={"private"},
             signing_secret="concurrency-secret",
         )
         auth = AuthStore(db_dir / "auth.db")
@@ -63,7 +62,6 @@ def concurrent_backend(
     ast = PostgresAssetStore(
         database_url=schema_url,
         assets_root=assets_root,
-        private_collections={"private"},
         signing_secret="concurrency-secret",
         embedding_dim=8,
     )
@@ -163,7 +161,7 @@ def test_concurrent_memory_supersede_no_fork(
     concurrent_backend: tuple[str, Any, Any, Any],
 ) -> None:
     _kind, mem, _ast, _auth = concurrent_backend
-    root = mem.append("Root Entry", "Initial state for supersede race.", scope="note", owner_id="alice")
+    root = mem.append("Root Entry", "Initial state for supersede race.", scope="journal", owner_id="alice")
 
     workers = 6
     barrier = threading.Barrier(workers)

@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Antigravity Agent Vault addon (v0.3.0)."""
+"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.0)."""
 
 from __future__ import annotations
 
@@ -480,7 +480,7 @@ def test_memory_graph_fallback_restricted_to_tool_not_found() -> None:
             return {
                 "total": 1,
                 "entries": [
-                    {"uid": "m1", "ts": "2026-01-01", "scope": "note", "title": "Hello"}
+                    {"uid": "m1", "ts": "2026-01-01", "scope": "journal", "visibility": "private", "title": "Hello"}
                 ],
             }
         if name == "memory_related":
@@ -602,7 +602,7 @@ def test_asset_thumbs_skips_oversized_remote_video(
     mock_dl.assert_not_called()
 
 
-def test_bootstrap_omits_media_token_derives_overview_and_token_zero(
+def test_bootstrap_omits_media_token_derives_overview_and_tool_surface(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = addon_profiles.ProfileStore(tmp_path)
@@ -611,13 +611,50 @@ def test_bootstrap_omits_media_token_derives_overview_and_token_zero(
     monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
     store.upsert_profile("Primary Vault", "http://127.0.0.1:8765", secrets.token_urlsafe(24))
 
-    # Token-Zero contract: only `agent_vault_open` visible to the LLM
     model_visible = [
         t["name"]
         for t in addon_server.MCP_TOOLS
         if ((t.get("_meta") or {}).get("ui") or {}).get("visibility") != ["app"]
     ]
-    assert model_visible == ["agent_vault_open"]
+    app_only = [
+        t["name"]
+        for t in addon_server.MCP_TOOLS
+        if ((t.get("_meta") or {}).get("ui") or {}).get("visibility") == ["app"]
+    ]
+    assert len(model_visible) == 26
+    assert len(app_only) == 20
+    assert "agent_vault_open" in model_visible
+    for expected in (
+        "memory_index",
+        "memory_digest",
+        "memory_search",
+        "memory_get",
+        "memory_around",
+        "memory_related",
+        "memory_graph",
+        "memory_append",
+        "memory_supersede",
+        "memory_link_asset",
+        "memory_unlink_asset",
+        "vault_scopes",
+        "vault_scope_manage",
+        "vault_tags",
+        "vault_tag_manage",
+        "resource_grant",
+        "resource_revoke",
+        "resource_grants",
+        "asset_list",
+        "asset_search",
+        "asset_get",
+        "asset_signed_url",
+        "asset_register",
+        "asset_upload",
+        "asset_download",
+    ):
+        assert expected in model_visible
+    assert "agent_vault_taxonomy_list" in app_only
+    assert "agent_vault_scope_manage" in app_only
+    assert "agent_vault_tag_manage" in app_only
 
     srv = addon_server.AgentVaultMCPAppServer()
     try:
@@ -668,7 +705,7 @@ def test_memory_get_parallelizes_around_and_related() -> None:
 
     def _fake_vault(name: str, args: dict[str, object]) -> dict[str, object]:
         if name == "memory_get":
-            return {"uid": "m1", "ts": "2026-01-01", "scope": "note", "title": "T", "body": "B"}
+            return {"uid": "m1", "ts": "2026-01-01", "scope": "journal", "visibility": "private", "title": "T", "body": "B"}
         if name == "memory_around":
             barrier.wait()
             return {"entries": [{"uid": "m1", "title": "T", "ts": "2026-01-01", "is_target": True}]}
@@ -692,12 +729,12 @@ def test_addon_versions_synced() -> None:
     state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.3.0"
-    assert addon_server.APP_VERSION == "0.3.0"
-    assert addon_client.CLIENT_VERSION == "0.3.0"
-    assert pkg_json["version"] == "0.3.0"
-    assert "'0.3.0'" in state_js
-    assert "'0.3.0'" in app_js
+    assert plugin_json["version"] == "0.4.0"
+    assert addon_server.APP_VERSION == "0.4.0"
+    assert addon_client.CLIENT_VERSION == "0.4.0"
+    assert pkg_json["version"] == "0.4.0"
+    assert "'0.4.0'" in state_js
+    assert "'0.4.0'" in app_js
 
 
 def test_write_private_file_and_download_without_os_fchmod(
@@ -1125,6 +1162,7 @@ def test_package_addon_zip_deterministic_and_clean(tmp_path: Path) -> None:
             "agent-vault/mcp_config.json",
             "agent-vault/README.md",
             "agent-vault/assets/logo.svg",
+            "agent-vault/skills/agent-vault/SKILL.md",
             "agent-vault/ui/dist/agent-vault.html",
             "agent-vault/mcp_server/server.py",
             "agent-vault/mcp_server/profiles.py",
@@ -1140,3 +1178,203 @@ def test_package_addon_zip_deterministic_and_clean(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="does not match expected version"):
         packager.package_addon(ADDON_ROOT, tmp_path / "run3", expected_version="0.0.0-mismatch")
+
+
+def test_agent_tool_proxy_and_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    store.upsert_profile("Primary Vault", "http://127.0.0.1:8765", secrets.token_urlsafe(24))
+
+    srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def _fake_call(name: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+            args_dict = dict(arguments or {})
+            calls.append((name, args_dict))
+            if name == "vault_scopes":
+                return {"scopes": [{"name": "journal", "description": "Daily notes", "memory_count": 2}]}
+            if name == "vault_tags":
+                return {"tags": [{"tag": "python", "memory_count": 1, "asset_count": 2, "total_count": 3}]}
+            return {"ok": True, "tool": name}
+
+        addon_server._VAULT_ENTRY_CACHE.set("cached", {"uid": "cached"})
+        with patch.object(addon_server, "_vault_call", side_effect=_fake_call):
+            _t, is_err, digest = srv.execute_tool("memory_digest", {"budget": 400})
+            assert is_err is False and digest == {"ok": True, "tool": "memory_digest"}
+            assert addon_server._VAULT_ENTRY_CACHE.get("cached") is not None
+
+            _t, is_err, _app = srv.execute_tool(
+                "memory_append",
+                {"title": "T", "body": "B", "scope": "journal"},
+            )
+            assert is_err is False
+            assert addon_server._VAULT_ENTRY_CACHE.get("cached") is None
+
+            _t, is_err, tax = srv.execute_tool("agent_vault_taxonomy_list", {})
+            assert is_err is False and tax is not None
+            assert tax["supported"] is True
+            assert tax["scopes"][0]["name"] == "journal"
+            assert tax["tags"][0]["asset_count"] == 2
+
+            addon_server._VAULT_ENTRY_CACHE.set("cached2", {"uid": "cached2"})
+            _t, is_err, _sc = srv.execute_tool("agent_vault_scope_manage", {"action": "create", "name": "research"})
+            assert is_err is False
+            assert addon_server._VAULT_ENTRY_CACHE.get("cached2") is None
+
+            addon_server._VAULT_ENTRY_CACHE.set("cached3", {"uid": "cached3"})
+            _t, is_err, _tg = srv.execute_tool("agent_vault_tag_manage", {"action": "create", "tag": "docs"})
+            assert is_err is False
+            assert addon_server._VAULT_ENTRY_CACHE.get("cached3") is None
+
+        # Graceful fallback when server does not yet expose vault_scopes/vault_tags
+        with patch.object(
+            addon_server,
+            "_vault_call",
+            side_effect=addon_client.ToolNotFoundError("Unknown tool: vault_scopes"),
+        ):
+            _t, is_err, tax_fb = srv.execute_tool("agent_vault_taxonomy_list", {})
+            assert is_err is False and tax_fb is not None
+            assert tax_fb["supported"] is False
+    finally:
+        srv.close()
+
+
+def test_asset_upload_file_path_and_download_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    payload = b"binary-asset-payload-123456"
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    src_file = tmp_path / "photo.bin"
+    src_file.write_bytes(payload)
+
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    addon_server._reset_active_profile_state()
+
+    upload_seen: dict[str, object] = {}
+
+    class _AssetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            if self.path == "/assets/upload":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                upload_seen["content_type"] = self.headers.get("Content-Type", "")
+                upload_seen["has_payload"] = payload in body
+                resp = json.dumps(
+                    {
+                        "collection": "public",
+                        "rel_path": "owner/public/photo.bin",
+                        "mime_type": "application/octet-stream",
+                        "sha256": expected_sha,
+                        "size_bytes": len(payload),
+                    }
+                ).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == "/assets/signed/ok":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/assets/signed/bad":
+                bad = b"corrupted"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(bad)))
+                self.end_headers()
+                self.wfile.write(bad)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _AssetHandler)
+    origin = f"http://127.0.0.1:{http_srv.server_address[1]}"
+    thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    thread.start()
+
+    store.upsert_profile("Local Vault", origin, secrets.token_urlsafe(24))
+    app_srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        signed_flags: list[bool] = []
+        reg_captured: list[dict[str, object]] = []
+
+        def _fake_vault_call(name: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+            args_dict = dict(arguments or {})
+            if name == "asset_register":
+                reg_captured.append(args_dict)
+                return {"uid": "ast-1", "collection": args_dict["collection"], "visibility": args_dict["visibility"]}
+            if name == "asset_get":
+                return {
+                    "uid": "ast-1",
+                    "collection": "public",
+                    "visibility": "public",
+                    "media": [{"media_id": 7, "rel_path": "owner/public/photo.bin", "sha256": expected_sha}],
+                }
+            if name == "asset_signed_url":
+                signed_flags.append(bool(args_dict.get("public_only")))
+                suffix = "bad" if args_dict.get("public_only") else "ok"
+                return {"url": f"{origin}/assets/signed/{suffix}"}
+            raise AssertionError(f"Unexpected call {name}")
+
+        with patch.object(addon_server, "_vault_call", side_effect=_fake_vault_call):
+            _txt, is_err, up_res = app_srv.execute_tool(
+                "asset_upload",
+                {
+                    "file_path": str(src_file),
+                    "collection": "public",
+                    "title": "Uploaded Bin",
+                    "visibility": "public",
+                    "tags": ["bin"],
+                },
+            )
+            assert is_err is False and up_res is not None
+            assert upload_seen["has_payload"] is True
+            assert "multipart/form-data" in str(upload_seen["content_type"])
+            assert reg_captured[0]["visibility"] == "public"
+            assert reg_captured[0]["media_items"][0]["rel_path"] == "owner/public/photo.bin"  # type: ignore[index]
+
+            out_ok = tmp_path / "dl_ok.bin"
+            _txt, is_err, dl_res = app_srv.execute_tool(
+                "asset_download",
+                {"uid": "ast-1", "dest_path": str(out_ok), "public_only": False},
+            )
+            assert is_err is False and dl_res is not None
+            assert out_ok.read_bytes() == payload
+            assert dl_res["sha256"] == expected_sha
+            assert signed_flags[-1] is False
+
+            # SHA-256 mismatch deletes file and reports error
+            out_bad = tmp_path / "dl_bad.bin"
+            txt_bad, is_err_bad, _dl_bad = app_srv.execute_tool(
+                "asset_download",
+                {"uid": "ast-1", "dest_path": str(out_bad), "public_only": True},
+            )
+            assert is_err_bad is True
+            assert "SHA-256" in txt_bad
+            assert not out_bad.exists()
+            assert signed_flags[-1] is True
+    finally:
+        app_srv.close()
+        http_srv.shutdown()
+        http_srv.server_close()
+        thread.join(timeout=2)

@@ -340,15 +340,31 @@ jobs:
               assert isinstance(tools, list) and tools, "Expected non-empty tools list"
 
               model_visible = []
+              app_only = []
               for tool in tools:
                   vis = (tool.get("_meta") or {}).get("ui", {}).get("visibility")
-                  if vis != ["app"]:
+                  if vis == ["app"]:
+                      app_only.append(tool["name"])
+                  else:
                       model_visible.append(tool["name"])
 
-              assert model_visible == ["agent_vault_open"], (
-                  f"Expected only ['agent_vault_open'] visible to model, got {model_visible}"
+              required_public = {
+                  "agent_vault_open",
+                  "memory_digest",
+                  "memory_append",
+                  "vault_scopes",
+                  "vault_scope_manage",
+                  "vault_tags",
+                  "vault_tag_manage",
+                  "asset_upload",
+                  "asset_download",
+              }
+              assert required_public.issubset(set(model_visible)), (
+                  f"Missing expected model-visible tools: {sorted(required_public - set(model_visible))}"
               )
-              print(f"Smoke test passed: {len(tools)} total tools, model-visible={model_visible}")
+              assert len(model_visible) == 26, f"Expected 26 model-visible tools, got {len(model_visible)}: {model_visible}"
+              assert len(app_only) == 20, f"Expected 20 app-only tools, got {len(app_only)}: {app_only}"
+              print(f"Smoke test passed: {len(tools)} total tools ({len(model_visible)} model-visible, {len(app_only)} app-only)")
           PY
 
       - name: Package addon zip and smoke-test extracted archive
@@ -375,6 +391,7 @@ jobs:
           with zipfile.ZipFile(zip_path) as zf:
               names = zf.namelist()
               assert names, "Empty addon archive"
+              assert f"{prefix}skills/agent-vault/SKILL.md" in names, "Missing bundled skills/agent-vault/SKILL.md"
               for entry in names:
                   assert entry.startswith(prefix), f"Entry missing prefix {prefix!r}: {entry}"
                   assert "node_modules" not in entry, f"Forbidden node_modules entry: {entry}"
@@ -424,9 +441,14 @@ jobs:
                       for t in tools
                       if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
                   ]
-                  assert model_visible == ["agent_vault_open"], (
-                      f"Expected only ['agent_vault_open'] visible to model, got {model_visible}"
-                  )
+                  app_only = [
+                      t["name"]
+                      for t in tools
+                      if (t.get("_meta") or {}).get("ui", {}).get("visibility") == ["app"]
+                  ]
+                  assert "agent_vault_open" in model_visible
+                  assert len(model_visible) == 26, f"Expected 26 model-visible tools, got {len(model_visible)}"
+                  assert len(app_only) == 20, f"Expected 20 app-only tools, got {len(app_only)}"
                   print(f"Extracted zip smoke test passed: {len(tools)} total tools, archive={zip_path.name}")
           PY
 

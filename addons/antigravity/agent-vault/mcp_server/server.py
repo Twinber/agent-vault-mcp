@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 """
-Agent Vault — Client-Agnostic MCP App Server for Antigravity.
+Agent Vault — Client-Agnostic All-in-One MCP Plugin for Antigravity.
 
-Visualizes any self-hosted Agent Vault MCP server (https://github.com/Twinber/agent-vault-mcp):
-  1. Episodic Memory — hybrid FTS + vector RRF search, private scope toggle,
-     temporal navigation (memory_around), semantic links (memory_related),
-     and an interactive 3D Semantic Constellation graph (pure Canvas 2D).
-  2. Unified Asset Vault — dynamic collections, asset kind filters (image, video,
-     audio, document, code, archive, other), privacy blur toggle, lazy batched
-     thumbnails, high-res image viewer, inline audio, loopback HTTP Range (206)
-     streaming for video (per-file HMAC signed URLs), safe escaped text preview
-     for code/documents, and bi-directional memory ↔ asset links.
-
-Token-Zero design:
-Only `agent_vault_open` is exposed to the LLM; all browsing/search/detail/media
-tools carry `_meta.ui.visibility = ["app"]` (app-only).
+Connects to any self-hosted Agent Vault MCP server (https://github.com/Twinber/agent-vault-mcp)
+via the active in-app profile (`${PLUGIN_DATA}/profiles.json`), providing:
+  1. Interactive Viewer (`agent_vault_open` + app-only UI tools):
+     - Episodic Memory with hybrid FTS + vector RRF search, visibility badges,
+       temporal navigation, semantic links, and a 3D Semantic Constellation graph.
+     - Unified Asset Vault with dynamic collections, kind filters, safe previews,
+       loopback Range (206) streaming, and bi-directional memory <-> asset links.
+     - Visual Taxonomy Manager for per-user scopes and tags.
+  2. Full Agent MCP Toolset (model-visible, routed through the active profile):
+     - Memory, taxonomy (human-confirmation gated), grants, and asset tools
+       including local-file `asset_upload(file_path=...)` and SHA-256 verified
+       `asset_download(...)`.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
@@ -80,7 +80,7 @@ logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 
 def _configure_stdio_utf8() -> None:
@@ -296,6 +296,25 @@ def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict
         return cli.call_tool(tool_name, arguments or {})
 
 
+def _vault_upload_file(file_path: Path, collection: str) -> dict[str, Any]:
+    cli = _get_vault_client()
+    if cli is None:
+        raise RuntimeError(
+            "No vault profile is connected yet. Connect a vault in Agent Vault first."
+        )
+    failed_token = str(getattr(cli, "token", "") or "")
+    try:
+        return cli.upload_file(file_path, collection)
+    except UnauthorizedError as exc:
+        if _try_refresh_active_token(failed_token):
+            refreshed_cli = _get_vault_client()
+            if refreshed_cli is not None:
+                return refreshed_cli.upload_file(file_path, collection)
+        raise RuntimeError(
+            "Authentication failed (HTTP 401). Reconnect this vault profile or update its token."
+        ) from exc
+
+
 def _is_unknown_param_error(err: Exception) -> bool:
     msg = str(err).lower()
     return any(
@@ -452,7 +471,7 @@ def _memory_entry_from_index(r: dict[str, Any]) -> dict[str, Any]:
         "uid": r["uid"],
         "ts": r["ts"],
         "scope": r["scope"],
-        "is_private": bool(r.get("is_private", False)),
+        "visibility": str(r.get("visibility") or "private"),
         "status": str(r.get("status") or "active"),
         "supersedes_uid": r.get("supersedes_uid") or None,
         "superseded_by_uid": r.get("superseded_by_uid") or None,
@@ -469,7 +488,6 @@ def memory_list(
     query: str = "",
     limit: int = DEFAULT_PAGE_SIZE,
     offset: int = 0,
-    exclude_private: bool = False,
     include_superseded: bool = False,
     tag: str = "",
 ) -> dict[str, Any]:
@@ -489,7 +507,6 @@ def memory_list(
             "limit": min(req_limit, 50),
             "mode": "relevant",
             "scope": scope_arg,
-            "exclude_private": exclude_private,
         }
         if include_superseded:
             search_args["include_superseded"] = True
@@ -505,7 +522,7 @@ def memory_list(
                 "uid": r["uid"],
                 "ts": r["ts"],
                 "scope": r["scope"],
-                "is_private": bool(r.get("is_private", False)),
+                "visibility": str(r.get("visibility") or "private"),
                 "status": str(r.get("status") or "active"),
                 "supersedes_uid": r.get("supersedes_uid") or None,
                 "superseded_by_uid": r.get("superseded_by_uid") or None,
@@ -525,7 +542,7 @@ def memory_list(
         has_more = False
         if req_offset == 0:
             try:
-                idx_meta = _vault_call("memory_index", {"limit": 1, "offset": 0, "exclude_private": exclude_private})
+                idx_meta = _vault_call("memory_index", {"limit": 1, "offset": 0})
                 scope_counts = idx_meta.get("scopes") or {}
                 scopes = [
                     {"scope": k, "count": int(v)}
@@ -544,7 +561,6 @@ def memory_list(
             args: dict[str, Any] = {
                 "limit": page_n,
                 "offset": cur_offset,
-                "exclude_private": exclude_private,
             }
             if scope_arg:
                 args["scope"] = scope_arg
@@ -651,7 +667,7 @@ def memory_get(uid: str, *, io_pool: ThreadPoolExecutor | None = None) -> dict[s
                     "kind": infer_entry_kind(a),
                     "ts": str(a.get("ts") or ""),
                     "role": str(a.get("role") or "attachment"),
-                    "is_private": bool(a.get("is_private", False)),
+                    "visibility": str(a.get("visibility") or "private"),
                     "media_count": int(a.get("media_count", 1)),
                     "primary_media_id": a.get("primary_media_id"),
                     "primary_mime_type": str(a.get("primary_mime_type") or ""),
@@ -669,7 +685,7 @@ def memory_get(uid: str, *, io_pool: ThreadPoolExecutor | None = None) -> dict[s
                         "kind": "other",
                         "ts": str(link.get("created_at") or ""),
                         "role": str(link.get("role") or "attachment"),
-                        "is_private": False,
+                        "visibility": "private",
                         "media_count": 0,
                         "primary_media_id": None,
                         "primary_mime_type": "",
@@ -682,7 +698,7 @@ def memory_get(uid: str, *, io_pool: ThreadPoolExecutor | None = None) -> dict[s
             "uid": row["uid"],
             "ts": row["ts"],
             "scope": row["scope"],
-            "is_private": bool(row.get("is_private", False)),
+            "visibility": str(row.get("visibility") or "private"),
             "status": str(row.get("status") or "active"),
             "supersedes_uid": row.get("supersedes_uid") or None,
             "superseded_by_uid": row.get("superseded_by_uid") or None,
@@ -714,7 +730,7 @@ def _filter_graph_payload(payload: dict[str, Any], scope: str | None) -> dict[st
         edges = list(all_edges)
     scope_counts: dict[str, int] = {}
     for n in nodes:
-        sc = n.get("scope") or "note"
+        sc = n.get("scope") or "journal"
         scope_counts[sc] = scope_counts.get(sc, 0) + 1
     scopes = [
         {"scope": k, "count": v}
@@ -755,7 +771,7 @@ def memory_graph(
                     "ts": n["ts"],
                     "scope": n["scope"],
                     "title": n["title"],
-                    "is_private": bool(n.get("is_private", False)),
+                    "visibility": str(n.get("visibility") or "private"),
                 }
                 for n in res["nodes"]
             ]
@@ -791,7 +807,7 @@ def memory_graph(
             "ts": n["ts"],
             "scope": n["scope"],
             "title": n["title"],
-            "is_private": bool(n.get("is_private", False)),
+            "visibility": str(n.get("visibility") or "private"),
         }
         for n in raw_nodes
     ]
@@ -879,7 +895,7 @@ def asset_list(
                 "uid": r["uid"],
                 "collection": r["collection"],
                 "kind": infer_entry_kind(r),
-                "is_private": bool(r.get("is_private", False)),
+                "visibility": str(r.get("visibility") or "private"),
                 "ts": r["ts"],
                 "title": r["title"],
                 "excerpt": _excerpt(r.get("description", ""), 130),
@@ -934,7 +950,7 @@ def asset_list(
                 "uid": r["uid"],
                 "collection": r["collection"],
                 "kind": infer_entry_kind(r),
-                "is_private": bool(r.get("is_private", False)),
+                "visibility": str(r.get("visibility") or "private"),
                 "ts": r["ts"],
                 "title": r["title"],
                 "excerpt": "",
@@ -1018,12 +1034,12 @@ def asset_get(uid: str) -> dict[str, Any]:
             linked_memories.append(
                 {
                     "uid": str(m["uid"]),
-                    "scope": str(m.get("scope") or "note"),
+                    "scope": str(m.get("scope") or "journal"),
                     "title": str(m.get("title") or m["uid"]),
                     "ts": str(m.get("ts") or ""),
                     "role": str(m.get("role") or "attachment"),
                     "status": str(m.get("status") or "active"),
-                    "is_private": bool(m.get("is_private", False)),
+                    "visibility": str(m.get("visibility") or "private"),
                 }
             )
     return {
@@ -1031,7 +1047,7 @@ def asset_get(uid: str) -> dict[str, Any]:
             "uid": row["uid"],
             "collection": row["collection"],
             "kind": entry_kind,
-            "is_private": bool(row.get("is_private", False)),
+            "visibility": str(row.get("visibility") or "private"),
             "ts": row["ts"],
             "title": row["title"],
             "description": row.get("description", ""),
@@ -1233,13 +1249,258 @@ def asset_media_data(
     }
 
 
+def taxonomy_list(*, io_pool: ThreadPoolExecutor | None = None) -> dict[str, Any]:
+    """Fetch per-user scopes and tags (with memory + asset counts) from the remote vault."""
+    def _fetch_scopes() -> dict[str, Any]:
+        return _vault_call("vault_scopes", {})
+
+    def _fetch_tags() -> dict[str, Any]:
+        return _vault_call("vault_tags", {"limit": 200})
+
+    try:
+        if io_pool is not None:
+            f_sc = io_pool.submit(_fetch_scopes)
+            f_tg = io_pool.submit(_fetch_tags)
+            sc_res = f_sc.result()
+            tg_res = f_tg.result()
+        else:
+            sc_res = _fetch_scopes()
+            tg_res = _fetch_tags()
+    except ToolNotFoundError:
+        return {
+            "supported": False,
+            "scopes": [],
+            "tags": [],
+            "error": (
+                "The connected Agent Vault server does not support per-user taxonomy "
+                "management yet. Upgrade the server to enable Scopes and Tags management."
+            ),
+        }
+    except RuntimeError as exc:
+        if "requires 'admin' scope" in str(exc):
+            return {
+                "supported": False,
+                "scopes": [],
+                "tags": [],
+                "error": (
+                    "The connected Agent Vault server does not support per-user taxonomy "
+                    "management yet (legacy server rejected unknown tool 'vault_scopes'). "
+                    "Upgrade the server to v0.6.4+ to enable Scopes and Tags management."
+                ),
+            }
+        raise
+
+    return {
+        "supported": True,
+        "scopes": list(sc_res.get("scopes") or []),
+        "tags": list(tg_res.get("tags") or []),
+        "error": "",
+    }
+
+
+def scope_manage(
+    action: str,
+    name: str,
+    description: str = "",
+    target_name: str | None = None,
+) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "action": action,
+        "name": name,
+        "description": description or "",
+    }
+    if target_name is not None and str(target_name).strip():
+        args["target_name"] = str(target_name).strip()
+    res = _vault_call("vault_scope_manage", args)
+    clear_all_caches()
+    return res
+
+
+def tag_manage(
+    action: str,
+    tag: str,
+    description: str = "",
+    target_tag: str | None = None,
+) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "action": action,
+        "tag": tag,
+        "description": description or "",
+    }
+    if target_tag is not None and str(target_tag).strip():
+        args["target_tag"] = str(target_tag).strip()
+    res = _vault_call("vault_tag_manage", args)
+    clear_all_caches()
+    return res
+
+
+def asset_download_local(
+    uid: str,
+    dest_path: str | None = None,
+    media_index: int = 0,
+    public_only: bool = False,
+) -> dict[str, Any]:
+    """Download a cataloged asset file locally with SHA-256 verification."""
+    clean_uid = str(uid or "").strip()
+    if not clean_uid:
+        raise ValueError("uid is required")
+    entry = _vault_call("asset_get", {"uid": clean_uid})
+    media_list = entry.get("media") or []
+    if not media_list:
+        raise RuntimeError(f"No media files attached to asset '{clean_uid}'")
+    idx = int(media_index or 0)
+    if idx < 0 or idx >= len(media_list):
+        raise ValueError(f"media_index {idx} out of range (0..{len(media_list) - 1})")
+    media = media_list[idx]
+    media_id = int(media["media_id"])
+    expected_sha = str(media.get("sha256") or "").strip().lower()
+    rel_name = Path(str(media.get("rel_path") or f"asset_{media_id}")).name or f"asset_{media_id}"
+
+    signed = _vault_call(
+        "asset_signed_url",
+        {"media_id": media_id, "public_only": bool(public_only)},
+    )
+    cli = _get_vault_client()
+    if cli is None:
+        raise RuntimeError("Agent Vault client unavailable")
+
+    if dest_path and str(dest_path).strip():
+        dest = Path(str(dest_path)).expanduser().resolve()
+    else:
+        dl_dir = DATA_DIR / "downloads"
+        ensure_private_dir(dl_dir)
+        dest = (dl_dir / rel_name).resolve()
+
+    cli.download_signed(signed["url"], dest)
+
+    digest = hashlib.sha256()
+    with open(dest, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    actual_sha = digest.hexdigest().lower()
+    if expected_sha and actual_sha != expected_sha:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"SHA-256 verification failed for '{clean_uid}': expected {expected_sha}, got {actual_sha}"
+        )
+
+    return {
+        "uid": str(entry.get("uid") or clean_uid),
+        "collection": str(entry.get("collection") or ""),
+        "visibility": str(entry.get("visibility") or "private"),
+        "local_path": str(dest),
+        "sha256": actual_sha,
+        "size_bytes": dest.stat().st_size,
+        "public_only": bool(public_only),
+    }
+
+
+def asset_upload_proxy(args: dict[str, Any]) -> dict[str, Any]:
+    """Upload an asset via local file_path (HTTP multipart + asset_register) or inline MCP args."""
+    file_path_raw = args.get("file_path")
+    content_text = args.get("content_text")
+    content_base64 = args.get("content_base64")
+    has_file = file_path_raw is not None and str(file_path_raw).strip() != ""
+    has_inline = (content_text is not None) or (content_base64 is not None)
+
+    if has_file and has_inline:
+        raise ValueError("Provide either file_path OR one of content_text/content_base64, not both")
+
+    if not has_file:
+        res = _vault_call("asset_upload", args)
+        clear_all_caches()
+        return res
+
+    src = Path(str(file_path_raw)).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"File not found: {src}")
+    collection = str(args.get("collection") or "public").strip() or "public"
+    up = _vault_upload_file(src, collection)
+
+    reg_title = str(args.get("title") or "").strip() or src.name
+    role = str(args.get("role") or "file").strip() or "file"
+    mime_type = str(args.get("mime_type") or up.get("mime_type") or "").strip() or "application/octet-stream"
+    reg_args: dict[str, Any] = {
+        "title": reg_title,
+        "collection": str(up.get("collection") or collection),
+        "description": str(args.get("description") or ""),
+        "media_items": [
+            {
+                "rel_path": up["rel_path"],
+                "role": role,
+                "label": str(args.get("label") or reg_title),
+                "mime_type": mime_type,
+            }
+        ],
+        "visibility": str(args.get("visibility") or "private"),
+    }
+    if args.get("tags") is not None:
+        reg_args["tags"] = args["tags"]
+    if args.get("kind") is not None:
+        reg_args["kind"] = args["kind"]
+    if args.get("ts") is not None:
+        reg_args["ts"] = args["ts"]
+    if args.get("memory_uid") is not None:
+        reg_args["memory_uid"] = args["memory_uid"]
+
+    reg = _vault_call("asset_register", reg_args)
+    clear_all_caches()
+    return {**reg, "upload": up, "registered": reg}
+
+
 def _normalize_tag_filter(raw: str | None) -> str | None:
     return normalize_tag_filter(raw)
 
 
 # ============================================================================
-# MCP Tools & Protocol Server (Token-Zero: 1 public tool + 17 app-only tools)
+# MCP Tools & Protocol Server (26 model-visible tools + 20 app-only UI tools)
 # ============================================================================
+
+_MUTATING_AGENT_TOOLS = frozenset(
+    {
+        "memory_append",
+        "memory_supersede",
+        "memory_link_asset",
+        "memory_unlink_asset",
+        "vault_scope_manage",
+        "vault_tag_manage",
+        "asset_register",
+        "asset_upload",
+        "resource_grant",
+        "resource_revoke",
+    }
+)
+
+_PROXIED_AGENT_TOOLS = frozenset(
+    {
+        "memory_index",
+        "memory_digest",
+        "memory_search",
+        "memory_get",
+        "memory_around",
+        "memory_related",
+        "memory_graph",
+        "memory_append",
+        "memory_supersede",
+        "memory_link_asset",
+        "memory_unlink_asset",
+        "vault_scopes",
+        "vault_scope_manage",
+        "vault_tags",
+        "vault_tag_manage",
+        "resource_grant",
+        "resource_revoke",
+        "resource_grants",
+        "asset_list",
+        "asset_search",
+        "asset_get",
+        "asset_signed_url",
+        "asset_register",
+    }
+)
 
 MCP_TOOLS = [
     {
@@ -1302,7 +1563,6 @@ MCP_TOOLS = [
                 "query": {"type": "string"},
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
-                "exclude_private": {"type": "boolean"},
                 "include_superseded": {"type": "boolean"},
                 "tag": {"type": "string"},
             },
@@ -1483,6 +1743,393 @@ MCP_TOOLS = [
             "properties": {"profile_id": {"type": "string"}},
         },
         "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_taxonomy_list",
+        "description": "App-only: lists per-user scopes and tags (with memory and asset counts) for the active vault profile.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_scope_manage",
+        "description": "App-only: creates, updates, merges, or deletes a scope for the active vault profile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "name"],
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "update", "merge", "delete"]},
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "target_name": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_tag_manage",
+        "description": "App-only: creates, updates, merges, or deletes a tag for the active vault profile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "tag"],
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "update", "merge", "delete"]},
+                "tag": {"type": "string"},
+                "description": {"type": "string"},
+                "target_tag": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    # ------------------------------------------------------------------------
+    # Model-visible Agent MCP Tools (routed through the active vault profile)
+    # ------------------------------------------------------------------------
+    {
+        "name": "memory_index",
+        "description": "Return a fast, low-token index of memories (total count, scopes breakdown, top_tags, and uid/ts/scope/title list without bodies).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 30},
+                "offset": {"type": "integer", "default": 0},
+                "scope": {"type": "string"},
+                "include_superseded": {"type": "boolean", "default": False},
+                "tag": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "memory_digest",
+        "description": "Return a compact startup pulse of episodic memory (1 random older active memory + up to 3 recent active memories).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "budget": {"type": "integer", "default": 400},
+            },
+        },
+    },
+    {
+        "name": "memory_search",
+        "description": "Search episodic memory using hybrid FTS + vector RRF (falls back to lexical if embeddings are unavailable).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "default": 8},
+                "mode": {
+                    "type": "string",
+                    "enum": ["relevant", "hybrid", "semantic", "lexical", "recent"],
+                    "default": "relevant",
+                },
+                "scope": {"type": "string"},
+                "include_superseded": {"type": "boolean", "default": False},
+                "tag": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "memory_get",
+        "description": "Retrieve the full content of a memory entry by UID or unique prefix, including version lineage, tags, and linked assets.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uid"],
+            "properties": {"uid": {"type": "string"}},
+        },
+    },
+    {
+        "name": "memory_around",
+        "description": "Retrieve chronological context entries surrounding a target memory UID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uid"],
+            "properties": {
+                "uid": {"type": "string"},
+                "window": {"type": "integer", "default": 2},
+                "include_superseded": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "memory_related",
+        "description": "Retrieve semantically linked memories from the memory graph (or live kNN fallback).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uid"],
+            "properties": {
+                "uid": {"type": "string"},
+                "limit": {"type": "integer", "default": 5},
+                "min_similarity": {"type": "number", "default": 0.35},
+                "include_superseded": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "memory_graph",
+        "description": "Return visible memory nodes and deduplicated semantic graph edges in a single query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string"},
+                "limit": {"type": "integer", "default": 300},
+                "min_similarity": {"type": "number", "default": 0.45},
+                "max_edges_per_node": {"type": "integer", "default": 4},
+                "include_superseded": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "memory_append",
+        "description": "Append a new episodic memory idempotently (timestamps normalized to UTC). Scope and tags are strictly enforced per user; call vault_scopes and vault_tags first.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "body", "scope"],
+            "properties": {
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "scope": {"type": "string"},
+                "ts": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+                "on_duplicate": {"type": "string", "enum": ["warn", "skip", "allow"], "default": "warn"},
+                "dedup_threshold": {"type": "number"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "visibility": {"type": "string", "enum": ["private", "shared", "public"], "default": "private"},
+            },
+        },
+    },
+    {
+        "name": "memory_supersede",
+        "description": "Create a new active revision superseding an existing memory without overwriting history. Preserves lineage, tags, grants, and asset links.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target_uid"],
+            "properties": {
+                "target_uid": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "scope": {"type": "string"},
+                "ts": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "attach_asset_uids": {"type": "array", "items": {"type": "string"}},
+                "detach_asset_uids": {"type": "array", "items": {"type": "string"}},
+                "replace_assets": {"type": "boolean", "default": False},
+                "visibility": {"type": "string", "enum": ["private", "shared", "public"]},
+            },
+        },
+    },
+    {
+        "name": "memory_link_asset",
+        "description": "Link an existing memory to an existing cataloged asset by UID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["memory_uid", "asset_uid"],
+            "properties": {
+                "memory_uid": {"type": "string"},
+                "asset_uid": {"type": "string"},
+                "role": {"type": "string", "enum": ["origin", "attachment", "reference"], "default": "attachment"},
+            },
+        },
+    },
+    {
+        "name": "memory_unlink_asset",
+        "description": "Remove a link between a memory and an asset.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["memory_uid", "asset_uid"],
+            "properties": {
+                "memory_uid": {"type": "string"},
+                "asset_uid": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "vault_scopes",
+        "description": "List allowed scopes and their descriptions for the active vault user.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "vault_scope_manage",
+        "description": "Manage the active user's scopes (action: create, update, merge, delete). CRITICAL: NEVER call this tool without first asking the human user and receiving explicit confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "name"],
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "update", "merge", "delete"]},
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "target_name": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "vault_tags",
+        "description": "List the active user's allowed tags with combined memory_count and asset_count.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "vault_tag_manage",
+        "description": "Manage the active user's allowed tags across memories and assets (action: create, update, merge, delete). CRITICAL: NEVER call this tool without first asking the human user and receiving explicit confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "tag"],
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "update", "merge", "delete"]},
+                "tag": {"type": "string"},
+                "description": {"type": "string"},
+                "target_tag": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "resource_grant",
+        "description": "Grant explicit read or write access on a memory or asset to another principal by slug (owner or admin only).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["resource_type", "resource_uid", "principal_slug"],
+            "properties": {
+                "resource_type": {"type": "string", "enum": ["memory", "asset"]},
+                "resource_uid": {"type": "string"},
+                "principal_slug": {"type": "string"},
+                "permission": {"type": "string", "enum": ["read", "write"], "default": "read"},
+            },
+        },
+    },
+    {
+        "name": "resource_revoke",
+        "description": "Revoke explicit access on a memory or asset from a principal by slug (owner or admin only).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["resource_type", "resource_uid", "principal_slug"],
+            "properties": {
+                "resource_type": {"type": "string", "enum": ["memory", "asset"]},
+                "resource_uid": {"type": "string"},
+                "principal_slug": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "resource_grants",
+        "description": "List explicit access grants on a memory or asset (owner or admin only).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["resource_type", "resource_uid"],
+            "properties": {
+                "resource_type": {"type": "string", "enum": ["memory", "asset"]},
+                "resource_uid": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "asset_list",
+        "description": "List cataloged assets, optionally filtered by collection, tag, or kind.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "collection": {"type": "string"},
+                "tag": {"type": "string"},
+                "kind": {"type": "string"},
+                "limit": {"type": "integer", "default": 20},
+                "offset": {"type": "integer", "default": 0},
+            },
+        },
+    },
+    {
+        "name": "asset_search",
+        "description": "Search cataloged assets using hybrid FTS + vector search with optional collection, kind, and tag filters.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "collection": {"type": "string"},
+                "kind": {"type": "string"},
+                "tag": {"type": "string"},
+                "limit": {"type": "integer", "default": 10},
+            },
+        },
+    },
+    {
+        "name": "asset_get",
+        "description": "Retrieve full metadata, visibility, tags, linked memories, and attached media descriptors for an asset UID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uid"],
+            "properties": {"uid": {"type": "string"}},
+        },
+    },
+    {
+        "name": "asset_signed_url",
+        "description": "Generate an expiring HMAC-signed HTTPS URL to download a cataloged media file. Set public_only=true for public exports (requires visibility='public').",
+        "inputSchema": {
+            "type": "object",
+            "required": ["media_id"],
+            "properties": {
+                "media_id": {"type": "integer"},
+                "public_only": {"type": "boolean", "default": False},
+                "ttl_seconds": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "asset_register",
+        "description": "Register an asset referencing files already stored in the vault assets directory. Standalone assets do not create synthetic memories; pass memory_uid to link explicitly.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "collection", "media_items"],
+            "properties": {
+                "title": {"type": "string"},
+                "collection": {"type": "string"},
+                "media_items": {"type": "array", "items": {"type": "object"}},
+                "description": {"type": "string", "default": ""},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "ts": {"type": "string"},
+                "kind": {"type": "string"},
+                "memory_uid": {"type": "string"},
+                "visibility": {"type": "string", "enum": ["private", "shared", "public"], "default": "private"},
+            },
+        },
+    },
+    {
+        "name": "asset_upload",
+        "description": "Upload and register an asset from either a local file_path (multipart HTTP upload + asset_register) OR inline content_text / content_base64 (with filename). Standalone assets do not create synthetic memories.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Local file path to upload via HTTP POST /assets/upload"},
+                "filename": {"type": "string", "description": "Required when using content_text or content_base64"},
+                "collection": {"type": "string", "default": "public"},
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string"},
+                "role": {"type": "string", "default": "file"},
+                "label": {"type": "string"},
+                "memory_uid": {"type": "string"},
+                "content_text": {"type": "string"},
+                "content_base64": {"type": "string"},
+                "mime_type": {"type": "string"},
+                "ts": {"type": "string"},
+                "visibility": {"type": "string", "enum": ["private", "shared", "public"], "default": "private"},
+            },
+        },
+    },
+    {
+        "name": "asset_download",
+        "description": "Download a cataloged asset to a local path with SHA-256 verification. Set public_only=true when exporting for public websites (hard-blocked unless visibility='public').",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uid"],
+            "properties": {
+                "uid": {"type": "string"},
+                "dest_path": {"type": "string"},
+                "media_index": {"type": "integer", "default": 0},
+                "public_only": {"type": "boolean", "default": False},
+            },
+        },
     },
 ]
 
@@ -1702,7 +2349,6 @@ class AgentVaultMCPAppServer:
                     query=args.get("query") or "",
                     limit=args.get("limit") or DEFAULT_PAGE_SIZE,
                     offset=args.get("offset") or 0,
-                    exclude_private=bool(args.get("exclude_private", False)),
                     include_superseded=bool(args.get("include_superseded", False)),
                     tag=args.get("tag") or "",
                 )
@@ -1857,6 +2503,47 @@ class AgentVaultMCPAppServer:
                 if was_active:
                     _reset_active_profile_state()
                 return json.dumps({"ok": True, "was_active": was_active}), False, {"was_active": was_active, "profiles": data}
+
+            if name == "agent_vault_taxonomy_list":
+                data = taxonomy_list(io_pool=self._io_pool)
+                return json.dumps({"ok": True, "supported": data["supported"]}), False, data
+
+            if name == "agent_vault_scope_manage":
+                data = scope_manage(
+                    action=str(args.get("action") or ""),
+                    name=str(args.get("name") or ""),
+                    description=str(args.get("description") or ""),
+                    target_name=args.get("target_name"),
+                )
+                return json.dumps({"ok": True}), False, data
+
+            if name == "agent_vault_tag_manage":
+                data = tag_manage(
+                    action=str(args.get("action") or ""),
+                    tag=str(args.get("tag") or ""),
+                    description=str(args.get("description") or ""),
+                    target_tag=args.get("target_tag"),
+                )
+                return json.dumps({"ok": True}), False, data
+
+            if name == "asset_upload":
+                data = asset_upload_proxy(args)
+                return json.dumps(data, ensure_ascii=False), False, data
+
+            if name == "asset_download":
+                data = asset_download_local(
+                    uid=str(args.get("uid") or ""),
+                    dest_path=args.get("dest_path"),
+                    media_index=int(args.get("media_index") or 0),
+                    public_only=bool(args.get("public_only", False)),
+                )
+                return json.dumps(data, ensure_ascii=False), False, data
+
+            if name in _PROXIED_AGENT_TOOLS:
+                data = _vault_call(name, args)
+                if name in _MUTATING_AGENT_TOOLS:
+                    clear_all_caches()
+                return json.dumps(data, ensure_ascii=False), False, data
 
             return f"Unknown tool: {name}", True, None
         except Exception as err:

@@ -48,8 +48,12 @@ import {
   openProfileModal,
   setProfilesState,
 } from './profilesView.js';
+import {
+  bindTaxonomyEvents,
+  configureTaxonomyView,
+} from './taxonomyView.js';
 
-export const UI_VERSION = '0.3.0';
+export const UI_VERSION = '0.4.0';
 
 let searchDebounce = null;
 
@@ -59,7 +63,6 @@ function syncFilterVisibility() {
   el.filtersAssets.classList.toggle('hidden', runtime.activeTab !== 'assets');
   const isConst = runtime.activeTab === 'memory' && state.memory.viewMode === 'constellation';
   el.btnMemIncludeHistory?.classList.toggle('active', state.memory.includeHistory);
-  el.btnMemHidePrivate?.classList.toggle('active', state.memory.hidePrivate);
   el.btnMemConstellation?.classList.toggle('active', isConst);
 
   const isAssets = runtime.activeTab === 'assets';
@@ -176,7 +179,14 @@ configureProfilesView({
   },
 });
 
+configureTaxonomyView({
+  onTaxonomyChanged: async () => {
+    await bootstrap(true);
+  },
+});
+
 bindProfilesEvents();
+bindTaxonomyEvents();
 
 function isAuthErrorMessage(msg) {
   const s = String(msg || '').toLowerCase();
@@ -321,13 +331,6 @@ el.btnMemIncludeHistory?.addEventListener('click', () => runSafe('History filter
   state.memory.includeHistory = !state.memory.includeHistory;
   syncFilterVisibility();
   return fetchMemoryList(true);
-}));
-el.btnMemHidePrivate?.addEventListener('click', () => runSafe('Privacy toggle failed', () => {
-  state.memory.hidePrivate = !state.memory.hidePrivate;
-  syncFilterVisibility();
-  renderMemoryList();
-  if (state.memory.viewMode === 'constellation') return openConstellation();
-  return undefined;
 }));
 el.btnMemConstellation?.addEventListener('click', () => {
   if (state.memory.viewMode === 'constellation') {

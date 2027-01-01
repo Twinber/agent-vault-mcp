@@ -71,7 +71,7 @@ export const constState = {
 
 const scopeColorMap = new Map();
 function scopeColor(scope) {
-  const key = scope || 'note';
+  const key = scope || 'journal';
   if (scopeColorMap.has(key)) return scopeColorMap.get(key);
   let h = 0;
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
@@ -136,7 +136,7 @@ function buildConstellationLayout(rawNodes, rawEdges) {
   if (layoutKey === constState.layoutKey && constState.nodes.length === rawNodes.length) {
     return;
   }
-  const scopes = [...new Set(rawNodes.map((n) => n.scope || 'note'))];
+  const scopes = [...new Set(rawNodes.map((n) => n.scope || 'journal'))];
   const anchorMap = new Map();
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
   scopes.forEach((sc, idx) => {
@@ -156,7 +156,7 @@ function buildConstellationLayout(rawNodes, rawEdges) {
   });
 
   const nodes = rawNodes.map((n, idx) => {
-    const anchor = anchorMap.get(n.scope || 'note') || { x: 0, y: 0, z: 0 };
+    const anchor = anchorMap.get(n.scope || 'journal') || { x: 0, y: 0, z: 0 };
     const phi = Math.acos(1 - 2 * (((idx * 37) % Math.max(1, rawNodes.length)) + 0.5) / Math.max(1, rawNodes.length));
     const theta = idx * 2.39996;
     const jitterR = 26 + ((idx * 19) % 58);
@@ -189,7 +189,7 @@ function buildConstellationLayout(rawNodes, rawEdges) {
     const cool = 1 - iter / 50;
     for (let i = 0; i < N; i++) {
       const u = nodes[i];
-      const anchor = anchorMap.get(u.scope || 'note') || { x: 0, y: 0, z: 0 };
+      const anchor = anchorMap.get(u.scope || 'journal') || { x: 0, y: 0, z: 0 };
       u.vx += (anchor.x - u.x) * 0.015;
       u.vy += (anchor.y - u.y) * 0.015;
       u.vz += (anchor.z - u.z) * 0.015;
@@ -427,7 +427,6 @@ function renderConstellationCard(node) {
       <button class="const-card-close" id="btn-const-card-close" type="button" title="Close">✕</button>
     </div>
     <div style="font-size:13.5px;font-weight:700;line-height:1.35">${escapeHtml(node.title)}</div>
-    ${node.is_private ? '<span class="priv-badge" style="align-self:flex-start">🔒 Private</span>' : ''}
     ${neighbors.length ? `
       <div class="related-sub" style="margin-top:4px">Connections (${neighbors.length}):</div>
       <div class="const-card-neighbors">
@@ -551,7 +550,7 @@ export async function openConstellation() {
     const data = res?.structuredContent;
     if (!data) return;
     state.memory.graph = data;
-    const visibleNodes = state.memory.hidePrivate ? (data.nodes || []).filter((n) => !n.is_private) : (data.nodes || []);
+    const visibleNodes = data.nodes || [];
     const visSet = new Set(visibleNodes.map((n) => n.uid));
     const visibleEdges = (data.edges || []).filter((e) => visSet.has(e.source) && visSet.has(e.target));
 

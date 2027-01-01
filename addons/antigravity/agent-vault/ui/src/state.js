@@ -1,7 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { BoundedMap, escapeHtml } from './utils.js';
 
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.4.0';
 export const app = new App({ name: 'Agent Vault', version: APP_VERSION }, {});
 
 export const thumbCache = new BoundedMap(200);
@@ -29,7 +29,6 @@ export const state = {
     scope: 'all',
     tag: '',
     query: '',
-    hidePrivate: false,
     includeHistory: false,
     viewMode: 'list', // 'list' | 'constellation'
     degraded: null,
@@ -67,7 +66,21 @@ export const el = {
   tabs: document.querySelectorAll('.tab-btn'),
   badgeMemory: document.getElementById('badge-memory'),
   badgeAssets: document.getElementById('badge-assets'),
+  btnTaxonomy: document.getElementById('btn-taxonomy'),
   btnRefresh: document.getElementById('btn-refresh'),
+  taxonomyModal: document.getElementById('taxonomy-modal'),
+  btnTaxonomyClose: document.getElementById('btn-taxonomy-close'),
+  taxStatus: document.getElementById('tax-status'),
+  taxScopeForm: document.getElementById('tax-scope-form'),
+  taxScopeName: document.getElementById('tax-scope-name'),
+  taxScopeDesc: document.getElementById('tax-scope-desc'),
+  taxScopeSubmit: document.getElementById('tax-scope-submit'),
+  taxScopesList: document.getElementById('tax-scopes-list'),
+  taxTagForm: document.getElementById('tax-tag-form'),
+  taxTagName: document.getElementById('tax-tag-name'),
+  taxTagDesc: document.getElementById('tax-tag-desc'),
+  taxTagSubmit: document.getElementById('tax-tag-submit'),
+  taxTagsList: document.getElementById('tax-tags-list'),
   profileSwitcher: document.getElementById('profile-switcher'),
   btnProfileMenu: document.getElementById('btn-profile-menu'),
   profileDropdown: document.getElementById('profile-dropdown'),
@@ -95,7 +108,6 @@ export const el = {
   filtersAssets: document.getElementById('filters-assets'),
   memScope: document.getElementById('mem-scope'),
   btnMemIncludeHistory: document.getElementById('btn-mem-include-history'),
-  btnMemHidePrivate: document.getElementById('btn-mem-hide-private'),
   btnMemConstellation: document.getElementById('btn-mem-constellation'),
   memoryTagsRibbon: document.getElementById('memory-tags-ribbon'),
   assetColSeg: document.getElementById('asset-col-seg'),

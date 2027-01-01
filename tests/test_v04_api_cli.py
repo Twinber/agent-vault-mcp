@@ -22,7 +22,7 @@ from agent_vault_mcp.config import Settings
 
 
 class FakeMemoryStore:
-    """In-memory mock matching the frozen v0.4.0 MemoryStore / PostgresMemoryStore contract."""
+    """In-memory mock matching the clean MemoryStore / PostgresMemoryStore contract."""
 
     def __init__(self) -> None:
         self.embedder = None
@@ -30,8 +30,19 @@ class FakeMemoryStore:
         self.entries: dict[str, dict[str, Any]] = {}
         self.by_idem: dict[str, str] = {}
         self.links: list[dict[str, Any]] = []
-        self.tags_vocab: dict[str, dict[str, Any]] = {}
+        self.user_scopes: dict[str, dict[str, str]] = {}
+        self.user_tags: dict[str, dict[str, str]] = {}
         self._seq = 0
+
+    def _ensure_scopes(self, owner_id: str) -> dict[str, str]:
+        if owner_id not in self.user_scopes:
+            self.user_scopes[owner_id] = {
+                "journal": "Daily logs",
+                "technical": "Technical guides",
+                "project": "Projects",
+                "personal": "Personal context",
+            }
+        return self.user_scopes[owner_id]
 
     def _next_uid(self) -> str:
         self._seq += 1
@@ -43,11 +54,75 @@ class FakeMemoryStore:
     def integrity_check(self) -> bool:
         return True
 
+    def list_scopes(self, owner_id: str = "default") -> dict[str, Any]:
+        scopes = self._ensure_scopes(owner_id)
+        items = [
+            {"name": k, "description": v, "memory_count": 0, "created_at": "2026-06-01T00:00:00Z"}
+            for k, v in sorted(scopes.items())
+        ]
+        return {"count": len(items), "scopes": items}
+
+    def create_scope(self, owner_id: str, name: str, description: str = "") -> dict[str, Any]:
+        scopes = self._ensure_scopes(owner_id)
+        if name in scopes:
+            raise ValueError(f"Scope '{name}' already exists")
+        scopes[name] = description
+        return {"created": True, "name": name, "description": description, "created_at": "2026-06-01T00:00:00Z"}
+
+    def update_scope(self, owner_id: str, name: str, description: str) -> dict[str, Any]:
+        scopes = self._ensure_scopes(owner_id)
+        if name not in scopes:
+            raise ValueError(f"Scope '{name}' not found")
+        scopes[name] = description
+        return {"updated": True, "name": name, "description": description}
+
+    def merge_scope(self, owner_id: str, source_name: str, target_name: str) -> dict[str, Any]:
+        scopes = self._ensure_scopes(owner_id)
+        if target_name not in scopes:
+            raise ValueError(f"Target scope '{target_name}' does not exist")
+        updated = 0
+        for e in self.entries.values():
+            if e.get("owner_id") == owner_id and e["scope"] == source_name:
+                e["scope"] = target_name
+                updated += 1
+        scopes.pop(source_name, None)
+        return {"source_scope": source_name, "target_scope": target_name, "memories_updated": updated}
+
+    def delete_scope(self, owner_id: str, name: str) -> dict[str, Any]:
+        scopes = self._ensure_scopes(owner_id)
+        if any(e.get("owner_id") == owner_id and e["scope"] == name for e in self.entries.values()):
+            raise ValueError(f"Cannot delete scope '{name}'")
+        scopes.pop(name, None)
+        return {"deleted": True, "name": name}
+
+    def validate_tags(self, raw_tags: list[str] | None, *, owner_id: str = "default") -> list[str]:
+        if not raw_tags:
+            return []
+        allowed = self.user_tags.get(owner_id, {})
+        missing = [t for t in raw_tags if t not in allowed]
+        if missing:
+            raise ValueError(f"Unknown tag(s): {missing}")
+        return list(raw_tags)
+
+    def create_tag(self, owner_id: str, tag: str, description: str = "") -> dict[str, Any]:
+        tags = self.user_tags.setdefault(owner_id, {})
+        if tag in tags:
+            raise ValueError(f"Tag '{tag}' already exists")
+        tags[tag] = description
+        return {"created": True, "tag": tag, "description": description, "created_at": "2026-06-01T00:00:00Z"}
+
+    def update_tag(self, owner_id: str, tag: str, description: str) -> dict[str, Any]:
+        tags = self.user_tags.setdefault(owner_id, {})
+        if tag not in tags:
+            raise ValueError(f"Tag '{tag}' not found")
+        tags[tag] = description
+        return {"updated": True, "tag": tag, "description": description}
+
     def append(
         self,
         title: str,
         body: str,
-        scope: str = "note",
+        scope: str = "journal",
         ts: str | None = None,
         idempotency_key: str | None = None,
         src: str = "mcp",
@@ -80,9 +155,10 @@ class FakeMemoryStore:
         uid = self._next_uid()
         entry = {
             "uid": uid,
-            "ts": ts or "2026-06-01",
+            "ts": ts or "2026-06-01T00:00:00Z",
             "scope": scope,
-            "is_private": scope == "private",
+            "owner_id": owner_id,
+            "visibility": visibility,
             "title": title,
             "body": body,
             "src": src,
@@ -95,9 +171,6 @@ class FakeMemoryStore:
         self.entries[uid] = entry
         if idempotency_key:
             self.by_idem[idempotency_key] = uid
-        for t in entry["tags"]:
-            self.tags_vocab.setdefault(t, {"tag": t, "status": "proposed", "canonical_tag": t, "count": 0})
-            self.tags_vocab[t]["count"] += 1
         return {"created": True, "uid": uid, "ts": entry["ts"], "scope": scope, "tags": entry["tags"]}
 
     def supersede(
@@ -158,7 +231,6 @@ class FakeMemoryStore:
         limit: int = 30,
         offset: int = 0,
         scope: str | None = None,
-        exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
         principal_id: str | None = None,
@@ -171,7 +243,6 @@ class FakeMemoryStore:
                     "limit": limit,
                     "offset": offset,
                     "scope": scope,
-                    "exclude_private": exclude_private,
                     "include_superseded": include_superseded,
                     "tag": tag,
                 },
@@ -182,7 +253,6 @@ class FakeMemoryStore:
             for e in self.entries.values()
             if (include_superseded or e["status"] == "active")
             and (scope is None or e["scope"] == scope)
-            and (not exclude_private or not e["is_private"])
             and (tag is None or tag in e["tags"])
         ]
         return {"total": len(rows), "entries": rows[offset : offset + limit], "scopes": {}}
@@ -190,12 +260,11 @@ class FakeMemoryStore:
     def digest(
         self,
         budget: int = 400,
-        exclude_private: bool = False,
         *,
         principal_id: str | None = None,
         is_admin: bool = False,
     ) -> dict[str, Any]:
-        self.calls.append(("digest", {"budget": budget, "exclude_private": exclude_private}))
+        self.calls.append(("digest", {"budget": budget}))
         return {"count": 0, "digest": []}
 
     def search(
@@ -204,7 +273,6 @@ class FakeMemoryStore:
         limit: int = 8,
         mode: str = "relevant",
         scope: str | None = None,
-        exclude_private: bool = False,
         include_superseded: bool = False,
         tag: str | None = None,
         principal_id: str | None = None,
@@ -218,7 +286,6 @@ class FakeMemoryStore:
                     "limit": limit,
                     "mode": mode,
                     "scope": scope,
-                    "exclude_private": exclude_private,
                     "include_superseded": include_superseded,
                     "tag": tag,
                 },
@@ -260,7 +327,6 @@ class FakeMemoryStore:
         uid: str,
         limit: int = 5,
         min_similarity: float = 0.35,
-        exclude_private: bool = False,
         include_superseded: bool = False,
         principal_id: str | None = None,
         is_admin: bool = False,
@@ -272,7 +338,6 @@ class FakeMemoryStore:
                     "uid": uid,
                     "limit": limit,
                     "min_similarity": min_similarity,
-                    "exclude_private": exclude_private,
                     "include_superseded": include_superseded,
                 },
             )
@@ -336,7 +401,6 @@ class FakeMemoryStore:
                         "ts": e["ts"],
                         "role": lk["role"],
                         "status": e["status"],
-                        "is_private": e["is_private"],
                     }
                 )
         return out
@@ -346,27 +410,52 @@ class FakeMemoryStore:
 
     def list_tags(
         self,
-        status: str | None = None,
         limit: int = 50,
         *,
+        owner_id: str | None = None,
         principal_id: str | None = None,
         is_admin: bool = False,
+        extra_tag_counts: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        self.calls.append(("list_tags", {"status": status, "limit": limit}))
-        items = [v for v in self.tags_vocab.values() if status is None or v["status"] == status]
+        self.calls.append(("list_tags", {"limit": limit, "owner_id": owner_id, "extra_tag_counts": extra_tag_counts}))
+        tags = self.user_tags.get(owner_id or "default", {})
+        all_names = sorted(set(tags.keys()) | set((extra_tag_counts or {}).keys()))
+        items = [
+            {
+                "tag": t,
+                "description": tags.get(t, ""),
+                "memory_count": sum(1 for e in self.entries.values() if t in e["tags"]),
+                "asset_count": (extra_tag_counts or {}).get(t, 0),
+                "total_count": sum(1 for e in self.entries.values() if t in e["tags"])
+                + (extra_tag_counts or {}).get(t, 0),
+                "created_at": "2026-06-01T00:00:00Z",
+            }
+            for t in all_names
+        ]
         return {"count": len(items[:limit]), "tags": items[:limit]}
 
-    def audit_tags(self, extra_tag_counts: dict[str, int] | None = None) -> dict[str, Any]:
-        self.calls.append(("audit_tags", {"extra_tag_counts": extra_tag_counts}))
-        return {"memory_tags": len(self.tags_vocab), "extra_tag_counts": extra_tag_counts or {}}
+    def merge_tag(self, owner_id: str, old_tag: str, new_tag: str) -> dict[str, Any]:
+        self.calls.append(("merge_tag", {"owner_id": owner_id, "old_tag": old_tag, "new_tag": new_tag}))
+        tags = self.user_tags.setdefault(owner_id, {})
+        if new_tag not in tags:
+            raise ValueError(f"Target tag '{new_tag}' does not exist")
+        tags.pop(old_tag, None)
+        return {"old_tag": old_tag, "new_tag": new_tag, "memories_updated": 1}
 
-    def merge_tag(self, old_tag: str, new_tag: str) -> dict[str, Any]:
-        self.calls.append(("merge_tag", {"old_tag": old_tag, "new_tag": new_tag}))
-        return {"old_tag": old_tag, "new_tag": new_tag, "updated": 3}
+    def delete_tag(self, owner_id: str, tag: str) -> dict[str, Any]:
+        self.calls.append(("delete_tag", {"owner_id": owner_id, "tag": tag}))
+        self.user_tags.get(owner_id, {}).pop(tag, None)
+        return {"tag": tag, "memories_updated": 1}
 
-    def alias_tag(self, old_tag: str, canonical_tag: str) -> dict[str, Any]:
-        self.calls.append(("alias_tag", {"old_tag": old_tag, "canonical_tag": canonical_tag}))
-        return {"old_tag": old_tag, "canonical_tag": canonical_tag, "status": "alias"}
+    def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]:
+        return {"scanned": len(self.entries), "updated": 0, "pending": 0}
+
+    def purge_asset_origin_memories(self, *, dry_run: bool = False) -> dict[str, int]:
+        matched = [u for u, e in self.entries.items() if e.get("src") == "asset-origin" or e.get("scope") == "asset"]
+        if not dry_run:
+            for u in matched:
+                self.entries.pop(u, None)
+        return {"matched": len(matched), "deleted": 0 if dry_run else len(matched)}
 
 
 class FakeAssetStore:
@@ -452,10 +541,9 @@ class FakeAssetStore:
             "kind": resolved_kind,
             "title": title,
             "description": description,
-            "ts": ts or "2026-06-01",
+            "ts": ts or "2026-06-01T00:00:00Z",
             "tags": list(tags or []),
             "media_count": len(media_items),
-            "is_private": collection == "private",
             "media": [
                 {
                     "media_id": i + 1,
@@ -554,7 +642,6 @@ class FakeAssetStore:
                     "kind": e["kind"],
                     "ts": e["ts"],
                     "media_count": e["media_count"],
-                    "is_private": e["is_private"],
                     "primary_media_id": primary.get("media_id"),
                     "primary_mime_type": primary.get("mime_type"),
                     "primary_rel_path": primary.get("rel_path"),
@@ -574,21 +661,39 @@ class FakeAssetStore:
             for e in self.entries.values()
         ]
 
-    def tag_counts(self, *, principal_id: str | None = None, is_admin: bool = False) -> dict[str, int]:
+    def tag_counts(
+        self,
+        *,
+        owner_id: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, int]:
         counts: dict[str, int] = {}
         for e in self.entries.values():
             for t in e["tags"]:
                 counts[t] = counts.get(t, 0) + 1
         return counts
 
-    def rename_tag(self, old_tag: str, new_tag: str) -> int:
-        self.calls.append(("rename_tag", {"old_tag": old_tag, "new_tag": new_tag}))
+    def rename_tag(self, old_tag: str, new_tag: str, *, owner_id: str | None = None) -> int:
+        self.calls.append(("rename_tag", {"old_tag": old_tag, "new_tag": new_tag, "owner_id": owner_id}))
         updated = 0
         for e in self.entries.values():
             if old_tag in e["tags"]:
                 e["tags"] = sorted({new_tag if t == old_tag else t for t in e["tags"]})
                 updated += 1
         return updated
+
+    def delete_tag(self, tag: str, *, owner_id: str | None = None) -> int:
+        self.calls.append(("delete_tag", {"tag": tag, "owner_id": owner_id}))
+        updated = 0
+        for e in self.entries.values():
+            if tag in e["tags"]:
+                e["tags"] = [t for t in e["tags"] if t != tag]
+                updated += 1
+        return updated
+
+    def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]:
+        return {"scanned": len(self.entries), "updated": 0, "pending": 0}
 
     def create_signed_token(
         self,
@@ -637,9 +742,6 @@ def _start_test_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    scope_policy: str = "guided",
-    tag_policy: str = "guided",
-    allowed_scopes: set[str] | None = None,
     max_upload_bytes: int = 2048,
     max_mcp_upload_bytes: int = 1024,
 ) -> tuple[uvicorn.Server, threading.Thread, str, str, FakeMemoryStore, FakeAssetStore]:
@@ -655,9 +757,6 @@ def _start_test_server(
         allowed_hosts=["127.0.0.1:*", "localhost:*"],
         host="127.0.0.1",
         port=port,
-        scope_policy=scope_policy,
-        tag_policy=tag_policy,
-        allowed_scopes=allowed_scopes or {"note", "decision", "asset"},
         max_upload_bytes=max_upload_bytes,
         max_mcp_upload_bytes=max_mcp_upload_bytes,
     )
@@ -700,31 +799,7 @@ def _init_mcp_session(client: httpx.Client, token: str) -> dict[str, str]:
     return mcp_headers
 
 
-def test_create_origin_memory_helper() -> None:
-    mem = FakeMemoryStore()
-    entry = {
-        "uid": "ast-99",
-        "title": "Architecture Diagram",
-        "collection": "public",
-        "kind": "image",
-        "ts": "2026-05-01",
-        "tags": ["arch", "diagram"],
-    }
-    first = server_mod._create_origin_memory(mem, entry, description="System overview.")
-    assert first["created"] is True
-    assert mem.entries[first["uid"]]["scope"] == "asset"
-    assert "image" in mem.entries[first["uid"]]["body"]
-    assert "System overview." in mem.entries[first["uid"]]["body"]
-    assert mem.get_linked_asset_uids() == {"ast-99"}
-    assert mem.links[0]["role"] == "origin"
-
-    # Second call is idempotent via asset-origin:<uid>
-    second = server_mod._create_origin_memory(mem, entry, description="Ignored duplicate.")
-    assert second["created"] is False
-    assert second["uid"] == first["uid"]
-
-
-def test_build_stores_passes_taxonomy_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_stores_passes_max_tags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
 
     class DummyMem:
@@ -741,19 +816,9 @@ def test_build_stores_passes_taxonomy_settings(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(server_mod, "PostgresMemoryStore", DummyMem)
     monkeypatch.setattr(server_mod, "PostgresAssetStore", DummyAst)
 
-    settings_sq = Settings(
-        token="t",
-        data_dir=tmp_path,
-        allowed_scopes={"note", "asset"},
-        scope_policy="strict",
-        tag_policy="strict",
-        max_tags=5,
-    )
+    settings_sq = Settings(token="t", data_dir=tmp_path, max_tags=5)
     _, _, backend_sq = server_mod.build_stores(settings_sq)
     assert backend_sq == "sqlite"
-    assert captured["kwargs"]["allowed_scopes"] == {"note", "asset"}
-    assert captured["kwargs"]["scope_policy"] == "strict"
-    assert captured["kwargs"]["tag_policy"] == "strict"
     assert captured["kwargs"]["max_tags"] == 5
 
     captured.clear()
@@ -761,26 +826,17 @@ def test_build_stores_passes_taxonomy_settings(tmp_path: Path, monkeypatch: pyte
         token="t",
         data_dir=tmp_path,
         database_url="postgresql://user:pass@localhost/db",
-        allowed_scopes={"decision", "asset"},
-        scope_policy="guided",
-        tag_policy="strict",
         max_tags=12,
     )
     _, _, backend_pg = server_mod.build_stores(settings_pg)
     assert backend_pg == "postgres"
-    assert captured["kwargs"]["allowed_scopes"] == {"decision", "asset"}
-    assert captured["kwargs"]["scope_policy"] == "guided"
-    assert captured["kwargs"]["tag_policy"] == "strict"
     assert captured["kwargs"]["max_tags"] == 12
 
 
-def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server, thread, base, token, mem, ast = _start_test_server(
         tmp_path,
         monkeypatch,
-        scope_policy="strict",
-        tag_policy="guided",
-        allowed_scopes={"note", "decision", "asset"},
         max_mcp_upload_bytes=1024,
     )
     try:
@@ -790,7 +846,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
 
             mcp_headers = _init_mcp_session(client, token)
 
-            # tools/list exposes all 17 tools with strict scope enum hints
+            # tools/list exposes all 24 tools (including vault_scopes, vault_scope_manage, vault_tag_manage)
             list_resp = client.post(
                 "/mcp",
                 headers=mcp_headers,
@@ -798,14 +854,19 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             )
             tools = _parse_sse_or_json(list_resp)["result"]["tools"]
             by_name = {t["name"]: t for t in tools}
-            assert len(by_name) == 21
-            append_scope = by_name["memory_append"]["inputSchema"]["properties"]["scope"]
-            assert append_scope["enum"] == ["asset", "decision", "note"]
-            supersede_scope = by_name["memory_supersede"]["inputSchema"]["properties"]["scope"]
-            str_branch = [b for b in supersede_scope["anyOf"] if b.get("type") == "string"][0]
-            assert str_branch["enum"] == ["asset", "decision", "note"]
+            assert len(by_name) == 24
+            assert "vault_scopes" in by_name
+            assert "vault_scope_manage" in by_name
+            assert "vault_tag_manage" in by_name
+            assert "scope" in by_name["memory_append"]["inputSchema"]["required"]
 
-            # asset_upload with content_text auto-creates origin memory
+            # Create allowed tags via vault_tag_manage
+            tm_res = _mcp_call(client, mcp_headers, 25, "vault_tag_manage", {"action": "create", "tag": "design"})
+            assert not tm_res.get("isError")
+            tm_res2 = _mcp_call(client, mcp_headers, 26, "vault_tag_manage", {"action": "create", "tag": "spec"})
+            assert not tm_res2.get("isError")
+
+            # Standalone asset_upload does NOT create a synthetic origin memory
             up_res = _mcp_call(
                 client,
                 mcp_headers,
@@ -817,17 +878,34 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
                     "title": "Design Notes",
                     "description": "Draft spec",
                     "tags": ["design"],
-                    "content_text": "# Hello v0.4.0\n",
+                    "content_text": "# Hello clean vault\n",
                 },
             )
             assert not up_res.get("isError")
             up_payload = json.loads(up_res["content"][0]["text"])
-            assert up_payload["origin_memory_uid"] in mem.entries
+            assert up_payload["linked_memory_uid"] is None
+            assert len(mem.entries) == 0
             assert up_payload["rel_path"] == "admin/public/notes.md"
-            assert up_payload["size_bytes"] == len(b"# Hello v0.4.0\n")
+            assert up_payload["size_bytes"] == len(b"# Hello clean vault\n")
 
-            # asset_upload with multiline base64 & explicit memory_uid
-            explicit_mem = mem.append("Explicit Parent", "Parent body", scope="decision", tags=["spec"])
+            # asset_upload with unknown tag fails BEFORE saving file
+            bad_tag_up = _mcp_call(
+                client,
+                mcp_headers,
+                27,
+                "asset_upload",
+                {
+                    "filename": "should-not-exist.md",
+                    "collection": "public",
+                    "tags": ["unknown-tag"],
+                    "content_text": "nope",
+                },
+            )
+            assert bad_tag_up.get("isError") is True
+            assert not (tmp_path / "assets_root" / "admin" / "public" / "should-not-exist.md").exists()
+
+            # asset_upload with multiline base64 & explicit memory_uid links cleanly
+            explicit_mem = mem.append("Explicit Parent", "Parent body", scope="project", tags=["spec"])
             b64_data = base64.b64encode(b"print('ok')\n").decode("ascii")
             b64_multiline = b64_data[:6] + "\n" + b64_data[6:]
             up2 = _mcp_call(
@@ -843,7 +921,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
                 },
             )
             up2_payload = json.loads(up2["content"][0]["text"])
-            assert up2_payload["origin_memory_uid"] == explicit_mem["uid"]
+            assert up2_payload["linked_memory_uid"] == explicit_mem["uid"]
             assert up2_payload["kind"] == "code"
 
             # asset_upload validation errors
@@ -863,7 +941,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             mg_payload = json.loads(mg["content"][0]["text"])
             assert len(mg_payload["assets"]) == 1
             assert mg_payload["assets"][0]["uid"] == up2_payload["uid"]
-            assert mg_payload["assets"][0]["role"] == "origin"
+            assert mg_payload["assets"][0]["role"] == "attachment"
 
             # asset_get enriches linked memories
             ag = _mcp_call(client, mcp_headers, 11, "asset_get", {"uid": up2_payload["uid"]})
@@ -871,7 +949,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             assert len(ag_payload["memories"]) == 1
             assert ag_payload["memories"][0]["uid"] == explicit_mem["uid"]
 
-            # asset_register auto-creates origin memory when memory_uid omitted
+            # asset_register does NOT create a synthetic memory when memory_uid omitted
             reg = _mcp_call(
                 client,
                 mcp_headers,
@@ -885,7 +963,7 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
                 },
             )
             reg_payload = json.loads(reg["content"][0]["text"])
-            assert reg_payload["origin_memory_uid"] in mem.entries
+            assert reg_payload["linked_memory_uid"] is None
 
             # memory_supersede forwards arguments cleanly
             sup = _mcp_call(
@@ -930,9 +1008,14 @@ def test_mcp_v04_tools_and_strict_scope_schema(tmp_path: Path, monkeypatch: pyte
             )
             assert json.loads(unlink["content"][0]["text"])["removed"] == 1
 
-            # vault_tags & filtered list/search tools
-            vt = _mcp_call(client, mcp_headers, 17, "vault_tags", {"status": "proposed", "limit": 10})
-            assert json.loads(vt["content"][0]["text"])["count"] >= 1
+            # vault_scopes & vault_tags (includes asset_count!)
+            vs = _mcp_call(client, mcp_headers, 28, "vault_scopes", {})
+            assert json.loads(vs["content"][0]["text"])["count"] == 4
+            vt = _mcp_call(client, mcp_headers, 17, "vault_tags", {"limit": 10})
+            vt_payload = json.loads(vt["content"][0]["text"])
+            assert vt_payload["count"] >= 1
+            by_tag = {t["tag"]: t for t in vt_payload["tags"]}
+            assert by_tag["design"]["asset_count"] == 1
 
             _mcp_call(client, mcp_headers, 18, "memory_index", {"include_superseded": True, "tag": "spec"})
             _mcp_call(client, mcp_headers, 19, "memory_search", {"query": "x", "include_superseded": True, "tag": "spec"})
@@ -949,7 +1032,6 @@ def test_http_upload_limits_and_signed_download_headers(tmp_path: Path, monkeypa
     server, thread, base, token, _mem, ast = _start_test_server(
         tmp_path,
         monkeypatch,
-        scope_policy="guided",
         max_upload_bytes=1200,
     )
     try:
@@ -1000,7 +1082,7 @@ def test_http_upload_limits_and_signed_download_headers(tmp_path: Path, monkeypa
             assert r_png.headers["content-disposition"].startswith("inline")
             assert r_png.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
-            # Guided policy documents recommended scopes without locking enum
+            # memory_append requires explicit scope
             mcp_headers = _init_mcp_session(client, token)
             list_resp = client.post(
                 "/mcp",
@@ -1008,9 +1090,7 @@ def test_http_upload_limits_and_signed_download_headers(tmp_path: Path, monkeypa
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             )
             tools = {t["name"]: t for t in _parse_sse_or_json(list_resp)["result"]["tools"]}
-            append_scope = tools["memory_append"]["inputSchema"]["properties"]["scope"]
-            assert "enum" not in append_scope
-            assert "decision" in append_scope["description"]
+            assert "scope" in tools["memory_append"]["inputSchema"]["required"]
     finally:
         server.should_exit = True
         thread.join(timeout=3)
@@ -1037,7 +1117,7 @@ def test_http_upload_post_read_limit_413(tmp_path: Path, monkeypatch: pytest.Mon
         assert resp.json() == {"error": "payload_too_large", "max_bytes": 1024}
 
 
-def test_cli_backfill_and_tags_commands(
+def test_cli_scopes_tags_and_cleanup_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1045,60 +1125,47 @@ def test_cli_backfill_and_tags_commands(
     mem = FakeMemoryStore()
     ast = FakeAssetStore(tmp_path / "assets_root")
 
-    linked_ast = ast.register(
-        title="Already Linked",
-        collection="public",
-        media_items=[{"rel_path": "public/a.png"}],
-        tags=["legacy-tag"],
-    )
-    m = mem.append("Existing Memory", "Already linked", scope="note", tags=["legacy-tag"])
-    mem.link_asset(m["uid"], linked_ast["uid"], role="origin")
-
-    orphan_ast = ast.register(
-        title="Orphan Doc",
-        collection="public",
-        description="Needs origin memory",
-        media_items=[{"rel_path": "public/b.pdf"}],
-        tags=["legacy-tag"],
-    )
-
     monkeypatch.setattr(cli_mod, "build_stores", lambda _s, pool=None: (mem, ast, "sqlite"))
 
-    # 1. Dry run leaves state untouched
-    assert cli_mod.main(["backfill-asset-origins", "--dry-run"]) == 0
-    dry_report = json.loads(capsys.readouterr().out)
-    assert dry_report["dry_run"] is True
-    assert dry_report["total_assets"] == 2
-    assert dry_report["orphan_count"] == 1
-    assert dry_report["created"] == 0
-    assert dry_report["orphans"][0]["uid"] == orphan_ast["uid"]
-    assert len(mem.entries) == 1
+    # 1. scopes list / create / update / merge / delete
+    assert cli_mod.main(["scopes", "list"]) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 4
+    assert cli_mod.main(["scopes", "create", "research", "--description", "Deep studies"]) == 0
+    assert json.loads(capsys.readouterr().out)["created"] is True
+    assert cli_mod.main(["scopes", "update", "research", "--description", "Updated studies"]) == 0
+    assert json.loads(capsys.readouterr().out)["updated"] is True
+    assert cli_mod.main(["scopes", "merge", "research", "technical"]) == 0
+    assert json.loads(capsys.readouterr().out)["target_scope"] == "technical"
 
-    # 2. Live run creates origin memory for orphan only
-    assert cli_mod.main(["backfill-asset-origins"]) == 0
-    live_report = json.loads(capsys.readouterr().out)
-    assert live_report["dry_run"] is False
-    assert live_report["orphan_count"] == 1
-    assert live_report["created"] == 1
-    assert live_report["remaining_orphans"] == 0
-    assert orphan_ast["uid"] in mem.get_linked_asset_uids()
+    # 2. tags create / list / merge / delete
+    assert cli_mod.main(["tags", "create", "legacy-tag"]) == 0
+    capsys.readouterr()
+    assert cli_mod.main(["tags", "create", "modern-tag"]) == 0
+    capsys.readouterr()
+    ast.register(title="Asset", collection="public", media_items=[{"rel_path": "public/a.png"}], tags=["legacy-tag"])
+    mem.append("Mem", "Body", scope="journal", tags=["legacy-tag"], owner_id="default")
 
-    # 3. tags audit passes asset tag counts
-    assert cli_mod.main(["tags", "audit"]) == 0
-    audit_report = json.loads(capsys.readouterr().out)
-    assert audit_report["extra_tag_counts"] == {"legacy-tag": 2}
+    assert cli_mod.main(["tags", "list"]) == 0
+    tags_list = json.loads(capsys.readouterr().out)
+    assert tags_list["tags"][0]["asset_count"] == 1
+    assert tags_list["tags"][0]["memory_count"] == 1
 
-    # 4. tags merge updates both stores
     assert cli_mod.main(["tags", "merge", "legacy-tag", "modern-tag"]) == 0
     merge_report = json.loads(capsys.readouterr().out)
-    assert merge_report["memory"]["updated"] == 3
-    assert merge_report["assets_updated"] == 2
+    assert merge_report["assets_updated"] == 1
 
-    # 5. tags alias delegates cleanly
-    assert cli_mod.main(["tags", "alias", "old-alias", "modern-tag"]) == 0
-    alias_report = json.loads(capsys.readouterr().out)
-    assert alias_report["status"] == "alias"
-    assert alias_report["canonical_tag"] == "modern-tag"
+    assert cli_mod.main(["tags", "delete", "modern-tag"]) == 0
+    del_report = json.loads(capsys.readouterr().out)
+    assert del_report["assets_updated"] == 1
+
+    # 3. purge-asset-origins & normalize-ts
+    mem.append("Syn", "Synthetic", scope="asset", src="asset-origin")
+    assert cli_mod.main(["purge-asset-origins", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched"] == 1
+    assert cli_mod.main(["purge-asset-origins"]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] == 1
+    assert cli_mod.main(["normalize-ts", "--dry-run"]) == 0
+    assert "memory" in json.loads(capsys.readouterr().out)
 
 
 def test_cli_migrate_sqlite_to_pg_legacy_and_v04_schemas(

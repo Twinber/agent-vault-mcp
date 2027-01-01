@@ -119,7 +119,7 @@ def test_memory_v03_migration_is_idempotent_and_preserves_fts(tmp_path: Path) ->
     assert found["results"][0]["status"] == "active"
 
     # New inserts continue triggering FTS5 properly
-    added = store1.append("Fresh Entry", "Brand new indexed term.", scope="note")
+    added = store1.append("Fresh Entry", "Brand new indexed term.", scope="journal")
     assert store2.search("indexed", mode="lexical")["results"][0]["uid"] == added["uid"]
 
 
@@ -192,8 +192,8 @@ def test_asset_v03_migration_backfills_kinds_idempotently(tmp_path: Path) -> Non
                 (cur.lastrowid, f"{col}/{name}", mime),
             )
 
-    AssetStore(db, root, {"private"}, "secret")
-    store = AssetStore(db, root, {"private"}, "secret")
+    AssetStore(db, root, "secret")
+    store = AssetStore(db, root, "secret")
 
     for uid, _col, _name, _mime, expected in samples:
         assert store.get(uid)["kind"] == expected
@@ -202,70 +202,78 @@ def test_asset_v03_migration_backfills_kinds_idempotently(tmp_path: Path) -> Non
     assert store.search("diagram", kind="image")["count"] == 1
 
 
-def test_scope_and_tag_policies_resolution_and_truncation(tmp_path: Path) -> None:
+def test_per_owner_strict_scopes_tags_and_utc_timestamps(tmp_path: Path) -> None:
     db = tmp_path / "memory.db"
-    guided = MemoryStore(
-        db,
-        allowed_scopes={"note", "decision"},
-        scope_policy="guided",
-        tag_policy="guided",
-        max_tags=3,
-    )
+    store = MemoryStore(db, max_tags=3)
 
-    # Empty scope defaults to note; unknown scope warns in guided mode
-    r1 = guided.append("Default scope", "Body one.", scope="", tags=["  #My Tag ", "my-tag", "API_v2", "Database", "Extra"])
-    assert r1["scope"] == "note"
-    assert "scope_warning" not in r1
+    # Default scopes are lazily seeded per owner in English
+    default_scopes = store.list_scopes("alice")
+    assert [s["name"] for s in default_scopes["scopes"]] == ["journal", "personal", "project", "technical"]
+
+    # Creating a scope for alice does not leak to bob
+    store.create_scope("alice", "research", "Deep technical studies")
+    assert "research" in {s["name"] for s in store.list_scopes("alice")["scopes"]}
+    assert "research" not in {s["name"] for s in store.list_scopes("bob")["scopes"]}
+
+    # Strict scope enforcement rejects unknown scopes
+    with pytest.raises(ValueError, match="Unknown scope"):
+        store.append("Bad scope", "Body.", scope="unknown", owner_id="alice")
+    with pytest.raises(ValueError, match="Unknown scope"):
+        store.append("Cross owner", "Body.", scope="research", owner_id="bob")
+
+    # Cannot delete a scope in use; must merge first
+    r_res = store.append("Study", "Notes.", scope="research", ts="2026-06-15T14:30:00+02:00", owner_id="alice")
+    assert r_res["ts"] == "2026-06-15T12:30:00Z"
+    with pytest.raises(ValueError, match="still reference it"):
+        store.delete_scope("alice", "research")
+    merged_sc = store.merge_scope("alice", "research", "technical")
+    assert merged_sc["memories_updated"] == 1
+    assert store.get(r_res["uid"])["scope"] == "technical"
+
+    # Per-owner strict tags with suggestions and truncation
+    store.create_tag("alice", "my-tag", "Sample tag")
+    store.create_tag("alice", "api-v2", "API tag")
+    store.create_tag("alice", "database", "DB tag")
+    store.create_tag("alice", "extra", "Extra tag")
+
+    r1 = store.append(
+        "Tagged",
+        "Body one.",
+        scope="journal",
+        ts="2026-06-16",
+        tags=["  #My Tag ", "my-tag", "API_v2", "Database", "Extra"],
+        owner_id="alice",
+    )
+    assert r1["ts"] == "2026-06-16T00:00:00Z"
     assert r1["tags"] == ["my-tag", "api-v2", "database"]
     assert r1["tags_truncated"] is True
-    assert len(r1["tag_warnings"]) == 3
 
-    r2 = guided.append("Custom scope", "Body two.", scope="experimental", tags=["databas"])
-    assert r2["scope"] == "experimental"
-    assert "scope_warning" in r2
-    assert r2["suggested_tags"]["databas"] == ["database"]
+    with pytest.raises(ValueError, match="database"):
+        store.append("Typo tag", "Body.", scope="journal", tags=["databas"], owner_id="alice")
+    # Bob cannot use Alice's tags
+    with pytest.raises(ValueError, match="Unknown tag"):
+        store.append("Cross tag", "Body.", scope="journal", tags=["database"], owner_id="bob")
 
-    # Register alias and verify resolve_tags rewrites & deduplicates
-    aliased = guided.alias_tag("db-alias", "database")
-    assert aliased == {"alias": "db-alias", "canonical_tag": "database", "status": "alias"}
-    resolved = guided.resolve_tags(["db-alias", "database", "my-tag"], persist=False)
-    assert resolved["tags"] == ["database", "my-tag"]
-
-    # Strict mode rejects unknown scope and unknown tag without mutating tag_vocab
-    strict = MemoryStore(
-        db,
-        allowed_scopes={"note", "decision"},
-        scope_policy="strict",
-        tag_policy="strict",
-        max_tags=4,
-    )
-    with pytest.raises(ValueError, match="Invalid scope"):
-        strict.append("Bad scope", "Body.", scope="unknown")
-
-    before_tags = {t["tag"] for t in strict.list_tags(limit=100)["tags"]}
-    with pytest.raises(ValueError, match="databass"):
-        strict.append("Bad tag", "Body.", scope="note", tags=["database", "databass"])
-    after_tags = {t["tag"] for t in strict.list_tags(limit=100)["tags"]}
-    assert before_tags == after_tags
-
-    # Strict mode accepts known canonical tag and alias
-    ok = strict.append("Strict ok", "Body ok.", scope="decision", tags=["db-alias"])
-    assert ok["created"] is True
-    assert ok["tags"] == ["database"]
+    # Invalid timestamps are rejected
+    with pytest.raises(ValueError, match="Invalid ISO-8601"):
+        store.append("Bad ts", "Body.", scope="journal", ts="not-a-date", owner_id="alice")
 
 
 def test_supersede_chain_asset_inheritance_and_active_filtering(tmp_path: Path) -> None:
     store = MemoryStore(
         tmp_path / "memory.db",
         embedder=FakeEmbedder(),
-        private_scopes={"private"},
         dedup_threshold=0.90,
     )
+    store.create_tag("default", "release")
+    store.create_tag("default", "alpha")
+    store.create_tag("default", "final")
+    store.create_tag("default", "garden")
 
     v1 = store.append(
         title="Rollout plan v1",
         body="Initial deploy rollout window on Tuesday.",
-        scope="decision",
+        scope="technical",
         ts="2026-03-01",
         tags=["release", "alpha"],
     )
@@ -289,8 +297,8 @@ def test_supersede_chain_asset_inheritance_and_active_filtering(tmp_path: Path) 
     )
     assert v2["created"] is True
     assert v2["supersedes_uid"] == v1["uid"]
-    assert v2["ts"] == "2026-03-01"
-    assert v2["scope"] == "decision"
+    assert v2["ts"] == "2026-03-01T00:00:00Z"
+    assert v2["scope"] == "technical"
     assert v2["title"] == "Rollout plan v1"
     assert v2["tags"] == ["alpha", "release"]
     assert v2["asset_uids"] == ["asset_new_3", "asset_origin_1"]
@@ -405,26 +413,28 @@ def test_semantic_dedup_weave_and_related_ignore_superseded(tmp_path: Path) -> N
 
 
 def test_asset_links_index_top_tags_and_tag_governance(tmp_path: Path) -> None:
-    store = MemoryStore(tmp_path / "memory.db", private_scopes={"private"})
-    a = store.append("Alpha note", "Alpha content.", scope="note", tags=["python", "pythn", "shared"])
-    b = store.append("Beta note", "Beta content.", scope="private", tags=["python", "secret-only"])
-    store.append("Gamma note", "Gamma content.", scope="note", tags=["sql"])
+    store = MemoryStore(tmp_path / "memory.db")
+    store.create_tag("default", "python")
+    store.create_tag("default", "pythn")
+    store.create_tag("default", "shared")
+    store.create_tag("default", "secret-only")
+    store.create_tag("default", "sql")
 
-    # Tag filtering and top_tags respecting exclude_private
-    idx_pub = store.index(exclude_private=True)
-    pub_top = {item["tag"]: item["count"] for item in idx_pub["top_tags"]}
-    assert "secret-only" not in pub_top
-    assert pub_top["python"] == 1
+    a = store.append("Alpha note", "Alpha content.", scope="journal", tags=["python", "pythn", "shared"])
+    b = store.append("Beta note", "Beta content.", scope="personal", visibility="private", tags=["python", "secret-only"])
+    store.append("Gamma note", "Gamma content.", scope="journal", tags=["sql"])
 
-    idx_all = store.index(exclude_private=False, tag="PYTHON")
+    idx_other = store.index(principal_id="other-user")
+    other_top = {item["tag"]: item["count"] for item in idx_other["top_tags"]}
+    assert "secret-only" not in other_top
+
+    idx_all = store.index(tag="PYTHON")
     assert idx_all["count"] == 2
     assert {e["uid"] for e in idx_all["entries"]} == {a["uid"], b["uid"]}
 
-    # Search by tag
     s_tag = store.search("content", mode="lexical", tag=" #Shared ")
     assert [r["uid"] for r in s_tag["results"]] == [a["uid"]]
 
-    # Asset link CRUD and reverse lookup
     link_res = store.link_asset(a["uid"], "asset_1", role="reference")
     assert link_res["linked"] is True
     assert link_res["role"] == "reference"
@@ -436,38 +446,44 @@ def test_asset_links_index_top_tags_and_tag_governance(tmp_path: Path) -> None:
     rev = store.get_memory_links_for_asset("asset_1")
     assert len(rev) == 2
     by_uid = {item["uid"]: item for item in rev}
-    assert by_uid[b["uid"]]["is_private"] is True
+    assert by_uid[b["uid"]]["visibility"] == "private"
+    assert "is_private" not in by_uid[b["uid"]]
     assert by_uid[a["uid"]]["role"] == "reference"
 
     assert store.unlink_asset(a["uid"], "asset_1")["unlinked"] is True
     assert store.unlink_asset(a["uid"], "asset_1")["unlinked"] is False
     assert store.get_asset_links(a["uid"]) == []
 
-    # Tag governance: list, audit, merge, chained alias flattening
-    audit = store.audit_tags(extra_tag_counts={"python": 2, "docs": 1})
-    assert audit["total_tags"] >= 5
-    assert "docs" in audit["singletons"]
-    assert any(
-        {p["tag_a"], p["tag_b"]} == {"python", "pythn"} for p in audit["similar_pairs"]
-    )
+    # Tag governance: list_tags (combined memory + asset counts), merge_tag, delete_tag
+    listed = store.list_tags(owner_id="default", extra_tag_counts={"python": 2, "docs": 1})
+    by_tag = {item["tag"]: item for item in listed["tags"]}
+    assert by_tag["python"]["memory_count"] == 2
+    assert by_tag["python"]["asset_count"] == 2
+    assert by_tag["python"]["total_count"] == 4
+    assert by_tag["docs"]["asset_count"] == 1
 
-    store.alias_tag("py-old", "pythn")
-    merged = store.merge_tag("pythn", "python")
+    merged = store.merge_tag("default", "pythn", "python")
     assert merged["memories_updated"] == 1
     assert store.get(a["uid"])["tags"] == ["python", "shared"]
 
-    # py-old alias should now flatten directly to python
-    assert store.resolve_tags(["py-old"], persist=False)["tags"] == ["python"]
+    deleted = store.delete_tag("default", "sql")
+    assert deleted["memories_updated"] == 1
+    assert "sql" not in {t["tag"] for t in store.list_tags(owner_id="default")["tags"]}
 
-    aliases = store.list_tags(status="alias")
-    alias_map = {item["tag"]: item["canonical_tag"] for item in aliases["tags"]}
-    assert alias_map["pythn"] == "python"
-    assert alias_map["py-old"] == "python"
+    # purge_asset_origin_memories dry-run and live
+    store.create_scope("default", "asset", "Legacy synthetic origin")
+    syn = store.append("Legacy photo", "Synthetic origin", scope="asset", src="asset-origin")
+    dry = store.purge_asset_origin_memories(dry_run=True)
+    assert dry == {"matched": 1, "deleted": 0}
+    purged = store.purge_asset_origin_memories(dry_run=False)
+    assert purged == {"matched": 1, "deleted": 1}
+    with pytest.raises(ValueError, match="not found"):
+        store.get(syn["uid"])
 
 
 def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> None:
     root = tmp_path / "assets"
-    store = AssetStore(tmp_path / "assets.db", root, {"private"}, "signing-secret")
+    store = AssetStore(tmp_path / "assets.db", root, "signing-secret")
 
     img_meta = _write_asset_file(root, "public", "photo.png", b"\x89PNG\r\n\x1a\n")
     doc_meta = _write_asset_file(root, "private", "notes.md", b"# Private Notes\n")
@@ -548,12 +564,12 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
     assert set(summaries.keys()) == {a1["uid"], a2["uid"]}
     assert summaries[a1["uid"]]["kind"] == "image"
     assert summaries[a1["uid"]]["primary_media_id"] is not None
-    assert summaries[a2["uid"]]["is_private"] is True
+    assert "is_private" not in summaries[a2["uid"]]
 
     # list_all_minimal ordered chronologically
     minimal = store.list_all_minimal()
     assert len(minimal) == 4
-    assert minimal[0]["ts"] == "2026-04-01"
+    assert minimal[0]["ts"] == "2026-04-01T00:00:00Z"
     assert minimal[-1]["uid"] == a3["uid"]
 
     # tag_counts & rename_tag avoiding PK conflicts

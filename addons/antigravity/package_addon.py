@@ -16,6 +16,7 @@ REQUIRED_FILES = (
     "README.md",
     "assets/logo.svg",
     "mcp_server/server.py",
+    "skills/agent-vault/SKILL.md",
     "ui/dist/agent-vault.html",
 )
 
@@ -50,6 +51,16 @@ def _collect_runtime_files(addon_dir: Path) -> list[str]:
         for entry in mcp_server_dir.glob("*.py"):
             if entry.is_file() and not entry.name.startswith("."):
                 files.add(entry.relative_to(addon_dir).as_posix())
+
+    skills_dir = addon_dir / "skills"
+    if skills_dir.is_dir():
+        for entry in skills_dir.rglob("*"):
+            if not entry.is_file():
+                continue
+            rel_path = entry.relative_to(addon_dir)
+            if any(part.startswith(".") for part in rel_path.parts):
+                continue
+            files.add(rel_path.as_posix())
 
     return sorted(files)
 

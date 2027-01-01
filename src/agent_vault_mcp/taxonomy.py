@@ -6,20 +6,17 @@ import difflib
 import mimetypes
 import re
 import unicodedata
+from datetime import UTC, datetime
 from pathlib import Path
 
-DEFAULT_ALLOWED_SCOPES: tuple[str, ...] = (
-    "note",
-    "decision",
-    "milestone",
-    "project",
-    "technical",
-    "journal",
-    "identity",
-    "asset",
-)
-SCOPE_POLICIES: tuple[str, ...] = ("guided", "strict")
-TAG_POLICIES: tuple[str, ...] = ("guided", "strict")
+DEFAULT_USER_SCOPES: dict[str, str] = {
+    "journal": "Daily logs, session wrap-ups, events, and chronological notes.",
+    "technical": "Reusable technical knowledge: guides, runbooks, configs, bug fixes, and architectural decisions.",
+    "project": "Progress, ideas, milestones, and creative works across personal projects.",
+    "personal": "Personal reflections, identity, family, and long-term life context.",
+}
+MAX_SCOPE_NAME_LENGTH = 48
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ASSET_KINDS: tuple[str, ...] = (
     "image",
     "video",
@@ -208,43 +205,41 @@ _AUDIO_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 
-def normalize_scope(
-    raw: str | None,
-    allowed_scopes: set[str],
-    policy: str = "guided",
-    aliases: dict[str, str] | None = None,
-) -> tuple[str, str | None]:
-    """Normalize a memory scope and validate it against allowed_scopes according to policy.
+def normalize_scope_name(raw: str) -> str:
+    """Normalize a user scope name to lowercase ASCII kebab-case slug."""
+    text = (raw or "").strip().lower()
+    if not text:
+        raise ValueError("Scope name must not be empty")
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    slug = re.sub(r"[^\w]+", "-", ascii_folded, flags=re.UNICODE).replace("_", "-")
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug:
+        raise ValueError(f"Scope name '{raw}' must contain alphanumeric characters")
+    if len(slug) > MAX_SCOPE_NAME_LENGTH:
+        raise ValueError(f"Scope name '{slug}' exceeds {MAX_SCOPE_NAME_LENGTH} characters")
+    return slug
 
-    Returns ``(normalized_scope, warning_message_or_none)``.
-    In ``strict`` policy, unknown scopes raise ``ValueError``.
-    In ``guided`` policy, unknown scopes are preserved with a warning message so existing
-    clients keep working seamlessly.
-    """
-    clean_policy = (policy or "guided").strip().lower()
-    if clean_policy not in SCOPE_POLICIES:
-        clean_policy = "guided"
 
-    allowed = {s.strip().lower() for s in allowed_scopes if s and s.strip()}
-    if not allowed:
-        allowed = set(DEFAULT_ALLOWED_SCOPES)
-
-    clean = (raw or "").strip().lower()
-    if not clean:
-        clean = "note" if "note" in allowed else sorted(allowed)[0]
-
-    if aliases:
-        alias_map = {k.strip().lower(): v.strip().lower() for k, v in aliases.items()}
-        if clean in alias_map:
-            clean = alias_map[clean]
-
-    if clean in allowed:
-        return clean, None
-
-    allowed_csv = ", ".join(sorted(allowed))
-    if clean_policy == "strict":
-        raise ValueError(f"Invalid scope '{clean}'. Allowed scopes: {allowed_csv}")
-    return clean, f"Scope '{clean}' is not in configured allowed scopes ({allowed_csv})."
+def normalize_ts_utc(ts: str | None) -> str:
+    """Normalize an optional ISO-8601 date or timestamp string to UTC YYYY-MM-DDTHH:MM:SSZ."""
+    raw = (ts or "").strip()
+    if not raw:
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if _DATE_ONLY_RE.match(raw):
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ISO-8601 timestamp: '{raw}'") from exc
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    parse_val = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(parse_val)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO-8601 timestamp: '{raw}'") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def normalize_tag(raw: str) -> str:

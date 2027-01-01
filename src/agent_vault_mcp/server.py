@@ -46,9 +46,7 @@ from .http_security import (
     verify_login_csrf,
 )
 from .mcp_tools import (
-    _apply_scope_schema_hint,
     _caller_context,
-    _create_origin_memory,
     _ScopeEnforcementMiddleware,
     create_mcp_server,
 )
@@ -91,9 +89,7 @@ _SIGNED_HEAD_BYTES = 64
 __all__ = [
     "BearerAuthMiddleware",
     "_ScopeEnforcementMiddleware",
-    "_apply_scope_schema_hint",
     "_caller_context",
-    "_create_origin_memory",
     "build_app",
     "build_auth_store",
     "build_stores",
@@ -114,18 +110,13 @@ def build_stores(
             database_url=settings.database_url,
             embedder=embedder,
             embedding_dim=settings.embedding_dim,
-            private_scopes=settings.private_memory_scopes,
             dedup_threshold=settings.dedup_threshold,
-            allowed_scopes=settings.allowed_scopes,
-            scope_policy=settings.scope_policy,
-            tag_policy=settings.tag_policy,
             max_tags=settings.max_tags,
             pool=pg_pool,
         )
         assets: AssetStoreProtocol = PostgresAssetStore(
             database_url=settings.database_url,
             assets_root=settings.assets_root,
-            private_collections=settings.private_collections,
             signing_secret=settings.signing_secret,
             signed_url_ttl=settings.signed_url_ttl,
             max_signed_url_ttl=settings.max_signed_url_ttl,
@@ -138,17 +129,12 @@ def build_stores(
     memory = MemoryStore(
         settings.memory_db_path,
         embedder=embedder,
-        private_scopes=settings.private_memory_scopes,
         dedup_threshold=settings.dedup_threshold,
-        allowed_scopes=settings.allowed_scopes,
-        scope_policy=settings.scope_policy,
-        tag_policy=settings.tag_policy,
         max_tags=settings.max_tags,
     )
     assets = AssetStore(
         db_path=settings.assets_db_path,
         assets_root=settings.assets_root,
-        private_collections=settings.private_collections,
         signing_secret=settings.signing_secret,
         signed_url_ttl=settings.signed_url_ttl,
         max_signed_url_ttl=settings.max_signed_url_ttl,

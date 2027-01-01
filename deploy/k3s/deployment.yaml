@@ -192,7 +192,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:v0.6.3
+          image: ghcr.io/your-org/agent-vault-mcp:v0.6.4
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -212,20 +212,12 @@ spec:
               value: "https://mcp.example.com"
             - name: AGENT_VAULT_ALLOWED_HOSTS
               value: "mcp.example.com,127.0.0.1:*,localhost:*"
-            - name: AGENT_VAULT_PRIVATE_COLLECTIONS
-              value: "private"
             - name: AGENT_VAULT_EMBEDDING_PROVIDER
               value: "model2vec"
             - name: AGENT_VAULT_EMBEDDING_MODEL
               value: "minishlab/potion-multilingual-128M"
             - name: AGENT_VAULT_EMBEDDING_DIM
               value: "256"
-            - name: AGENT_VAULT_ALLOWED_SCOPES
-              value: "note,decision,milestone,project,technical,journal,identity,asset"
-            - name: AGENT_VAULT_SCOPE_POLICY
-              value: "guided"
-            - name: AGENT_VAULT_TAG_POLICY
-              value: "guided"
             - name: AGENT_VAULT_MAX_TAGS
               value: "8"
             - name: AGENT_VAULT_MAX_UPLOAD_BYTES
@@ -354,7 +346,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:v0.6.3
+              image: ghcr.io/your-org/agent-vault-mcp:v0.6.4
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

@@ -60,7 +60,6 @@ def vault_backend(
         ast = AssetStore(
             db_path=db_dir / "assets.db",
             assets_root=assets_root,
-            private_collections={"private"},
             signing_secret="test-signing-secret-v06",
         )
         auth = AuthStore(db_dir / "auth.db")
@@ -78,7 +77,6 @@ def vault_backend(
     ast = PostgresAssetStore(
         database_url=schema_url,
         assets_root=assets_root,
-        private_collections={"private"},
         signing_secret="test-signing-secret-v06",
         embedding_dim=8,
     )
@@ -316,8 +314,8 @@ def test_sqlite_legacy_migration_rebuilds_sha256_unique(tmp_path: Path) -> None:
     assert store.stats()["embedded"] == 1
 
     # Two distinct owners can now store the exact same content.
-    a = store.append("Legacy Title", "Legacy Body", scope="note", owner_id="alice")
-    b = store.append("Legacy Title", "Legacy Body", scope="note", owner_id="bob")
+    a = store.append("Legacy Title", "Legacy Body", scope="journal", owner_id="alice")
+    b = store.append("Legacy Title", "Legacy Body", scope="journal", owner_id="bob")
     assert a["created"] is True
     assert b["created"] is True
     assert a["uid"] != b["uid"]
@@ -369,8 +367,8 @@ def test_postgres_legacy_migration_drops_single_sha256_unique() -> None:
         assert row["owner_id"] == "default"
         assert row["visibility"] == "private"
 
-        a = store.append("Legacy PG", "Body PG", scope="note", owner_id="alice")
-        b = store.append("Legacy PG", "Body PG", scope="note", owner_id="bob")
+        a = store.append("Legacy PG", "Body PG", scope="journal", owner_id="alice")
+        b = store.append("Legacy PG", "Body PG", scope="journal", owner_id="bob")
         assert a["created"] is True
         assert b["created"] is True
         assert a["uid"] != b["uid"]
@@ -385,17 +383,17 @@ def test_store_composite_sha256_and_isolation(vault_backend: tuple[str, Any, Any
     bob = auth.create_principal("bob", display_name="Bob")
 
     # Identical content allowed across different owners, deduplicated per owner.
-    a1 = mem.append("Shared Idea", "Same exact body text", scope="note", owner_id=alice["id"], visibility="private")
-    a2 = mem.append("Shared Idea", "Same exact body text", scope="note", owner_id=alice["id"], visibility="private")
-    b1 = mem.append("Shared Idea", "Same exact body text", scope="note", owner_id=bob["id"], visibility="private")
+    a1 = mem.append("Shared Idea", "Same exact body text", scope="journal", owner_id=alice["id"], visibility="private")
+    a2 = mem.append("Shared Idea", "Same exact body text", scope="journal", owner_id=alice["id"], visibility="private")
+    b1 = mem.append("Shared Idea", "Same exact body text", scope="journal", owner_id=bob["id"], visibility="private")
     assert a1["created"] is True
     assert a2["created"] is False and a2["reason"] == "sha256"
     assert b1["created"] is True
     assert a1["uid"] != b1["uid"]
 
     # Bob creates public and shared memories.
-    bob_pub = mem.append("Bob Public", "Public beacon alpha", scope="note", owner_id=bob["id"], visibility="public")
-    bob_sh = mem.append("Bob Shared", "Shared beacon beta", scope="note", owner_id=bob["id"], visibility="shared")
+    bob_pub = mem.append("Bob Public", "Public beacon alpha", scope="journal", owner_id=bob["id"], visibility="public")
+    bob_sh = mem.append("Bob Shared", "Shared beacon beta", scope="journal", owner_id=bob["id"], visibility="shared")
 
     # Alice cannot read/search/index/digest Bob's private or ungranted shared memories.
     with pytest.raises(PermissionError):
@@ -499,7 +497,9 @@ def test_e2e_http_multiuser_and_remote_cli(
     try:
         auth = app.state.auth_store
         auth.create_principal("alice", display_name="Alice")
-        auth.create_principal("bob", display_name="Bob")
+        bob = auth.create_principal("bob", display_name="Bob")
+        app.state.memory_store.create_tag(bob["id"], "cli", "CLI operations")
+        app.state.memory_store.create_tag(bob["id"], "remote", "Remote vault operations")
         alice_tok = auth.create_token("alice", "alice-laptop", scopes=("read", "write"))["token"]
         bob_tok = auth.create_token("bob", "bob-laptop", scopes=("read", "write"))["token"]
         pair_code = auth.create_pairing_code("bob", "bob-cli", scopes=("read", "write"))["code"]
@@ -511,17 +511,17 @@ def test_e2e_http_multiuser_and_remote_cli(
 
             err, a_priv = _mcp_tool(
                 client, alice_h, "memory_append",
-                {"title": "Alice Private", "body": "Private orchid secret", "scope": "note", "visibility": "private"},
+                {"title": "Alice Private", "body": "Private orchid secret", "scope": "journal", "visibility": "private"},
             )
             assert not err
             err, a_shared = _mcp_tool(
                 client, alice_h, "memory_append",
-                {"title": "Alice Shared", "body": "Shared orchid plan", "scope": "note", "visibility": "shared"},
+                {"title": "Alice Shared", "body": "Shared orchid plan", "scope": "journal", "visibility": "shared"},
             )
             assert not err
             err, a_pub = _mcp_tool(
                 client, alice_h, "memory_append",
-                {"title": "Alice Public", "body": "Public orchid announcement", "scope": "note", "visibility": "public"},
+                {"title": "Alice Public", "body": "Public orchid announcement", "scope": "journal", "visibility": "public"},
             )
             assert not err
             err, a_asset = _mcp_tool(
@@ -869,7 +869,6 @@ def test_v04_to_v06_zero_data_loss_and_transfer_owner(
         ast = AssetStore(
             db_path=ast_db,
             assets_root=assets_root,
-            private_collections={"private"},
             signing_secret="test-mig-secret",
         )
         auth = AuthStore(db_dir / "auth.db")
@@ -1014,7 +1013,6 @@ def test_v04_to_v06_zero_data_loss_and_transfer_owner(
         ast = PostgresAssetStore(
             database_url=db_url,
             assets_root=assets_root,
-            private_collections={"private"},
             signing_secret="test-mig-secret",
             embedding_dim=8,
         )
@@ -1120,7 +1118,7 @@ def test_remote_cli_device_login_flow(
         created = auth_mem.append(
             title="Device Flow Memory",
             body="Accessible via OAuth device login profile",
-            scope="note",
+            scope="journal",
             owner_id=auth.get_principal_by_slug("devuser")["id"],
             visibility="private",
         )
@@ -1223,9 +1221,9 @@ def test_memory_graph_parity_and_isolation(
     assert is_admin_context(full_admin_scope) is True
     assert is_admin_context(None) is False
 
-    a1 = mem.append("Alice Graph One", "alpha star node", scope="note", owner_id=alice["id"], visibility="private")
+    a1 = mem.append("Alice Graph One", "alpha star node", scope="journal", owner_id=alice["id"], visibility="private")
     a2 = mem.append("Alice Graph Two", "alpha comet node", scope="project", owner_id=alice["id"], visibility="private")
-    b1 = mem.append("Bob Graph Secret", "beta hidden node", scope="note", owner_id=bob["id"], visibility="private")
+    b1 = mem.append("Bob Graph Secret", "beta hidden node", scope="journal", owner_id=bob["id"], visibility="private")
 
     with mem._connect() as con:
         if backend == "sqlite":
@@ -1280,6 +1278,6 @@ def test_memory_graph_parity_and_isolation(
     assert g_strict["edge_count"] == 1
 
     # Scope filter restricts nodes and drops cross-scope edges.
-    g_note = mem.graph(is_admin=True, scope="note", min_similarity=0.5)
+    g_note = mem.graph(is_admin=True, scope="journal", min_similarity=0.5)
     assert {n["uid"] for n in g_note["nodes"]} == {a1["uid"], b1["uid"]}
     assert g_note["edge_count"] == 1

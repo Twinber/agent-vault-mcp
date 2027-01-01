@@ -427,7 +427,7 @@ def test_http_auth_scopes_pairing_and_static_token(
                         "method": "tools/call",
                         "params": {
                             "name": "memory_append",
-                            "arguments": {"title": "Denied", "body": "Should fail", "scope": "note"},
+                            "arguments": {"title": "Denied", "body": "Should fail", "scope": "journal"},
                         },
                     },
                 )
@@ -447,7 +447,7 @@ def test_http_auth_scopes_pairing_and_static_token(
                         "method": "tools/call",
                         "params": {
                             "name": "memory_append",
-                            "arguments": {"title": "Allowed", "body": "Created with rw token", "scope": "note"},
+                            "arguments": {"title": "Allowed", "body": "Created with rw token", "scope": "journal"},
                         },
                     },
                 )

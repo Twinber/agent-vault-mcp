@@ -76,7 +76,6 @@ def asset_store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]
         yield AssetStore(
             db_path=tmp_path / "assets.db",
             assets_root=root,
-            private_collections={"private"},
             signing_secret="audit-sec-signing-secret",
             signed_url_ttl=120,
             max_signed_url_ttl=3600,
@@ -91,7 +90,6 @@ def asset_store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]
         yield PostgresAssetStore(
             database_url=_schema_url(TEST_DB_URL, schema),
             assets_root=root,
-            private_collections={"private"},
             signing_secret="audit-sec-signing-secret",
             signed_url_ttl=120,
             max_signed_url_ttl=3600,
@@ -719,7 +717,7 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
             bob_h = _init_mcp(c, bob_tok["token"])
             err, m = _mcp_tool_json(
                 c, alice_h, "memory_append",
-                {"title": "Shared Mem", "body": "Team body", "scope": "note", "visibility": "shared"},
+                {"title": "Shared Mem", "body": "Team body", "scope": "journal", "visibility": "shared"},
             )
             assert not err
             assert not _mcp_tool_json(
@@ -780,7 +778,7 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
                 mem.append(
                     f"GZip bench note {idx} — {'semantic-graph-' * 6}",
                     f"Body content for gzip test #{idx} " * 4,
-                    scope="note",
+                    scope="journal",
                     owner_id=alice["id"],
                     visibility="private",
                 )

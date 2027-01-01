@@ -42,7 +42,7 @@ def test_memory_store_lifecycle(tmp_path: Path) -> None:
     r1 = store.append(
         title="Deploy checkpoint",
         body="Verified Streamable HTTP transport and SQLite WAL mode.",
-        scope="milestone",
+        scope="project",
         ts="2026-01-10",
         idempotency_key="evt-001",
     )
@@ -52,7 +52,7 @@ def test_memory_store_lifecycle(tmp_path: Path) -> None:
     r1_dup = store.append(
         title="Different title",
         body="Different body",
-        scope="milestone",
+        scope="project",
         idempotency_key="evt-001",
     )
     assert r1_dup["created"] is False
@@ -63,16 +63,16 @@ def test_memory_store_lifecycle(tmp_path: Path) -> None:
     r1_hash_dup = store.append(
         title="Deploy checkpoint",
         body="Verified Streamable HTTP transport and SQLite WAL mode.",
-        scope="milestone",
+        scope="project",
     )
     assert r1_hash_dup["created"] is False
     assert r1_hash_dup["reason"] == "sha256"
     assert r1_hash_dup["uid"] == r1["uid"]
 
     # Add additional memories for search, around, and digest
-    r2 = store.append("Garden note", "Planted resilient succulents near the terrace.", scope="note", ts="2026-01-11")
-    r3 = store.append("Audio calibration", "Measured studio loudness at -14 LUFS.", scope="tech", ts="2026-01-12")
-    r4 = store.append("Release day", "Published v0.1.0 container image.", scope="milestone", ts="2026-01-13")
+    r2 = store.append("Garden note", "Planted resilient succulents near the terrace.", scope="journal", ts="2026-01-11")
+    r3 = store.append("Audio calibration", "Measured studio loudness at -14 LUFS.", scope="technical", ts="2026-01-12")
+    r4 = store.append("Release day", "Published v0.1.0 container image.", scope="project", ts="2026-01-13")
 
     search_res = store.search("Streamable HTTP", mode="relevant")
     assert search_res["count"] == 1
@@ -96,7 +96,7 @@ def test_memory_store_lifecycle(tmp_path: Path) -> None:
 
     idx = store.index(limit=10)
     assert idx["total"] == 4
-    assert idx["scopes"]["milestone"] == 2
+    assert idx["scopes"]["project"] == 2
     assert len(idx["entries"]) == 4
     assert "body" not in idx["entries"][0]
 
@@ -109,7 +109,6 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
     store = AssetStore(
         db_path=tmp_path / "assets.db",
         assets_root=tmp_path / "assets",
-        private_collections={"private", "secret"},
         signing_secret="test-signing-secret",
         signed_url_ttl=60,
     )
@@ -127,6 +126,7 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
         collection="public",
         description="Hero artwork for docs",
         tags=["artwork", "banner"],
+        visibility="public",
         media_items=[{"rel_path": pub_up["rel_path"], "role": "image", "label": "Hero"}],
     )
     priv_entry = store.register(
@@ -134,6 +134,7 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
         collection="private",
         description="Personal archive image",
         tags=["personal"],
+        visibility="private",
         media_items=[{"rel_path": priv_up["rel_path"], "role": "image", "label": "Private"}],
     )
 
@@ -142,10 +143,11 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
     assert store.search("Hero artwork")["count"] == 1
 
     priv_full = store.get(priv_entry["uid"])
-    assert priv_full["is_private"] is True
+    assert priv_full["visibility"] == "private"
+    assert "is_private" not in priv_full
     priv_media_id = priv_full["media"][0]["media_id"]
 
-    # Hard block when public_only=True on private collection
+    # Hard block when public_only=True on non-public visibility
     with pytest.raises(PermissionError):
         store.create_signed_token(priv_media_id, public_only=True)
 
@@ -269,7 +271,10 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "memory_supersede",
                 "memory_link_asset",
                 "memory_unlink_asset",
+                "vault_scopes",
+                "vault_scope_manage",
                 "vault_tags",
+                "vault_tag_manage",
                 "asset_list",
                 "asset_search",
                 "asset_get",
@@ -294,7 +299,7 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                         "arguments": {
                             "title": "E2E Memory",
                             "body": "Remote Streamable HTTP test succeeded cleanly.",
-                            "scope": "test",
+                            "scope": "technical",
                             "idempotency_key": "e2e-mem-1",
                         },
                     },
@@ -488,20 +493,19 @@ def _run_postgres_pgvector_hybrid_optional(
     mem_sq.append(
         title="Cuota extraordinaria del edificio",
         body="Pago único de 180 euros para cubrir la póliza del seguro comunitario.",
-        scope="diario",
+        scope="journal",
         ts="2026-12-12",
     )
     mem_sq.append(
         title="Concierto acústico en la playa",
         body="Guitarra eléctrica y voces al atardecer junto al mar.",
-        scope="obra",
+        scope="project",
         ts="2026-12-11",
     )
 
     ast_sq = AssetStore(
         db_path=sqlite_dir / "assets.db",
         assets_root=tmp_path / "assets",
-        private_collections={"private"},
         signing_secret="pg-test-secret",
     )
     up = ast_sq.save_upload("public", "stage.png", b"STAGE_PNG_BYTES", "image/png")
@@ -533,7 +537,6 @@ def _run_postgres_pgvector_hybrid_optional(
     pg_ast = PostgresAssetStore(
         db_url,
         assets_root=tmp_path / "assets",
-        private_collections={"private"},
         signing_secret="pg-test-secret",
         embedder=embedder,
         embedding_dim=256,
@@ -549,7 +552,7 @@ def _run_postgres_pgvector_hybrid_optional(
     pg_mem.append(
         title="Póliza del seguro comunitario",
         body="Pago anual aprobado por los vecinos para cubrir el edificio.",
-        scope="diario",
+        scope="journal",
         ts="2026-12-12",
         on_duplicate="allow",
     )
@@ -563,22 +566,27 @@ def _run_postgres_pgvector_hybrid_optional(
     dup_skip = pg_mem.append(
         title="Póliza del seguro comunitario copia",
         body="Pago anual aprobado por los vecinos para cubrir el edificio.",
-        scope="diario",
+        scope="journal",
         dedup_threshold=0.90,
         on_duplicate="skip",
     )
     assert dup_skip["created"] is False
     assert dup_skip["reason"] == "semantic_duplicate"
 
-    # Private scope exclusion
+    # Private visibility isolation
     priv_res = pg_mem.append(
         title="Nota privada del seguro",
         body="Detalle interno del seguro del edificio.",
-        scope="private",
+        scope="personal",
+        visibility="private",
         on_duplicate="allow",
     )
-    assert priv_res["is_private"] is True
-    assert all(r["scope"] != "private" for r in pg_mem.search("seguro", exclude_private=True)["results"])
+    assert priv_res["visibility"] == "private"
+    assert "is_private" not in priv_res
+    assert all(
+        r["uid"] != priv_res["uid"]
+        for r in pg_mem.search("seguro", principal_id="other-user")["results"]
+    )
 
     # Resilient append + degraded lexical search when embedder fails
     from agent_vault_mcp.embeddings import EmbeddingError

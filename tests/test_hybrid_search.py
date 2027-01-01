@@ -63,13 +63,14 @@ class DownEmbedder:
         raise EmbeddingError("connection refused")
 
 
-def test_sqlite_hybrid_matches_synonyms_and_respects_scope_and_privacy(tmp_path: Path) -> None:
+def test_sqlite_hybrid_matches_synonyms_and_respects_scope_and_visibility(tmp_path: Path) -> None:
     store = MemoryStore(
         tmp_path / "memory.db",
         embedder=FakeEmbedder(),
-        private_scopes={"private", "secret"},
         dedup_threshold=0.99,
     )
+    store.create_scope("default", "ops", "Operations and deployments")
+    store.create_scope("default", "kitchen", "Recipes")
     r_deploy = store.append(
         title="Rollout plan",
         body="Blue-green release scheduled for Friday afternoon.",
@@ -79,8 +80,9 @@ def test_sqlite_hybrid_matches_synonyms_and_respects_scope_and_privacy(tmp_path:
     r_priv = store.append(
         title="Secret deployment key",
         body="Release rotation stored in vault.",
-        scope="private",
+        scope="personal",
         ts="2026-05-02",
+        visibility="private",
     )
     store.append(
         title="Receta tradicional",
@@ -98,16 +100,17 @@ def test_sqlite_hybrid_matches_synonyms_and_respects_scope_and_privacy(tmp_path:
     assert hyb["results"][0]["uid"] == r_deploy["uid"]
     assert "vector" in hyb["results"][0]["matched_by"]
 
-    # Private scope filtered when exclude_private=True
-    sem_all = store.search("despliegue", mode="semantic", exclude_private=False)
-    sem_pub = store.search("despliegue", mode="semantic", exclude_private=True)
-    assert any(r["uid"] == r_priv["uid"] for r in sem_all["results"])
-    assert all(r["uid"] != r_priv["uid"] for r in sem_pub["results"])
+    # Private visibility hidden from other principals
+    sem_owner = store.search("despliegue", mode="semantic", principal_id="default")
+    sem_other = store.search("despliegue", mode="semantic", principal_id="other-user")
+    assert any(r["uid"] == r_priv["uid"] for r in sem_owner["results"])
+    assert all(r["uid"] != r_priv["uid"] for r in sem_other["results"])
 
 
 def test_resilient_append_and_degraded_search_when_embedder_down(tmp_path: Path) -> None:
     db = tmp_path / "memory.db"
     down = MemoryStore(db, embedder=DownEmbedder())
+    down.create_scope("default", "ops", "Operations")
     res = down.append(
         title="Caída de producción",
         body="El servidor principal quedó sin servicio diez minutos.",
@@ -146,6 +149,8 @@ def test_resilient_append_and_degraded_search_when_embedder_down(tmp_path: Path)
 def test_reindex_fills_missing_switches_model_and_stops_on_error(tmp_path: Path) -> None:
     db = tmp_path / "memory.db"
     plain = MemoryStore(db)
+    plain.create_scope("default", "ops", "Operations")
+    plain.create_scope("default", "garden", "Garden logs")
     r_dep = plain.append("Rollout window", "Release cut at midnight.", scope="ops")
     plain.append("Outage report", "Server crash after traffic spike.", scope="ops")
     plain.append("Garden log", "Watered succulents on terrace.", scope="garden")
@@ -178,6 +183,8 @@ def test_semantic_duplicate_warn_skip_and_knn_graph(tmp_path: Path) -> None:
         embedder=FakeEmbedder(),
         dedup_threshold=0.90,
     )
+    store.create_scope("default", "ops", "Operations")
+    store.create_scope("default", "kitchen", "Recipes")
     r1 = store.append("Lanzamiento v1", "Despliegue inicial del sistema en viernes.", scope="ops")
     r2 = store.append("Receta tortilla", "Cocinar patatas con cebolla.", scope="kitchen")
 

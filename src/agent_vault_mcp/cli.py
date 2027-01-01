@@ -25,7 +25,7 @@ from .auth_store import AuthStore
 from .config import Settings
 from .db_pool import pg_conn, pg_repeatable_read_conn, sqlite_conn
 from .remote_cli import register_remote_parser
-from .server import _create_origin_memory, build_app, build_auth_store, build_stores
+from .server import build_app, build_auth_store, build_stores
 
 logger = logging.getLogger(__name__)
 
@@ -481,7 +481,7 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
             ]
     ast_import = ast_any.import_entries(entries)
 
-    # Transfer memory_asset, tag_vocab, memory_link, and memory resource_grant rows
+    # Transfer user_scope, user_tag, memory_asset, memory_link, and memory resource_grant rows
     mem_id_to_uid: dict[int, str] = {}
     with _open_sqlite_ro(mem_db) as con:
         for r in con.execute("SELECT id, uid FROM memory").fetchall():
@@ -502,8 +502,9 @@ def _cmd_migrate_sqlite_to_pg(args: argparse.Namespace) -> int:
                 }
             )
     mem_metadata = {
+        "user_scope": _read_sqlite_table_rows(mem_db, "user_scope"),
+        "user_tag": _read_sqlite_table_rows(mem_db, "user_tag"),
         "memory_asset": _read_sqlite_table_rows(mem_db, "memory_asset"),
-        "tag_vocab": _read_sqlite_table_rows(mem_db, "tag_vocab"),
         "memory_link": translated_links,
         "resource_grant": _read_sqlite_table_rows(mem_db, "resource_grant"),
     }
@@ -586,75 +587,105 @@ def _cmd_weave(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_backfill_asset_origins(args: argparse.Namespace) -> int:
+def _resolve_cli_owner(settings: Settings, owner_arg: str) -> str:
+    raw = (owner_arg or "default").strip()
+    if raw == "default":
+        return "default"
+    try:
+        auth = build_auth_store(settings)
+        principal = auth.get_principal_by_slug(raw) or auth.get_principal_by_id(raw)
+        if principal is not None:
+            return str(principal["id"])
+    except Exception:
+        pass
+    return raw
+
+
+def _cmd_scopes_list(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
-    memory, assets, backend = build_stores(settings)
-    all_assets = assets.list_all_minimal()
-    linked_uids = memory.get_linked_asset_uids()
-    orphans = [entry for entry in all_assets if entry["uid"] not in linked_uids]
-
-    if args.dry_run:
-        report: dict[str, object] = {
-            "dry_run": True,
-            "backend": backend,
-            "total_assets": len(all_assets),
-            "orphan_count": len(orphans),
-            "created": 0,
-            "orphans": [
-                {
-                    "uid": o["uid"],
-                    "collection": o.get("collection"),
-                    "kind": o.get("kind"),
-                    "title": o.get("title"),
-                    "ts": o.get("ts"),
-                }
-                for o in orphans
-            ],
-        }
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-        return 0
-
-    created = 0
-    for entry in orphans:
-        mem = _create_origin_memory(
-            memory,
-            entry,
-            entry.get("description", ""),
-            owner_id=str(entry.get("owner_id") or "default"),
-            visibility=str(entry.get("visibility") or "private"),
-        )
-        if mem.get("created", True):
-            created += 1
-
-    remaining_linked = memory.get_linked_asset_uids()
-    remaining_orphans = sum(1 for entry in all_assets if entry["uid"] not in remaining_linked)
-    report = {
-        "dry_run": False,
-        "backend": backend,
-        "total_assets": len(all_assets),
-        "orphan_count": len(orphans),
-        "created": created,
-        "remaining_orphans": remaining_orphans,
-    }
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    report = memory.list_scopes(owner_id=owner_id)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **report}, indent=2, ensure_ascii=False))
     return 0
 
 
-def _cmd_tags_audit(_args: argparse.Namespace) -> int:
+def _cmd_scopes_create(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.create_scope(owner_id, args.name, description=args.description)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_scopes_update(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.update_scope(owner_id, args.name, description=args.description)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_scopes_merge(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.merge_scope(owner_id, args.old, args.new)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_scopes_delete(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.delete_scope(owner_id, args.name)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_list(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, assets, backend = build_stores(settings)
-    report = memory.audit_tags(extra_tag_counts=assets.tag_counts(is_admin=True))
-    print(json.dumps({"backend": backend, **report}, indent=2, ensure_ascii=False))
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    report = memory.list_tags(
+        limit=args.limit,
+        owner_id=owner_id,
+        extra_tag_counts=assets.tag_counts(owner_id=owner_id),
+    )
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **report}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_create(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.create_tag(owner_id, args.tag, description=args.description)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tags_update(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, _assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    res = memory.update_tag(owner_id, args.tag, description=args.description)
+    print(json.dumps({"backend": backend, "owner_id": owner_id, **res}, indent=2, ensure_ascii=False))
     return 0
 
 
 def _cmd_tags_merge(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, assets, backend = build_stores(settings)
-    mem_res = memory.merge_tag(args.old, args.new)
-    ast_updated = assets.rename_tag(args.old, args.new)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    mem_res = memory.merge_tag(owner_id, args.old, args.new)
+    ast_updated = assets.rename_tag(args.old, args.new, owner_id=owner_id)
     payload = {
         "backend": backend,
+        "owner_id": owner_id,
         "old_tag": args.old,
         "new_tag": args.new,
         "memory": mem_res,
@@ -664,11 +695,52 @@ def _cmd_tags_merge(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_tags_alias(args: argparse.Namespace) -> int:
+def _cmd_tags_delete(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    owner_id = _resolve_cli_owner(settings, args.owner)
+    mem_res = memory.delete_tag(owner_id, args.tag)
+    ast_updated = assets.delete_tag(args.tag, owner_id=owner_id)
+    payload = {
+        "backend": backend,
+        "owner_id": owner_id,
+        "tag": args.tag,
+        "memories_updated": mem_res["memories_updated"],
+        "assets_updated": ast_updated,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_normalize_ts(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(require_token=False)
+    memory, assets, backend = build_stores(settings)
+    mem_res = memory.normalize_timestamps(dry_run=bool(args.dry_run))
+    ast_res = assets.normalize_timestamps(dry_run=bool(args.dry_run))
+    print(
+        json.dumps(
+            {
+                "backend": backend,
+                "dry_run": bool(args.dry_run),
+                "memory": mem_res,
+                "assets": ast_res,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_purge_asset_origins(args: argparse.Namespace) -> int:
     settings = Settings.from_env(require_token=False)
     memory, _assets, backend = build_stores(settings)
-    res = memory.alias_tag(args.old, args.canonical)
-    print(json.dumps({"backend": backend, **res}, indent=2, ensure_ascii=False))
+    res = memory.purge_asset_origin_memories(dry_run=bool(args.dry_run))
+    print(
+        json.dumps(
+            {"backend": backend, "dry_run": bool(args.dry_run), **res},
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -870,35 +942,83 @@ def main(argv: list[str] | None = None) -> int:
     p_weave.add_argument("--min-similarity", type=float, default=0.45, help="Minimum cosine similarity (0..1)")
     p_weave.set_defaults(func=_cmd_weave)
 
-    p_backfill_origins = sub.add_parser(
-        "backfill-asset-origins",
-        help="Create lightweight origin memories for assets that have no linked memory",
-    )
-    p_backfill_origins.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Report orphan assets without creating memories or links",
-    )
-    p_backfill_origins.set_defaults(func=_cmd_backfill_asset_origins)
+    p_scopes = sub.add_parser("scopes", help="Manage per-owner strict memory scopes")
+    scopes_sub = p_scopes.add_subparsers(dest="scopes_command", required=True)
 
-    p_tags = sub.add_parser("tags", help="Audit and govern shared tag vocabulary")
+    p_sc_list = scopes_sub.add_parser("list", help="List scopes for an owner")
+    p_sc_list.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_sc_list.set_defaults(func=_cmd_scopes_list)
+
+    p_sc_create = scopes_sub.add_parser("create", help="Create a new scope for an owner")
+    p_sc_create.add_argument("name", help="Scope name")
+    p_sc_create.add_argument("--description", default="", help="Scope description")
+    p_sc_create.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_sc_create.set_defaults(func=_cmd_scopes_create)
+
+    p_sc_update = scopes_sub.add_parser("update", help="Update a scope description for an owner")
+    p_sc_update.add_argument("name", help="Scope name")
+    p_sc_update.add_argument("--description", required=True, help="Updated description")
+    p_sc_update.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_sc_update.set_defaults(func=_cmd_scopes_update)
+
+    p_sc_merge = scopes_sub.add_parser("merge", help="Merge an old/legacy scope into an existing target scope")
+    p_sc_merge.add_argument("old", help="Source scope name")
+    p_sc_merge.add_argument("new", help="Target scope name")
+    p_sc_merge.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_sc_merge.set_defaults(func=_cmd_scopes_merge)
+
+    p_sc_del = scopes_sub.add_parser("delete", help="Delete an unused scope for an owner")
+    p_sc_del.add_argument("name", help="Scope name")
+    p_sc_del.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_sc_del.set_defaults(func=_cmd_scopes_delete)
+
+    p_tags = sub.add_parser("tags", help="Manage per-owner strict tags across memories and assets")
     tags_sub = p_tags.add_subparsers(dest="tags_command", required=True)
 
-    p_tags_audit = tags_sub.add_parser("audit", help="Audit tag usage across memories and assets")
-    p_tags_audit.set_defaults(func=_cmd_tags_audit)
+    p_tags_list = tags_sub.add_parser("list", help="List tags with memory and asset counts for an owner")
+    p_tags_list.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_tags_list.add_argument("--limit", type=int, default=100, help="Maximum tags to return")
+    p_tags_list.set_defaults(func=_cmd_tags_list)
+
+    p_tags_create = tags_sub.add_parser("create", help="Create a new allowed tag for an owner")
+    p_tags_create.add_argument("tag", help="Tag name")
+    p_tags_create.add_argument("--description", default="", help="Optional description")
+    p_tags_create.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_tags_create.set_defaults(func=_cmd_tags_create)
+
+    p_tags_update = tags_sub.add_parser("update", help="Update a tag description for an owner")
+    p_tags_update.add_argument("tag", help="Tag name")
+    p_tags_update.add_argument("--description", required=True, help="Updated description")
+    p_tags_update.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_tags_update.set_defaults(func=_cmd_tags_update)
 
     p_tags_merge = tags_sub.add_parser(
         "merge",
-        help="Merge an old tag into a target tag across both memories and assets",
+        help="Merge an old tag into an existing target tag across both memories and assets",
     )
     p_tags_merge.add_argument("old", help="Source tag to merge from")
     p_tags_merge.add_argument("new", help="Target tag to merge into")
+    p_tags_merge.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
     p_tags_merge.set_defaults(func=_cmd_tags_merge)
 
-    p_tags_alias = tags_sub.add_parser("alias", help="Register an alias mapping to a canonical tag")
-    p_tags_alias.add_argument("old", help="Alias tag")
-    p_tags_alias.add_argument("canonical", help="Canonical tag")
-    p_tags_alias.set_defaults(func=_cmd_tags_alias)
+    p_tags_del = tags_sub.add_parser("delete", help="Delete a tag and detach it from an owner's memories and assets")
+    p_tags_del.add_argument("tag", help="Tag name")
+    p_tags_del.add_argument("--owner", default="default", help="Principal slug or ID (default: default)")
+    p_tags_del.set_defaults(func=_cmd_tags_delete)
+
+    p_norm_ts = sub.add_parser(
+        "normalize-ts",
+        help="Normalize legacy memory and asset timestamps to UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)",
+    )
+    p_norm_ts.add_argument("--dry-run", action="store_true", help="Report rows needing normalization without writing")
+    p_norm_ts.set_defaults(func=_cmd_normalize_ts)
+
+    p_purge_origins = sub.add_parser(
+        "purge-asset-origins",
+        help="Remove legacy synthetic asset-origin memories (src='asset-origin' or scope='asset')",
+    )
+    p_purge_origins.add_argument("--dry-run", action="store_true", help="Report matched rows without deleting")
+    p_purge_origins.set_defaults(func=_cmd_purge_asset_origins)
 
     p_auth = sub.add_parser("auth", help="Auth housekeeping commands")
     auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
