@@ -17,7 +17,7 @@ from cache import chmod_private_fd, ensure_private_dir
 
 logger = logging.getLogger("agent_vault_app.vault_client")
 
-CLIENT_VERSION = "0.2.4"
+CLIENT_VERSION = "0.3.0"
 _MAX_REDIRECTS = 3
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
@@ -39,6 +39,10 @@ class TransportError(RuntimeError):
 
 class ToolNotFoundError(RuntimeError):
     """Raised when the remote MCP server does not expose the requested tool."""
+
+
+class UnauthorizedError(RuntimeError):
+    """Raised when the remote MCP server rejects the bearer token (HTTP 401)."""
 
 
 def _origin_key(url: str) -> tuple[str, str, int]:
@@ -73,42 +77,6 @@ def _request_path(parsed: urllib.parse.SplitResult | urllib.parse.ParseResult) -
     if parsed.query:
         return f"{path}?{parsed.query}"
     return path
-
-
-def load_vault_config() -> tuple[str, str]:
-    """Load (base_url, bearer_token) from environment or optional AGENT_VAULT_ENV_FILE."""
-    env_vals: dict[str, str] = {}
-    env_file_raw = os.environ.get("AGENT_VAULT_ENV_FILE", "").strip()
-    if env_file_raw:
-        env_file = Path(env_file_raw).expanduser()
-        if env_file.is_file():
-            for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                env_vals[k.strip()] = v.strip().strip('"').strip("'")
-
-    base_url = (
-        os.environ.get("AGENT_VAULT_URL", "").strip()
-        or env_vals.get("AGENT_VAULT_URL", "").strip()
-    ).rstrip("/")
-    token = (
-        os.environ.get("AGENT_VAULT_TOKEN", "").strip()
-        or env_vals.get("AGENT_VAULT_TOKEN", "").strip()
-    )
-
-    if base_url.endswith("/mcp"):
-        base_url = base_url[:-4]
-
-    if not base_url or not token:
-        raise RuntimeError(
-            "Agent Vault is not configured. Set AGENT_VAULT_URL and AGENT_VAULT_TOKEN "
-            "in the plugin settings (or via AGENT_VAULT_ENV_FILE)."
-        )
-    # Validate scheme/host early.
-    _origin_key(base_url)
-    return base_url, token
 
 
 def _parse_mcp_payload(raw_bytes: bytes, content_type: str) -> dict[str, Any]:
@@ -219,6 +187,8 @@ class VaultMCPClient:
 
         if status >= 400:
             err_body = raw.decode("utf-8", errors="replace")
+            if status == 401:
+                raise UnauthorizedError(f"Authentication rejected (HTTP 401): {err_body[:200]}")
             if status == 404 and had_session:
                 raise SessionExpiredError(f"MCP session expired (HTTP 404): {err_body[:200]}")
             if status in (400, 404) and had_session and _is_session_expired_msg(err_body):

@@ -18,6 +18,14 @@ try:
     from PIL import Image
 except ImportError:
     Image = None  # type: ignore[assignment]
+else:
+    # Pre-initialize Pillow plugins on the main thread before worker pools call
+    # Image.open() / im.save() concurrently.
+    try:
+        Image.preinit()
+        Image.init()
+    except Exception:
+        pass
 
 logger = logging.getLogger("agent_vault_app.thumbnails")
 

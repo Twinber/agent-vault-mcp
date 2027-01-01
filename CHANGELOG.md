@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Antigravity addon zero-env multi-profile switcher (`addons/antigravity/agent-vault/` → `v0.3.0`):**
+  - Removed legacy `AGENT_VAULT_URL` / `AGENT_VAULT_TOKEN` plugin variables and `AGENT_VAULT_ENV_FILE` loading from `mcp_config.json` and `vault_client.py`; all connections are now managed directly in-app via `${PLUGIN_DATA}/profiles.json` (`0o600` atomic writes via `mcp_server/profiles.py`).
+  - Added header profile dropdown, onboarding welcome screen, and **Vault Connections** modal (`ui/src/profilesView.js`) supporting **Browser Sign-In (RFC 8628 Device Flow with RFC 7591 DCR `redirect_uris` & `_REFRESH_LOCK`-serialized `refresh_token` rotation on HTTP 401)**, **one-time pairing codes** (`POST /auth/pair`), and **Bearer API tokens** (verified before save), plus in-place reconnect by `(label, url)`, inline rename/remove actions, copy fallback with selectable approval URL input, and persistent **Session expired / Reconnect vault** notice on `401`.
+  - Pre-initialized Pillow plugins (`Image.preinit()` / `Image.init()`) on the main thread in `mcp_server/thumbnails.py` to prevent concurrent thumbnail failures in worker pools.
+  - Partitioned disk caches per profile (`media/<profile_id>/`, `thumbs/<profile_id>/`) and added generation-guarded client/cache invalidation on profile switch.
+  - Kept Token-Zero design: all 8 new profile tools carry `_meta.ui.visibility = ["app"]` (only `agent_vault_open` is visible to the LLM).
+  - Updated CI addon gate (`.github/workflows/ci.yml`) and `tests/test_addon.py` to match the zero-env config and cover multi-profile CRUD, cache partitioning, Device Flow, DCR `redirect_uris`, concurrent `401` single-refresh, pairing, and concurrent Pillow thumbnail generation.
+
 ### Fixed
 - **Antigravity addon Windows compatibility (`addons/antigravity/agent-vault/` → `v0.2.4`):**
   - Reconfigured stdio streams to UTF-8 and switched JSON-RPC serialization in `mcp_server/server.py` to `ensure_ascii=True` so Windows `cp1252` consoles do not raise `UnicodeEncodeError` when sending `ui://agent-vault/app.html` (e.g., `\u2194`).

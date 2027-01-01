@@ -196,7 +196,7 @@ uv run mypy src
 
 ## Addons
 
-- **Antigravity MCP App (`addons/antigravity/agent-vault/` v0.2.4):** client-agnostic interactive IDE viewer (episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with `kind` filters, safe text/code previews & linked memories), packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and configuration.
+- **Antigravity MCP App (`addons/antigravity/agent-vault/` v0.3.0):** client-agnostic interactive IDE viewer with zero-env in-app multi-profile vault switching (RFC 8628 Device Flow, pairing codes, API tokens), episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with `kind` filters, safe text/code previews & linked memories, packaged for the Antigravity Marketplace. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
 
 ## Security
 

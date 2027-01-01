@@ -1,11 +1,16 @@
-# Agent Vault — Antigravity MCP App Addon (`v0.2.4`)
+# Agent Vault — Antigravity MCP App Addon (`v0.3.0`)
 
 A **client-agnostic MCP App** plugin for [Antigravity](https://antigravity.google) that connects to any self-hosted [`agent-vault-mcp`](https://github.com/Twinber/agent-vault-mcp) server (remote HTTPS or local HTTP).
 
-It renders directly inside the IDE (side pane, global sidebar view, or inline) with a **Token-Zero** design: only `agent_vault_open` is exposed to the model, while all 9 browsing, search, graph, media, and safe text-preview tools are `app`-only (`_meta.ui.visibility = ["app"]`).
+It renders directly inside the IDE (side pane, global sidebar view, or inline) with a **Token-Zero** design: only `agent_vault_open` is exposed to the model, while all 17 browsing, search, graph, media, safe text-preview, and multi-profile connection tools are `app`-only (`_meta.ui.visibility = ["app"]`).
 
 ## Features
 
+- **In-App Multi-Profile Vault Switcher (`v0.3.0`)** — zero required plugin settings or `.env` files! Manage and switch between multiple Agent Vault servers or accounts directly from the viewer header dropdown:
+  - **Browser Sign-In (RFC 8628 Device Flow)** with optional RFC 7591 client registration and automatic `refresh_token` rotation on `HTTP 401`.
+  - **One-Time Pairing Code** (`POST /auth/pair`).
+  - **Bearer API Token** (validated via `memory_index` before saving).
+  - Stored atomically in `${PLUGIN_DATA}/profiles.json` (`0o600`), tokens never sent to the UI iframe, and disk caches strictly partitioned per profile (`media/<profile_id>/`, `thumbs/<profile_id>/`).
 - **Episodic Memory** — hybrid search (`⚡ Hybrid`, `✨ Semantic`, `🔎 Exact`), scope filter, canonical **tag chips** (with cross-filtering to Assets), opt-in **Include history** toggle for superseded memories, **version chain banner** with previous/newer jump buttons, discreet mode (`🔒 Discreet`), temporal navigation (`memory_around`), clickable semantic links (`memory_related`), **incremental pagination** (`50` items/page + **Load more**), and **linked assets** with role badges (`origin` / `attachment` / `reference`) that jump directly to the Assets tab.
 - **3D Semantic Constellation** — powered by the server-side single-query `memory_graph` tool (`agent-vault-mcp >= v0.6.1`, with graceful `ToolNotFoundError`-only fallback to `memory_index` + `memory_related` for older servers). Interactive force-directed 3D graph rendered on pure Canvas 2D with orbit rotation, pan, zoom, scope legend filtering, neighbor jumping, and automatic `requestAnimationFrame` pause when `document.hidden` is true.
 - **Unified Asset Vault** — dynamic collections, **kind filters** (`image`, `video`, `audio`, `document`, `code`, `archive`, `other` — including `.svg` classified as `image` in parity with server `taxonomy.py`, while still treated as an active file type), shared tag cross-filtering to Memory, discreet blur toggle for private assets, **incremental pagination** (`50` items/page + **Load more**), lazy batched thumbnails for visual media (never auto-downloading oversized multi-MB videos for grid thumbnails), high-res image viewer, inline audio playback, loopback HTTP `Range (206)` streaming for video, **safe escaped `<pre><code>` text preview** for code/documents, and **linked memories** that jump directly to the Memory tab.
@@ -32,11 +37,12 @@ It renders directly inside the IDE (side pane, global sidebar view, or inline) w
 
 ---
 
-## Authentication (`AGENT_VAULT_TOKEN`)
+## Authentication & Connection Management
 
-`AGENT_VAULT_TOKEN` accepts any valid Bearer token issued by your Agent Vault server:
-- **Static API token** (`AGENT_VAULT_TOKEN` configured on single-user servers), OR
-- **Scoped device / OAuth 2.1 access token** minted from the server's `/devices` dashboard, Device Flow (`agent-vault remote login`), or Authorization Code + PKCE flow (`agent-vault-mcp >= v0.5.0`).
+No `AGENT_VAULT_URL` or `AGENT_VAULT_TOKEN` plugin variables are required. Open **Agent Vault** inside Antigravity and click **Connect a Vault** (or use the profile dropdown in the top bar) to add any number of servers or accounts via:
+- **Browser Sign-In (OAuth 2.1 Device Flow)** — works with Google OIDC or local scrypt passwords (`agent-vault-mcp >= v0.5.0`).
+- **One-time pairing code** (`agent-vault token pair <principal>`).
+- **Bearer API token** (`agent-vault token create` or static server token).
 
 ---
 
@@ -48,30 +54,20 @@ This plugin ships with a Marketplace-ready manifest (`plugin.json`, `mcp_config.
 
 Once published to the Antigravity Agent Marketplace:
 1. Search for **Agent Vault** and click **Install**.
-2. Because `mcp_config.json` declares `variables`, the plugin starts **disabled** until configured. Open its plugin page and fill in:
-   - **`AGENT_VAULT_URL`** — Base URL of your Agent Vault MCP server (e.g. `https://mcp.example.com` or `http://127.0.0.1:8765`).
-   - **`AGENT_VAULT_TOKEN`** — Your Bearer API, device, or OAuth access token.
-3. Enable the plugin. **Agent Vault** will appear in the side pane `+` menu and in the sidebar.
+2. Open **Agent Vault** from the side pane `+` menu or sidebar and click **Connect a Vault**.
 
 ### Option B — Local Install (from this repository)
 
-Copy (or symlink) the plugin directory into Antigravity's plugins folder:
-
 ```bash
-ln -s /path/to/agent-vault-mcp/addons/antigravity/agent-vault \
-  ~/.gemini/config/plugins/agent-vault
+agy plugin validate /path/to/agent-vault-mcp/addons/antigravity/agent-vault --strict
+agy plugin install /path/to/agent-vault-mcp/addons/antigravity/agent-vault
 ```
 
-Then open **Customizations → Plugins → Agent Vault**, enter `AGENT_VAULT_URL` and `AGENT_VAULT_TOKEN`, and toggle it **On**.
+Then open **Agent Vault** inside Antigravity and connect your vault(s) directly from the UI.
 
-*(On Windows, copy the folder to `%USERPROFILE%\.gemini\config\plugins\agent-vault`.)*
-
-### Optional: `.env` file fallback & cache quotas
-
-For standalone CLI testing outside Antigravity:
+### Optional: Cache quotas & standalone CLI testing
 
 ```bash
-export AGENT_VAULT_ENV_FILE=/path/to/your/agent_vault.env
 export AGENT_VAULT_APP_DATA_DIR=~/.cache/agent-vault-app
 export AGENT_VAULT_MEDIA_CACHE_MAX_BYTES=268435456   # 256 MiB default
 export AGENT_VAULT_THUMB_CACHE_MAX_BYTES=33554432    # 32 MiB default

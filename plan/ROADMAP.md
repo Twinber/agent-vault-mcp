@@ -2,7 +2,7 @@
 
 This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
 
-> **Status:** `v0.4.0` through `v0.6.3` (and Antigravity addon `v0.2.4`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
+> **Status:** `v0.4.0` through `v0.6.3` (and Antigravity addon `v0.3.0`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
 > **Rule:** Never break existing contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
 
 ---

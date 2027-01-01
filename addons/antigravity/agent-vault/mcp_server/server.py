@@ -44,6 +44,16 @@ from cache import (  # noqa: E402
     sanitize_sha256_prefix,
 )
 from media_server import LocalMediaServer  # noqa: E402
+from profiles import (  # noqa: E402
+    DEFAULT_CLIENT_ID,
+    ProfileStore,
+    poll_device_flow,
+    redeem_pairing_code,
+    refresh_access_token,
+    start_device_flow,
+    validate_profile_id,
+    verify_connection,
+)
 from taxonomy import (  # noqa: E402
     ASSET_KINDS,
     classify_kind,
@@ -62,15 +72,15 @@ from vault_client import (  # noqa: E402
     SessionExpiredError,
     ToolNotFoundError,
     TransportError,
+    UnauthorizedError,
     VaultMCPClient,
-    load_vault_config,
 )
 
 logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.2.4"
+APP_VERSION = "0.3.0"
 
 
 def _configure_stdio_utf8() -> None:
@@ -118,11 +128,13 @@ def _parse_data_dir() -> Path:
 DATA_DIR = _parse_data_dir()
 THUMB_CACHE_DIR = DATA_DIR / "thumbs"
 MEDIA_CACHE_DIR = DATA_DIR / "media"
+PROFILE_STORE = ProfileStore(DATA_DIR)
 
 _VAULT_TLS = threading.local()
 _VAULT_CLIENTS_LOCK = threading.Lock()
 _VAULT_CLIENTS: list[VaultMCPClient] = []
-_VAULT_CONFIG_WARNED = False
+_REFRESH_LOCK = threading.Lock()
+_ACTIVE_PROFILE_GEN = 0
 
 _VAULT_ENTRY_CACHE: LRUTTLCache[dict[str, Any]] = LRUTTLCache(max_size=256, ttl_seconds=300.0)
 _VAULT_THUMB_URI_CACHE: LRUTTLCache[str] = LRUTTLCache(max_size=256, ttl_seconds=600.0)
@@ -143,32 +155,81 @@ def clear_all_caches() -> None:
         _VAULT_GRAPH_CACHE["data"] = None
 
 
-def _get_vault_config_status() -> tuple[bool, str]:
+def _reset_active_profile_state() -> None:
+    """Bump profile generation, close remote MCP clients, and clear all in-memory caches."""
+    global _ACTIVE_PROFILE_GEN
+    with _VAULT_CLIENTS_LOCK:
+        _ACTIVE_PROFILE_GEN += 1
+        clients = list(_VAULT_CLIENTS)
+        _VAULT_CLIENTS.clear()
+    for cli in clients:
+        try:
+            cli.close()
+        except Exception as exc:
+            logger.debug("Error closing vault client on profile switch: %s", exc)
+    clear_all_caches()
+
+
+def _active_profile_id() -> str | None:
+    active = PROFILE_STORE.get_active()
+    if not active:
+        return None
     try:
-        load_vault_config()
-        return True, ""
-    except RuntimeError as exc:
-        return False, str(exc)
-    except ValueError as exc:
-        return False, str(exc)
+        return validate_profile_id(str(active["id"]))
+    except ValueError:
+        return None
+
+
+def _active_media_cache_dir() -> Path:
+    pid = _active_profile_id()
+    if pid:
+        return MEDIA_CACHE_DIR / pid
+    return MEDIA_CACHE_DIR
+
+
+def _active_thumb_cache_dir() -> Path:
+    pid = _active_profile_id()
+    if pid:
+        return THUMB_CACHE_DIR / pid
+    return THUMB_CACHE_DIR
+
+
+def _get_vault_config_status() -> tuple[bool, str]:
+    active = PROFILE_STORE.get_active()
+    if not active:
+        return False, "No vault profile is connected yet. Connect your first vault to get started."
+    if not str(active.get("url") or "").strip() or not str(active.get("token") or "").strip():
+        return False, "Active vault profile is missing URL or token."
+    return True, ""
 
 
 def _get_vault_client() -> VaultMCPClient | None:
-    global _VAULT_CONFIG_WARNED
-    cli = getattr(_VAULT_TLS, "client", None)
-    if cli is not None:
-        return cli
-    try:
-        base_url, token = load_vault_config()
-    except (RuntimeError, ValueError) as exc:
-        if not _VAULT_CONFIG_WARNED:
-            _VAULT_CONFIG_WARNED = True
-            logger.warning("Vault configuration error: %s", exc)
+    active = PROFILE_STORE.get_active()
+    if not active:
         return None
+    profile_id = str(active["id"])
+    base_url = str(active["url"])
+    token = str(active["token"])
+    with _VAULT_CLIENTS_LOCK:
+        gen = _ACTIVE_PROFILE_GEN
+    cli = getattr(_VAULT_TLS, "client", None)
+    cli_gen = getattr(_VAULT_TLS, "gen", -1)
+    cli_pid = getattr(_VAULT_TLS, "profile_id", None)
+    if cli is not None and cli_gen == gen and cli_pid == profile_id and cli.token == token:
+        return cli
+    if cli is not None:
+        try:
+            cli.close()
+        except Exception as exc:
+            logger.debug("Error closing stale thread-local vault client: %s", exc)
+        _VAULT_TLS.client = None
     cli = VaultMCPClient(base_url, token)
     _VAULT_TLS.client = cli
+    _VAULT_TLS.gen = gen
+    _VAULT_TLS.profile_id = profile_id
     with _VAULT_CLIENTS_LOCK:
-        _VAULT_CLIENTS.append(cli)
+        if gen == _ACTIVE_PROFILE_GEN:
+            _VAULT_CLIENTS.append(cli)
     return cli
 
 
@@ -183,15 +244,52 @@ def _close_all_vault_clients() -> None:
             logger.debug("Error closing vault client: %s", exc)
 
 
+def _try_refresh_active_token(failed_token: str) -> bool:
+    with _REFRESH_LOCK:
+        active = PROFILE_STORE.get_active()
+        if not active:
+            return False
+        current_token = str(active.get("token") or "").strip()
+        if current_token and current_token != failed_token:
+            # Another thread already rotated the token while we waited on _REFRESH_LOCK.
+            return True
+        rt = str(active.get("refresh_token") or "").strip()
+        if not rt:
+            return False
+        pid = str(active["id"])
+        base_url = str(active["url"])
+        client_id = str(active.get("client_id") or DEFAULT_CLIENT_ID).strip() or DEFAULT_CLIENT_ID
+        try:
+            refreshed = refresh_access_token(base_url, rt, client_id=client_id)
+        except Exception as exc:
+            logger.warning("Failed refreshing token for profile %s: %s", pid, exc)
+            return False
+        PROFILE_STORE.update_tokens(
+            pid,
+            str(refreshed["access_token"]),
+            refresh_token=str(refreshed.get("refresh_token") or rt),
+        )
+        _reset_active_profile_state()
+        return True
+
+
 def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     cli = _get_vault_client()
     if cli is None:
         raise RuntimeError(
-            "Agent Vault server is not configured. Set AGENT_VAULT_URL and "
-            "AGENT_VAULT_TOKEN in the plugin settings."
+            "No vault profile is connected yet. Connect a vault in Agent Vault first."
         )
+    failed_token = str(getattr(cli, "token", "") or "")
     try:
         return cli.call_tool(tool_name, arguments or {})
+    except UnauthorizedError as exc:
+        if _try_refresh_active_token(failed_token):
+            refreshed_cli = _get_vault_client()
+            if refreshed_cli is not None:
+                return refreshed_cli.call_tool(tool_name, arguments or {})
+        raise RuntimeError(
+            "Authentication failed (HTTP 401). Reconnect this vault profile or update its token."
+        ) from exc
     except (SessionExpiredError, TransportError) as exc:
         logger.info("Retrying %s once after session/transport issue: %s", tool_name, exc)
         cli.session_id = None
@@ -231,7 +329,8 @@ def _vault_call_compat(
 
 
 def _is_media_allowed(target: Path) -> bool:
-    resolved = resolve_within(MEDIA_CACHE_DIR, target)
+    root = _active_media_cache_dir()
+    resolved = resolve_within(root, target)
     return resolved is not None and resolved.is_file()
 
 
@@ -244,8 +343,9 @@ def _build_local_media_path(media_id: int, rel_path: str, sha256: str = "") -> P
     if "\x00" in str(rel_path or "") or "\x00" in str(sha256 or ""):
         raise ValueError("Invalid null byte in media identifier")
     key = sanitize_sha256_prefix(sha256, str(mid), length=12)
-    candidate = MEDIA_CACHE_DIR / f"{mid}_{key}_{safe_name}"
-    resolved = resolve_within(MEDIA_CACHE_DIR, candidate)
+    root = _active_media_cache_dir()
+    candidate = root / f"{mid}_{key}_{safe_name}"
+    resolved = resolve_within(root, candidate)
     if resolved is None:
         raise ValueError("Resolved media path escapes cache directory")
     return resolved
@@ -259,10 +359,11 @@ def _ensure_media_local(
     max_bytes: int | None = None,
 ) -> Path:
     # Validate and confine path strictly BEFORE touching filesystem or creating directories.
+    root = _active_media_cache_dir()
     local_path = _build_local_media_path(media_id, rel_path, sha256)
     mid = int(media_id)
     key = sanitize_sha256_prefix(sha256, str(mid), length=12)
-    lock = get_path_lock(f"media:{mid}:{key}")
+    lock = get_path_lock(f"media:{root.name}:{mid}:{key}")
 
     with lock:
         if local_path.is_file() and local_path.stat().st_size > 0:
@@ -273,7 +374,7 @@ def _ensure_media_local(
                 logger.debug("Could not touch atime for %s: %s", local_path, exc)
             return local_path
 
-        ensure_private_dir(MEDIA_CACHE_DIR)
+        ensure_private_dir(root)
         signed = _vault_call(
             "asset_signed_url",
             {"media_id": mid, "public_only": False, "ttl_seconds": 300},
@@ -282,7 +383,7 @@ def _ensure_media_local(
         if cli is None:
             raise RuntimeError("Agent Vault client unavailable")
         downloaded = cli.download_signed(signed["url"], local_path, max_bytes=max_bytes)
-        enforce_dir_quota(MEDIA_CACHE_DIR, MEDIA_CACHE_MAX_BYTES, exclude=downloaded)
+        enforce_dir_quota(root, MEDIA_CACHE_MAX_BYTES, exclude=downloaded)
         return downloaded
 
 
@@ -310,8 +411,8 @@ def _make_thumb_data_uri(
 ) -> str:
     return make_thumb_data_uri(
         file_path,
-        media_root=MEDIA_CACHE_DIR,
-        thumb_cache_dir=THUMB_CACHE_DIR,
+        media_root=_active_media_cache_dir(),
+        thumb_cache_dir=_active_thumb_cache_dir(),
         max_cache_bytes=THUMB_CACHE_MAX_BYTES,
         max_w=max_w,
         max_h=max_h,
@@ -1106,7 +1207,7 @@ def asset_media_data(
         if size <= 680 * 1024:
             b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
             return {"kind": "audio", "data_uri": f"data:{mime};base64,{b64}", "size_bytes": size, "mime_type": mime}
-        preview_uri = transcode_audio_preview(resolved, THUMB_CACHE_DIR, THUMB_CACHE_MAX_BYTES)
+        preview_uri = transcode_audio_preview(resolved, _active_thumb_cache_dir(), THUMB_CACHE_MAX_BYTES)
         if preview_uri:
             return {"kind": "audio", "data_uri": preview_uri, "size_bytes": size, "mime_type": "audio/mpeg"}
         if media_server is None:
@@ -1137,7 +1238,7 @@ def _normalize_tag_filter(raw: str | None) -> str | None:
 
 
 # ============================================================================
-# MCP Tools & Protocol Server (Token-Zero: 1 public tool + 9 app-only tools)
+# MCP Tools & Protocol Server (Token-Zero: 1 public tool + 17 app-only tools)
 # ============================================================================
 
 MCP_TOOLS = [
@@ -1288,6 +1389,101 @@ MCP_TOOLS = [
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "agent_vault_profile_list",
+        "description": "App-only: lists saved vault connection profiles without exposing secrets.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_switch",
+        "description": "App-only: switches the active vault connection profile and clears caches.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["profile_id"],
+            "properties": {"profile_id": {"type": "string"}},
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_add_token",
+        "description": "App-only: validates and saves a vault profile using a bearer API token.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["label", "url", "token"],
+            "properties": {
+                "label": {"type": "string"},
+                "url": {"type": "string"},
+                "token": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_pair",
+        "description": "App-only: redeems a single-use pairing code and saves the vault profile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["label", "url", "code"],
+            "properties": {
+                "label": {"type": "string"},
+                "url": {"type": "string"},
+                "code": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_device_start",
+        "description": "App-only: starts an RFC 8628 browser sign-in device flow for a vault server.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["label", "url"],
+            "properties": {
+                "label": {"type": "string"},
+                "url": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_device_poll",
+        "description": "App-only: polls an active RFC 8628 device flow once and saves the profile if approved.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["label", "url", "device_code"],
+            "properties": {
+                "label": {"type": "string"},
+                "url": {"type": "string"},
+                "device_code": {"type": "string"},
+                "client_id": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_rename",
+        "description": "App-only: renames an existing saved vault profile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["profile_id", "label"],
+            "properties": {
+                "profile_id": {"type": "string"},
+                "label": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "agent_vault_profile_delete",
+        "description": "App-only: deletes a saved vault profile and switches if it was active.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["profile_id"],
+            "properties": {"profile_id": {"type": "string"}},
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 
@@ -1362,11 +1558,14 @@ class AgentVaultMCPAppServer:
         kind_clean = normalize_kind_filter(kind) or "all"
         tag_clean = normalize_tag_filter(tag) or ""
 
+        profiles_public = PROFILE_STORE.list_public()
         configured, config_error = _get_vault_config_status()
         if not configured:
             return {
                 "configured": False,
+                "needs_onboarding": True,
                 "error": config_error,
+                "profiles": profiles_public,
                 "tab": tab_clean,
                 "collection": col_clean,
                 "kind": kind_clean,
@@ -1452,7 +1651,9 @@ class AgentVaultMCPAppServer:
 
         return {
             "configured": True,
+            "needs_onboarding": False,
             "error": err_msg,
+            "profiles": profiles_public,
             "tab": tab_clean,
             "collection": col_clean,
             "kind": kind_clean,
@@ -1565,6 +1766,97 @@ class AgentVaultMCPAppServer:
                         max_bytes=args.get("max_bytes") or 32768,
                     ),
                 )
+
+            if name == "agent_vault_profile_list":
+                data = PROFILE_STORE.list_public()
+                return json.dumps({"ok": True, "count": len(data["profiles"])}), False, data
+
+            if name == "agent_vault_profile_switch":
+                data = PROFILE_STORE.switch(str(args.get("profile_id") or ""))
+                _reset_active_profile_state()
+                return json.dumps({"ok": True, "active_profile_id": data["active_profile_id"]}), False, data
+
+            if name == "agent_vault_profile_add_token":
+                label = str(args.get("label") or "")
+                url = str(args.get("url") or "")
+                token = str(args.get("token") or "").strip()
+                verify_connection(url, token)
+                created, public_state = PROFILE_STORE.upsert_profile(
+                    label=label,
+                    url=url,
+                    token=token,
+                    auth_type="token",
+                    activate=True,
+                )
+                _reset_active_profile_state()
+                return (
+                    json.dumps({"ok": True, "profile_id": created["id"]}),
+                    False,
+                    {"profile": created, "profiles": public_state},
+                )
+
+            if name == "agent_vault_profile_pair":
+                label = str(args.get("label") or "")
+                url = str(args.get("url") or "")
+                code = str(args.get("code") or "")
+                paired = redeem_pairing_code(url, code, label=label)
+                created, public_state = PROFILE_STORE.upsert_profile(
+                    label=label or paired["label"],
+                    url=url,
+                    token=paired["token"],
+                    refresh_token=paired.get("refresh_token", ""),
+                    auth_type="pair",
+                    activate=True,
+                )
+                _reset_active_profile_state()
+                return (
+                    json.dumps({"ok": True, "profile_id": created["id"]}),
+                    False,
+                    {"profile": created, "profiles": public_state},
+                )
+
+            if name == "agent_vault_profile_device_start":
+                label = str(args.get("label") or "").strip()
+                url = str(args.get("url") or "")
+                started = start_device_flow(url, client_name=label or "Agent Vault Antigravity")
+                return json.dumps({"ok": True}), False, started
+
+            if name == "agent_vault_profile_device_poll":
+                label = str(args.get("label") or "")
+                url = str(args.get("url") or "")
+                device_code = str(args.get("device_code") or "")
+                client_id = str(args.get("client_id") or DEFAULT_CLIENT_ID)
+                polled = poll_device_flow(url, device_code, client_id=client_id)
+                if polled.get("status") != "approved":
+                    return json.dumps({"ok": True, "status": polled.get("status")}), False, polled
+                created, public_state = PROFILE_STORE.upsert_profile(
+                    label=label,
+                    url=url,
+                    token=str(polled["access_token"]),
+                    refresh_token=str(polled.get("refresh_token") or ""),
+                    client_id=str(polled.get("client_id") or client_id),
+                    auth_type="device",
+                    activate=True,
+                )
+                _reset_active_profile_state()
+                return (
+                    json.dumps({"ok": True, "status": "approved", "profile_id": created["id"]}),
+                    False,
+                    {"status": "approved", "profile": created, "profiles": public_state},
+                )
+
+            if name == "agent_vault_profile_rename":
+                data = PROFILE_STORE.rename(
+                    str(args.get("profile_id") or ""),
+                    str(args.get("label") or ""),
+                )
+                return json.dumps({"ok": True}), False, data
+
+            if name == "agent_vault_profile_delete":
+                was_active, data = PROFILE_STORE.delete(str(args.get("profile_id") or ""))
+                if was_active:
+                    _reset_active_profile_state()
+                return json.dumps({"ok": True, "was_active": was_active}), False, {"was_active": was_active, "profiles": data}
 
             return f"Unknown tool: {name}", True, None
         except Exception as err:

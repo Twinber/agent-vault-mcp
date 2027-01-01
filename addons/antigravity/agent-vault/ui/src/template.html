@@ -31,7 +31,17 @@
         </button>
       </nav>
 
-      <button id="btn-refresh" class="icon-btn" title="Reload vault data">↻</button>
+      <div class="topbar-actions">
+        <div class="profile-switcher" id="profile-switcher">
+          <button id="btn-profile-menu" class="profile-menu-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Switch or connect a vault">
+            <span class="profile-dot is-empty"></span>
+            <span class="profile-btn-label">Connect vault</span>
+            <span class="profile-caret">▾</span>
+          </button>
+          <div id="profile-dropdown" class="profile-dropdown hidden" role="menu"></div>
+        </div>
+        <button id="btn-refresh" class="icon-btn" title="Reload vault data">↻</button>
+      </div>
     </header>
 
     <!-- Filter bar (dynamic per active tab) -->
@@ -120,6 +130,82 @@
         <aside id="constellation-card" class="constellation-card hidden"></aside>
       </div>
     </main>
+
+    <div id="profile-modal" class="pm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+      <div class="pm-dialog">
+        <div class="pm-header">
+          <div>
+            <h2 id="pm-title" class="pm-title">Vault Connections</h2>
+            <p class="pm-subtitle">Connect and switch between Agent Vault servers or accounts.</p>
+          </div>
+          <button id="btn-profile-modal-close" class="icon-btn" type="button" title="Close">✕</button>
+        </div>
+
+        <div class="pm-tabs" role="tablist">
+          <button type="button" class="pm-tab active" data-pm-tab="device">Browser Sign-In</button>
+          <button type="button" class="pm-tab" data-pm-tab="pair">Pairing Code</button>
+          <button type="button" class="pm-tab" data-pm-tab="token">API Token</button>
+          <button type="button" class="pm-tab" data-pm-tab="manage">Manage</button>
+        </div>
+
+        <div id="pm-status" class="pm-status hidden"></div>
+
+        <div class="pm-pane" data-pm-pane="device">
+          <form id="pm-device-form" class="pm-form">
+            <label class="pm-field">
+              <span>Vault label</span>
+              <input id="pm-device-label" class="pm-input" type="text" placeholder="e.g. Personal, Work, Assistant" maxlength="64" required />
+            </label>
+            <label class="pm-field">
+              <span>Server URL</span>
+              <input id="pm-device-url" class="pm-input" type="url" placeholder="https://mcp.example.com" required />
+            </label>
+            <button id="pm-device-start-btn" class="pm-primary-btn" type="submit">Start browser sign-in</button>
+          </form>
+          <div id="pm-device-pending" class="hidden"></div>
+        </div>
+
+        <div class="pm-pane hidden" data-pm-pane="pair">
+          <form id="pm-pair-form" class="pm-form">
+            <label class="pm-field">
+              <span>Vault label</span>
+              <input id="pm-pair-label" class="pm-input" type="text" placeholder="e.g. Work Vault" maxlength="64" required />
+            </label>
+            <label class="pm-field">
+              <span>Server URL</span>
+              <input id="pm-pair-url" class="pm-input" type="url" placeholder="https://mcp.example.com" required />
+            </label>
+            <label class="pm-field">
+              <span>One-time pairing code</span>
+              <input id="pm-pair-code" class="pm-input" type="text" placeholder="XXXX-XXXX" autocomplete="off" required />
+            </label>
+            <button id="pm-pair-submit-btn" class="pm-primary-btn" type="submit">Pair vault</button>
+          </form>
+        </div>
+
+        <div class="pm-pane hidden" data-pm-pane="token">
+          <form id="pm-token-form" class="pm-form">
+            <label class="pm-field">
+              <span>Vault label</span>
+              <input id="pm-token-label" class="pm-input" type="text" placeholder="e.g. Homelab" maxlength="64" required />
+            </label>
+            <label class="pm-field">
+              <span>Server URL</span>
+              <input id="pm-token-url" class="pm-input" type="url" placeholder="https://mcp.example.com" required />
+            </label>
+            <label class="pm-field">
+              <span>Bearer API token</span>
+              <input id="pm-token-value" class="pm-input" type="password" placeholder="Paste your API token" autocomplete="off" required />
+            </label>
+            <button id="pm-token-submit-btn" class="pm-primary-btn" type="submit">Verify &amp; connect</button>
+          </form>
+        </div>
+
+        <div class="pm-pane hidden" data-pm-pane="manage">
+          <div id="pm-manage-list" class="pm-manage-list"></div>
+        </div>
+      </div>
+    </div>
 
     <div id="toast" class="toast hidden"></div>
   </div>

@@ -6,6 +6,7 @@ import {
   app,
   clearCaches,
   el,
+  renderAuthErrorNotice,
   renderUnconfiguredNotice,
   runSafe,
   runtime,
@@ -40,8 +41,15 @@ import {
   startConstellationOrbit,
   stopConstellationOrbit,
 } from './constellation3d.js';
+import {
+  bindProfilesEvents,
+  configureProfilesView,
+  getActiveProfile,
+  openProfileModal,
+  setProfilesState,
+} from './profilesView.js';
 
-export const UI_VERSION = '0.2.4';
+export const UI_VERSION = '0.3.0';
 
 let searchDebounce = null;
 
@@ -129,6 +137,65 @@ configureConstellation({
   openMemory,
 });
 
+function resetVaultViewState() {
+  state.memory.scope = 'all';
+  state.memory.tag = '';
+  state.memory.query = '';
+  state.memory.items = [];
+  state.memory.offset = 0;
+  state.memory.hasMore = false;
+  state.memory.totalAvailable = 0;
+  state.memory.scopes = [];
+  state.memory.topTags = [];
+  state.memory.selectedUid = null;
+  state.memory.detail = null;
+  state.memory.graph = null;
+  state.memory.viewMode = 'list';
+  state.assets.collection = 'all';
+  state.assets.kind = 'all';
+  state.assets.tag = '';
+  state.assets.query = '';
+  state.assets.items = [];
+  state.assets.offset = 0;
+  state.assets.hasMore = false;
+  state.assets.totalAvailable = 0;
+  state.assets.collections = [];
+  state.assets.kinds = [];
+  state.assets.selectedUid = null;
+  state.assets.detail = null;
+  state.assets.activeMediaIdx = 0;
+  stopConstellationOrbit();
+  closeAssetDetail();
+  clearCaches();
+}
+
+configureProfilesView({
+  onProfileChanged: async () => {
+    resetVaultViewState();
+    await bootstrap(true);
+  },
+});
+
+bindProfilesEvents();
+
+function isAuthErrorMessage(msg) {
+  const s = String(msg || '').toLowerCase();
+  return s.includes('401') || s.includes('authentication failed') || s.includes('unauthorized');
+}
+
+function openReconnectModal() {
+  const active = getActiveProfile();
+  if (active) {
+    if (el.pmDeviceLabel) el.pmDeviceLabel.value = active.label || '';
+    if (el.pmDeviceUrl) el.pmDeviceUrl.value = active.url || '';
+    if (el.pmPairLabel) el.pmPairLabel.value = active.label || '';
+    if (el.pmPairUrl) el.pmPairUrl.value = active.url || '';
+    if (el.pmTokenLabel) el.pmTokenLabel.value = active.label || '';
+    if (el.pmTokenUrl) el.pmTokenUrl.value = active.url || '';
+  }
+  openProfileModal('device');
+}
+
 async function switchTab(tab) {
   runtime.activeTab = tab;
   if (tab !== 'memory') {
@@ -138,7 +205,12 @@ async function switchTab(tab) {
   el.splitView.classList.remove('showing-detail');
   syncFilterVisibility();
   if (!runtime.configured) {
-    renderUnconfiguredNotice(runtime.configError);
+    renderUnconfiguredNotice(runtime.configError, () => openProfileModal('device'));
+    return;
+  }
+  if (isAuthErrorMessage(runtime.configError) && !state.memory.items.length && !state.assets.items.length) {
+    const active = getActiveProfile();
+    renderAuthErrorNotice(runtime.configError, openReconnectModal, active?.label || '');
     return;
   }
   if (tab === 'memory') {
@@ -163,7 +235,9 @@ function targetTabFrom(tab) {
 
 async function hydrateFromPayload(data) {
   if (!data) return;
+  if (data.profiles) setProfilesState(data.profiles);
   runtime.configured = data.configured !== false;
+  runtime.needsOnboarding = Boolean(data.needs_onboarding);
   runtime.configError = data.error || '';
   runtime.overview = data.overview || runtime.overview;
   updateBadges();

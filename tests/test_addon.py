@@ -1,4 +1,4 @@
-"""Unit & integration tests for the hardened Antigravity Agent Vault addon (v0.2.4)."""
+"""Unit & integration tests for the Antigravity Agent Vault addon (v0.3.0)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import secrets
 import stat
 import sys
 import threading
@@ -27,6 +28,7 @@ if str(ADDON_MCP_DIR) not in sys.path:
 
 import cache as addon_cache  # noqa: E402
 import media_server as addon_media_server  # noqa: E402
+import profiles as addon_profiles  # noqa: E402
 import server as addon_server  # noqa: E402
 import taxonomy as addon_taxonomy  # noqa: E402
 import vault_client as addon_client  # noqa: E402
@@ -601,10 +603,11 @@ def test_asset_thumbs_skips_oversized_remote_video(
 def test_bootstrap_omits_media_token_derives_overview_and_token_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
     monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
     monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
-    monkeypatch.setenv("AGENT_VAULT_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("AGENT_VAULT_TOKEN", "test-token")
+    store.upsert_profile("Primary Vault", "http://127.0.0.1:8765", secrets.token_urlsafe(24))
 
     # Token-Zero contract: only `agent_vault_open` visible to the LLM
     model_visible = [
@@ -687,12 +690,12 @@ def test_addon_versions_synced() -> None:
     state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.2.4"
-    assert addon_server.APP_VERSION == "0.2.4"
-    assert addon_client.CLIENT_VERSION == "0.2.4"
-    assert pkg_json["version"] == "0.2.4"
-    assert "'0.2.4'" in state_js
-    assert "'0.2.4'" in app_js
+    assert plugin_json["version"] == "0.3.0"
+    assert addon_server.APP_VERSION == "0.3.0"
+    assert addon_client.CLIENT_VERSION == "0.3.0"
+    assert pkg_json["version"] == "0.3.0"
+    assert "'0.3.0'" in state_js
+    assert "'0.3.0'" in app_js
 
 
 def test_write_private_file_and_download_without_os_fchmod(
@@ -768,3 +771,326 @@ def test_configure_stdio_utf8_reconfigures_streams(monkeypatch: pytest.MonkeyPat
 
     addon_server._configure_stdio_utf8()
     assert calls == [("stdin", "utf-8", "replace")]
+
+
+def test_profile_store_crud_permissions_and_no_secret_leak(tmp_path: Path) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    tok_a = secrets.token_urlsafe(24)
+    rt_a = secrets.token_urlsafe(24)
+    tok_b = secrets.token_urlsafe(24)
+
+    empty = store.list_public()
+    assert empty["active_profile_id"] is None
+    assert empty["profiles"] == []
+
+    p1, pub1 = store.upsert_profile(
+        "Alpha Vault",
+        "https://alpha.example.com/mcp",
+        tok_a,
+        refresh_token=rt_a,
+        client_id="cid-alpha",
+        auth_type="device",
+    )
+    assert p1["url"] == "https://alpha.example.com"
+    assert p1["has_refresh_token"] is True
+    assert p1["active"] is True
+    assert "token" not in p1
+    assert "refresh_token" not in p1
+    assert pub1["active_profile_id"] == p1["id"]
+
+    if os.name == "posix":
+        mode = stat.S_IMODE(store.path.stat().st_mode)
+        assert mode == 0o600
+
+    p2, pub2 = store.upsert_profile("Beta Vault", "https://beta.example.com", tok_b, auth_type="token")
+    assert pub2["active_profile_id"] == p2["id"]
+    assert len(pub2["profiles"]) == 2
+    serialized = json.dumps(pub2)
+    assert tok_a not in serialized
+    assert rt_a not in serialized
+    assert tok_b not in serialized
+
+    renamed = store.rename(p2["id"], "Beta Renamed")
+    assert any(p["label"] == "Beta Renamed" for p in renamed["profiles"])
+
+    switched = store.switch(p1["id"])
+    assert switched["active_profile_id"] == p1["id"]
+
+    was_active, after_del = store.delete(p1["id"])
+    assert was_active is True
+    assert after_del["active_profile_id"] == p2["id"]
+    assert len(after_del["profiles"]) == 1
+
+
+def test_bootstrap_onboarding_and_profile_cache_partitioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    addon_server._reset_active_profile_state()
+
+    srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        empty_payload = srv._bootstrap_payload()
+        assert empty_payload["configured"] is False
+        assert empty_payload["needs_onboarding"] is True
+        assert empty_payload["profiles"]["profiles"] == []
+
+        p1, _ = store.upsert_profile("First", "http://127.0.0.1:8001", secrets.token_urlsafe(20))
+        path_p1 = addon_server._build_local_media_path(1, "photo.png", "abcdef123456")
+        assert path_p1.parent == (tmp_path / "media" / p1["id"]).resolve()
+
+        addon_server._VAULT_ENTRY_CACHE.set("k1", {"uid": "k1"})
+        p2, _ = store.upsert_profile("Second", "http://127.0.0.1:8002", secrets.token_urlsafe(20))
+        assert p2["id"] != p1["id"]
+        path_p2 = addon_server._build_local_media_path(1, "photo.png", "abcdef123456")
+        assert path_p2.parent == (tmp_path / "media" / p2["id"]).resolve()
+        assert path_p1 != path_p2
+
+        _text, is_err, structured = srv.execute_tool("agent_vault_profile_switch", {"profile_id": p1["id"]})
+        assert is_err is False
+        assert structured is not None
+        assert structured["active_profile_id"] == p1["id"]
+        assert addon_server._VAULT_ENTRY_CACHE.get("k1") is None
+    finally:
+        srv.close()
+
+
+def test_device_flow_pair_and_auto_refresh_on_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    addon_server._reset_active_profile_state()
+
+    access_tok = secrets.token_urlsafe(24)
+    new_access_tok = secrets.token_urlsafe(24)
+    refresh_tok = secrets.token_urlsafe(24)
+    new_refresh_tok = secrets.token_urlsafe(24)
+    paired_tok = secrets.token_urlsafe(24)
+    poll_state = {"calls": 0}
+
+    class _OAuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, body: dict[str, object]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length else ""
+            if self.path == "/oauth/register":
+                reg_body = json.loads(raw)
+                assert isinstance(reg_body.get("redirect_uris"), list) and len(reg_body["redirect_uris"]) >= 1
+                self._send_json(201, {"client_id": "dcr-client-1"})
+                return
+            if self.path == "/oauth/device/code":
+                self._send_json(
+                    200,
+                    {
+                        "device_code": "dev-123",
+                        "user_code": "ABCD-EFGH",
+                        "verification_uri": "http://127.0.0.1/device",
+                        "interval": 1,
+                        "expires_in": 600,
+                    },
+                )
+                return
+            if self.path == "/oauth/token":
+                params = dict(urllib.parse.parse_qsl(raw))
+                if params.get("grant_type") == addon_profiles.DEVICE_GRANT_TYPE:
+                    poll_state["calls"] += 1
+                    if poll_state["calls"] == 1:
+                        self._send_json(400, {"error": "authorization_pending"})
+                        return
+                    if poll_state["calls"] == 2:
+                        self._send_json(400, {"error": "slow_down"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "access_token": access_tok,
+                            "refresh_token": refresh_tok,
+                            "expires_in": 3600,
+                        },
+                    )
+                    return
+                if params.get("grant_type") == "refresh_token":
+                    assert params.get("client_id") == "dcr-client-1"
+                    assert params.get("refresh_token") == refresh_tok
+                    self._send_json(
+                        200,
+                        {
+                            "access_token": new_access_tok,
+                            "refresh_token": new_refresh_tok,
+                            "expires_in": 3600,
+                        },
+                    )
+                    return
+            if self.path == "/auth/pair":
+                self._send_json(200, {"token": paired_tok, "label": "Paired Test"})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OAuthHandler)
+    origin = f"http://127.0.0.1:{http_srv.server_address[1]}"
+    thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    thread.start()
+    app_srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        started = addon_profiles.start_device_flow(origin, client_name="Test App")
+        assert started["client_id"] == "dcr-client-1"
+        assert started["user_code"] == "ABCD-EFGH"
+
+        assert addon_profiles.poll_device_flow(origin, started["device_code"], client_id="dcr-client-1")["status"] == "pending"
+        assert addon_profiles.poll_device_flow(origin, started["device_code"], client_id="dcr-client-1")["status"] == "slow_down"
+        _txt, is_err, approved = app_srv.execute_tool(
+            "agent_vault_profile_device_poll",
+            {"label": "OAuth Vault", "url": origin, "device_code": started["device_code"], "client_id": "dcr-client-1"},
+        )
+        assert is_err is False
+        assert approved is not None
+        assert approved["status"] == "approved"
+        assert access_tok not in json.dumps(approved)
+
+        # Auto-refresh on 401
+        call_tokens: list[str] = []
+
+        def _fake_call(self: addon_client.VaultMCPClient, name: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+            call_tokens.append(self.token)
+            if self.token == access_tok:
+                raise addon_client.UnauthorizedError("expired")
+            return {"ok": True}
+
+        with patch.object(addon_client.VaultMCPClient, "call_tool", _fake_call):
+            res = addon_server._vault_call("memory_index", {"limit": 1})
+        assert res == {"ok": True}
+        assert call_tokens == [access_tok, new_access_tok]
+        assert store.get_active()["token"] == new_access_tok  # type: ignore[index]
+        assert store.get_active()["refresh_token"] == new_refresh_tok  # type: ignore[index]
+
+        # Pairing code redemption
+        paired = addon_profiles.redeem_pairing_code(origin, "CODE-1234", label="My Pair")
+        assert paired["token"] == paired_tok
+
+        # Reconnect in-place when upserting same (label, url)
+        existing_id = store.get_active()["id"]  # type: ignore[index]
+        reconnected, pub_after = store.upsert_profile(
+            "oauth vault", origin, secrets.token_urlsafe(24), auth_type="device"
+        )
+        assert reconnected["id"] == existing_id
+        assert len(pub_after["profiles"]) == 1
+    finally:
+        app_srv.close()
+        http_srv.shutdown()
+        http_srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_concurrent_401_triggers_single_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    addon_server._reset_active_profile_state()
+
+    old_tok = secrets.token_urlsafe(24)
+    new_tok = secrets.token_urlsafe(24)
+    old_rt = secrets.token_urlsafe(24)
+    new_rt = secrets.token_urlsafe(24)
+    store.upsert_profile(
+        "Concurrent Vault",
+        "http://127.0.0.1:9999",
+        old_tok,
+        refresh_token=old_rt,
+        client_id="dcr-client-conc",
+        auth_type="device",
+    )
+
+    refresh_calls = {"count": 0}
+    refresh_guard = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def _fake_refresh(url: str, rt: str, *, client_id: str = "") -> dict[str, object]:
+        time.sleep(0.05)
+        with refresh_guard:
+            refresh_calls["count"] += 1
+        return {"access_token": new_tok, "refresh_token": new_rt, "expires_in": 3600}
+
+    def _fake_call(
+        self: addon_client.VaultMCPClient,
+        name: str,
+        arguments: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        if self.token == old_tok:
+            barrier.wait()
+            raise addon_client.UnauthorizedError("expired")
+        assert self.token == new_tok
+        return {"ok": True, "tool": name}
+
+    with (
+        patch.object(addon_server, "refresh_access_token", side_effect=_fake_refresh),
+        patch.object(addon_client.VaultMCPClient, "call_tool", _fake_call),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        f1 = pool.submit(addon_server._vault_call, "memory_list", {})
+        f2 = pool.submit(addon_server._vault_call, "asset_list", {})
+        r1, r2 = f1.result(), f2.result()
+
+    assert r1 == {"ok": True, "tool": "memory_list"}
+    assert r2 == {"ok": True, "tool": "asset_list"}
+    assert refresh_calls["count"] == 1
+    assert store.get_active()["token"] == new_tok  # type: ignore[index]
+    assert store.get_active()["refresh_token"] == new_rt  # type: ignore[index]
+
+
+def test_mcp_config_has_no_legacy_env_variables() -> None:
+    cfg = json.loads((ADDON_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+    viewer = cfg["mcpServers"]["viewer"]
+    assert "variables" not in viewer
+    assert "env" not in viewer
+    assert "--data-dir=${PLUGIN_DATA}" in viewer["args"]
+
+
+def test_make_thumb_data_uri_concurrent_threads(tmp_path: Path) -> None:
+    thumbnails_mod = pytest.importorskip("thumbnails")
+    if thumbnails_mod.Image is None:
+        pytest.skip("Pillow not installed")
+
+    media_dir = tmp_path / "media"
+    thumb_dir = tmp_path / "thumbs"
+    media_dir.mkdir()
+    files: list[Path] = []
+    for idx in range(6):
+        p = media_dir / f"img_{idx}.png"
+        p.write_bytes(_VALID_PNG)
+        files.append(p)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda fp: thumbnails_mod.make_thumb_data_uri(
+                    fp,
+                    media_root=media_dir,
+                    thumb_cache_dir=thumb_dir,
+                    max_w=128,
+                    max_h=128,
+                    quality=76,
+                ),
+                files,
+            )
+        )
+
+    assert all(r.startswith("data:image/jpeg;base64,") for r in results)
+    written = list(thumb_dir.glob("*.jpg"))
+    assert len(written) == len(files)

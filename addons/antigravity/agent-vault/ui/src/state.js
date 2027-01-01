@@ -1,7 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { BoundedMap, escapeHtml } from './utils.js';
 
-export const APP_VERSION = '0.2.4';
+export const APP_VERSION = '0.3.0';
 export const app = new App({ name: 'Agent Vault', version: APP_VERSION }, {});
 
 export const thumbCache = new BoundedMap(200);
@@ -13,7 +13,9 @@ export const runtime = {
   activeTab: 'memory', // 'memory' | 'assets'
   overview: null,
   configured: true,
+  needsOnboarding: false,
   configError: '',
+  profiles: { active_profile_id: null, profiles: [] },
   blurPrivate: false,
   thumbLoadGen: 0,
   thumbObserver: null,
@@ -66,6 +68,28 @@ export const el = {
   badgeMemory: document.getElementById('badge-memory'),
   badgeAssets: document.getElementById('badge-assets'),
   btnRefresh: document.getElementById('btn-refresh'),
+  profileSwitcher: document.getElementById('profile-switcher'),
+  btnProfileMenu: document.getElementById('btn-profile-menu'),
+  profileDropdown: document.getElementById('profile-dropdown'),
+  profileModal: document.getElementById('profile-modal'),
+  btnProfileModalClose: document.getElementById('btn-profile-modal-close'),
+  pmStatus: document.getElementById('pm-status'),
+  pmDeviceForm: document.getElementById('pm-device-form'),
+  pmDeviceLabel: document.getElementById('pm-device-label'),
+  pmDeviceUrl: document.getElementById('pm-device-url'),
+  pmDeviceStartBtn: document.getElementById('pm-device-start-btn'),
+  pmDevicePending: document.getElementById('pm-device-pending'),
+  pmPairForm: document.getElementById('pm-pair-form'),
+  pmPairLabel: document.getElementById('pm-pair-label'),
+  pmPairUrl: document.getElementById('pm-pair-url'),
+  pmPairCode: document.getElementById('pm-pair-code'),
+  pmPairSubmitBtn: document.getElementById('pm-pair-submit-btn'),
+  pmTokenForm: document.getElementById('pm-token-form'),
+  pmTokenLabel: document.getElementById('pm-token-label'),
+  pmTokenUrl: document.getElementById('pm-token-url'),
+  pmTokenValue: document.getElementById('pm-token-value'),
+  pmTokenSubmitBtn: document.getElementById('pm-token-submit-btn'),
+  pmManageList: document.getElementById('pm-manage-list'),
   searchInput: document.getElementById('search-input'),
   filtersMemory: document.getElementById('filters-memory'),
   filtersAssets: document.getElementById('filters-assets'),
@@ -128,26 +152,35 @@ export function runSafe(label, fn) {
     });
 }
 
+function execCopyFallback(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '0';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try {
+    ok = Boolean(document.execCommand('copy'));
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  showToast(ok ? 'Copied to clipboard' : 'Select the text and press Ctrl+C');
+}
+
 export function copyTextFallback(text) {
   if (navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(text)
       .then(() => showToast('Copied to clipboard'))
-      .catch(() => showToast('Copy unavailable'));
+      .catch(() => execCopyFallback(text));
     return;
   }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand('copy');
-    showToast('Copied to clipboard');
-  } catch {
-    showToast('Copy unavailable');
-  }
-  ta.remove();
+  execCopyFallback(text);
 }
 
 export function updateBadges() {
@@ -156,17 +189,45 @@ export function updateBadges() {
   el.badgeAssets.textContent = String(runtime.overview.assets?.total ?? 0);
 }
 
-export function renderUnconfiguredNotice(msg) {
+export function renderUnconfiguredNotice(msg, onConnect) {
   const html = `
     <div class="reader-empty">
       <div class="empty-glyph">🔌</div>
-      <p><strong>Agent Vault is not connected yet</strong></p>
-      <p style="max-width:440px;line-height:1.5;opacity:0.85">${escapeHtml(msg || 'Open the plugin settings and configure AGENT_VAULT_URL and AGENT_VAULT_TOKEN.')}</p>
+      <p><strong>Welcome to Agent Vault</strong></p>
+      <p style="max-width:440px;line-height:1.5;opacity:0.85">${escapeHtml(msg || 'Connect your first self-hosted Agent Vault server via browser sign-in, pairing code, or API token.')}</p>
+      <button type="button" class="pm-primary-btn onboarding-cta" data-open-connect="1">Connect a Vault</button>
     </div>
   `;
-  el.listMeta.textContent = 'Not configured';
+  el.listMeta.textContent = 'No vault connected';
   el.itemsList.innerHTML = '';
   el.readerContent.innerHTML = html;
-  el.galleryMeta.textContent = 'Not configured';
+  el.galleryMeta.textContent = 'No vault connected';
   el.galleryGrid.innerHTML = html;
+  if (typeof onConnect === 'function') {
+    el.readerContent.querySelector('[data-open-connect]')?.addEventListener('click', onConnect);
+    el.galleryGrid.querySelector('[data-open-connect]')?.addEventListener('click', onConnect);
+  }
+}
+
+export function renderAuthErrorNotice(msg, onReconnect, profileLabel = '') {
+  const title = profileLabel
+    ? `Session expired for ${profileLabel}`
+    : 'Session expired / Authentication failed';
+  const html = `
+    <div class="reader-empty">
+      <div class="empty-glyph">🔑</div>
+      <p><strong>${escapeHtml(title)}</strong></p>
+      <p style="max-width:440px;line-height:1.5;opacity:0.85">${escapeHtml(msg || 'Authentication failed (HTTP 401). Reconnect this vault profile to continue.')}</p>
+      <button type="button" class="pm-primary-btn onboarding-cta" data-reconnect-vault="1">Reconnect vault</button>
+    </div>
+  `;
+  el.listMeta.textContent = 'Session expired';
+  el.itemsList.innerHTML = '';
+  el.readerContent.innerHTML = html;
+  el.galleryMeta.textContent = 'Session expired';
+  el.galleryGrid.innerHTML = html;
+  if (typeof onReconnect === 'function') {
+    el.readerContent.querySelector('[data-reconnect-vault]')?.addEventListener('click', onReconnect);
+    el.galleryGrid.querySelector('[data-reconnect-vault]')?.addEventListener('click', onReconnect);
+  }
 }
