@@ -20,7 +20,7 @@ from cache import chmod_private_fd, ensure_private_dir
 
 logger = logging.getLogger("agent_vault_app.vault_client")
 
-CLIENT_VERSION = "0.4.0"
+CLIENT_VERSION = "0.4.1"
 _MAX_REDIRECTS = 3
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,
@@ -255,7 +255,7 @@ class VaultMCPClient:
     def _upload_path(self) -> str:
         return f"{self._base_path}/assets/upload" if self._base_path else "/assets/upload"
 
-    def upload_file(self, file_path: Path, collection: str) -> dict[str, Any]:
+    def upload_file(self, file_path: Path) -> dict[str, Any]:
         """Upload a local file via multipart/form-data POST /assets/upload (stdlib only)."""
         src = Path(file_path)
         if not src.is_file():
@@ -266,10 +266,6 @@ class VaultMCPClient:
         safe_name = src.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
 
         body = bytearray()
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(b'Content-Disposition: form-data; name="collection"\r\n\r\n')
-        body.extend(collection.encode("utf-8"))
-        body.extend(b"\r\n")
         body.extend(f"--{boundary}\r\n".encode())
         body.extend(
             f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode()

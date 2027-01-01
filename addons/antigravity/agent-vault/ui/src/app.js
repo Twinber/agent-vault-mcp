@@ -53,14 +53,13 @@ import {
   configureTaxonomyView,
 } from './taxonomyView.js';
 
-export const UI_VERSION = '0.4.0';
+export const UI_VERSION = '0.4.1';
 
 let searchDebounce = null;
 
 function syncFilterVisibility() {
   el.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === runtime.activeTab));
   el.filtersMemory.classList.toggle('hidden', runtime.activeTab !== 'memory');
-  el.filtersAssets.classList.toggle('hidden', runtime.activeTab !== 'assets');
   const isConst = runtime.activeTab === 'memory' && state.memory.viewMode === 'constellation';
   el.btnMemIncludeHistory?.classList.toggle('active', state.memory.includeHistory);
   el.btnMemConstellation?.classList.toggle('active', isConst);
@@ -154,7 +153,6 @@ function resetVaultViewState() {
   state.memory.detail = null;
   state.memory.graph = null;
   state.memory.viewMode = 'list';
-  state.assets.collection = 'all';
   state.assets.kind = 'all';
   state.assets.tag = '';
   state.assets.query = '';
@@ -162,8 +160,8 @@ function resetVaultViewState() {
   state.assets.offset = 0;
   state.assets.hasMore = false;
   state.assets.totalAvailable = 0;
-  state.assets.collections = [];
   state.assets.kinds = [];
+  state.assets.topTags = [];
   state.assets.selectedUid = null;
   state.assets.detail = null;
   state.assets.activeMediaIdx = 0;
@@ -267,11 +265,10 @@ async function hydrateFromPayload(data) {
     state.assets.offset = incoming.length;
     state.assets.hasMore = Boolean(data.assets.has_more);
     state.assets.totalAvailable = data.assets.total ?? incoming.length;
-    state.assets.collections = data.assets.collections || [];
     state.assets.kinds = data.assets.kinds || [];
+    state.assets.topTags = data.assets.top_tags || [];
   }
   const targetTab = targetTabFrom(data.tab);
-  if (data.collection) state.assets.collection = data.collection;
   if (data.kind) state.assets.kind = data.kind;
   if (data.tag) state[targetTab].tag = data.tag;
   if (data.query) state[targetTab].query = data.query;
@@ -288,7 +285,6 @@ async function bootstrap(clearClientCaches = true) {
     name: 'agent_vault_bootstrap',
     arguments: {
       tab: runtime.activeTab,
-      collection: state.assets.collection,
       kind: state.assets.kind,
       tag: state[runtime.activeTab].tag || '',
       include_superseded: state.memory.includeHistory,
@@ -367,12 +363,6 @@ el.btnConstReset?.addEventListener('click', () => {
   constState.panX = 0;
   constState.panY = 0;
   drawConstellation();
-});
-
-el.btnBlurPrivate.addEventListener('click', () => {
-  runtime.blurPrivate = !runtime.blurPrivate;
-  el.btnBlurPrivate.classList.toggle('active', runtime.blurPrivate);
-  el.galleryView.classList.toggle('blur-private', runtime.blurPrivate);
 });
 
 // ============================================================================

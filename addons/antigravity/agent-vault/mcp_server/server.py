@@ -7,7 +7,7 @@ via the active in-app profile (`${PLUGIN_DATA}/profiles.json`), providing:
   1. Interactive Viewer (`agent_vault_open` + app-only UI tools):
      - Episodic Memory with hybrid FTS + vector RRF search, visibility badges,
        temporal navigation, semantic links, and a 3D Semantic Constellation graph.
-     - Unified Asset Vault with dynamic collections, kind filters, safe previews,
+     - Unified Asset Vault with kind filters, clickable shared tags, safe previews,
        loopback Range (206) streaming, and bi-directional memory <-> asset links.
      - Visual Taxonomy Manager for per-user scopes and tags.
   2. Full Agent MCP Toolset (model-visible, routed through the active profile):
@@ -80,7 +80,7 @@ logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 
 def _configure_stdio_utf8() -> None:
@@ -296,7 +296,7 @@ def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict
         return cli.call_tool(tool_name, arguments or {})
 
 
-def _vault_upload_file(file_path: Path, collection: str) -> dict[str, Any]:
+def _vault_upload_file(file_path: Path) -> dict[str, Any]:
     cli = _get_vault_client()
     if cli is None:
         raise RuntimeError(
@@ -304,12 +304,12 @@ def _vault_upload_file(file_path: Path, collection: str) -> dict[str, Any]:
         )
     failed_token = str(getattr(cli, "token", "") or "")
     try:
-        return cli.upload_file(file_path, collection)
+        return cli.upload_file(file_path)
     except UnauthorizedError as exc:
         if _try_refresh_active_token(failed_token):
             refreshed_cli = _get_vault_client()
             if refreshed_cli is not None:
-                return refreshed_cli.upload_file(file_path, collection)
+                return refreshed_cli.upload_file(file_path)
         raise RuntimeError(
             "Authentication failed (HTTP 401). Reconnect this vault profile or update its token."
         ) from exc
@@ -662,7 +662,6 @@ def memory_get(uid: str, *, io_pool: ThreadPoolExecutor | None = None) -> dict[s
             linked_assets.append(
                 {
                     "uid": str(a["uid"]),
-                    "collection": str(a.get("collection") or "default"),
                     "title": str(a.get("title") or a["uid"]),
                     "kind": infer_entry_kind(a),
                     "ts": str(a.get("ts") or ""),
@@ -680,7 +679,6 @@ def memory_get(uid: str, *, io_pool: ThreadPoolExecutor | None = None) -> dict[s
                 linked_assets.append(
                     {
                         "uid": str(link["asset_uid"]),
-                        "collection": "",
                         "title": str(link["asset_uid"]),
                         "kind": "other",
                         "ts": str(link.get("created_at") or ""),
@@ -858,14 +856,12 @@ def memory_graph(
 
 
 def asset_list(
-    collection: str = "all",
     kind: str = "all",
     tag: str = "",
     query: str = "",
     limit: int = DEFAULT_PAGE_SIZE,
     offset: int = 0,
 ) -> dict[str, Any]:
-    col_arg = collection.strip() if (collection and collection != "all") else None
     kind_arg = normalize_kind_filter(kind)
     tag_arg = normalize_tag_filter(tag)
     req_limit = max(1, min(int(limit or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
@@ -873,14 +869,13 @@ def asset_list(
 
     degraded = None
     remote_total: int | None = None
-    remote_collections: dict[str, int] | None = None
     remote_kinds: dict[str, int] | None = None
+    raw_top_tags: Any = []
     has_more = False
 
     if query and query.strip():
         search_args: dict[str, Any] = {
             "query": query.strip(),
-            "collection": col_arg,
             "limit": min(req_limit, 50),
         }
         if kind_arg:
@@ -893,7 +888,6 @@ def asset_list(
         entries = [
             {
                 "uid": r["uid"],
-                "collection": r["collection"],
                 "kind": infer_entry_kind(r),
                 "visibility": str(r.get("visibility") or "private"),
                 "ts": r["ts"],
@@ -912,6 +906,7 @@ def asset_list(
             if tag_arg:
                 entries = [e for e in entries if tag_arg in [t.lower() for t in e["tags"]]]
         remote_total = len(entries)
+        raw_top_tags = res.get("top_tags") or []
     else:
         raw_entries = []
         fell_back = False
@@ -919,8 +914,6 @@ def asset_list(
         while len(raw_entries) < req_limit:
             page_n = min(100, req_limit - len(raw_entries))
             args: dict[str, Any] = {"limit": page_n, "offset": cur_offset}
-            if col_arg:
-                args["collection"] = col_arg
             if tag_arg:
                 args["tag"] = tag_arg
             if kind_arg and not fell_back:
@@ -934,10 +927,10 @@ def asset_list(
                         remote_total = int(res["total"])
                     except (TypeError, ValueError):
                         pass
-                if isinstance(res.get("collections"), dict):
-                    remote_collections = {str(k): int(v) for k, v in res["collections"].items()}
                 if isinstance(res.get("kinds"), dict):
                     remote_kinds = {str(k): int(v) for k, v in res["kinds"].items()}
+                if isinstance(res.get("top_tags"), list):
+                    raw_top_tags = res["top_tags"]
             batch = res.get("entries", [])
             if not batch:
                 break
@@ -948,7 +941,6 @@ def asset_list(
         entries = [
             {
                 "uid": r["uid"],
-                "collection": r["collection"],
                 "kind": infer_entry_kind(r),
                 "visibility": str(r.get("visibility") or "private"),
                 "ts": r["ts"],
@@ -968,14 +960,6 @@ def asset_list(
         elif remote_total is not None:
             has_more = (req_offset + raw_count) < remote_total and raw_count > 0
 
-    if remote_collections is not None:
-        collections = dict(remote_collections)
-    else:
-        collections = {}
-        for e in entries:
-            c = str(e.get("collection") or "default")
-            collections[c] = collections.get(c, 0) + 1
-
     if remote_kinds is not None:
         kinds_map = dict(remote_kinds)
     else:
@@ -984,16 +968,15 @@ def asset_list(
             k = str(e.get("kind") or "other")
             kinds_map[k] = kinds_map.get(k, 0) + 1
 
+    top_tags = _normalize_top_tags(raw_top_tags, entries)
+
     return {
         "entries": entries,
-        "collections": [
-            {"collection": k, "count": v}
-            for k, v in sorted(collections.items(), key=lambda kv: (-kv[1], kv[0]))
-        ],
         "kinds": [
             {"kind": k, "count": v}
             for k, v in sorted(kinds_map.items(), key=lambda kv: (-kv[1], kv[0]))
         ],
+        "top_tags": top_tags,
         "total": int(remote_total) if remote_total is not None else len(entries),
         "offset": req_offset,
         "has_more": has_more,
@@ -1045,7 +1028,6 @@ def asset_get(uid: str) -> dict[str, Any]:
     return {
         "entry": {
             "uid": row["uid"],
-            "collection": row["collection"],
             "kind": entry_kind,
             "visibility": str(row.get("visibility") or "private"),
             "ts": row["ts"],
@@ -1389,7 +1371,6 @@ def asset_download_local(
 
     return {
         "uid": str(entry.get("uid") or clean_uid),
-        "collection": str(entry.get("collection") or ""),
         "visibility": str(entry.get("visibility") or "private"),
         "local_path": str(dest),
         "sha256": actual_sha,
@@ -1417,15 +1398,13 @@ def asset_upload_proxy(args: dict[str, Any]) -> dict[str, Any]:
     src = Path(str(file_path_raw)).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"File not found: {src}")
-    collection = str(args.get("collection") or "public").strip() or "public"
-    up = _vault_upload_file(src, collection)
+    up = _vault_upload_file(src)
 
     reg_title = str(args.get("title") or "").strip() or src.name
     role = str(args.get("role") or "file").strip() or "file"
     mime_type = str(args.get("mime_type") or up.get("mime_type") or "").strip() or "application/octet-stream"
     reg_args: dict[str, Any] = {
         "title": reg_title,
-        "collection": str(up.get("collection") or collection),
         "description": str(args.get("description") or ""),
         "media_items": [
             {
@@ -1518,10 +1497,6 @@ MCP_TOOLS = [
                     "enum": ["memory", "assets"],
                     "description": "Initial tab to display (default: 'memory')",
                 },
-                "collection": {
-                    "type": "string",
-                    "description": "Optional collection filter when opening 'assets' (default: 'all')",
-                },
                 "query": {"type": "string", "description": "Optional initial search query"},
                 "uid": {"type": "string", "description": "Optional memory or asset UID to open"},
             },
@@ -1543,7 +1518,6 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "tab": {"type": "string"},
-                "collection": {"type": "string"},
                 "kind": {"type": "string"},
                 "tag": {"type": "string"},
                 "include_superseded": {"type": "boolean"},
@@ -1590,11 +1564,10 @@ MCP_TOOLS = [
     },
     {
         "name": "agent_vault_asset_list",
-        "description": "App-only: lists and searches unified asset entries across collections and kinds.",
+        "description": "App-only: lists and searches unified asset entries across kinds and tags.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "collection": {"type": "string"},
                 "kind": {"type": "string"},
                 "tag": {"type": "string"},
                 "query": {"type": "string"},
@@ -2025,11 +1998,10 @@ MCP_TOOLS = [
     },
     {
         "name": "asset_list",
-        "description": "List cataloged assets, optionally filtered by collection, tag, or kind.",
+        "description": "List cataloged assets, optionally filtered by tag or kind.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "collection": {"type": "string"},
                 "tag": {"type": "string"},
                 "kind": {"type": "string"},
                 "limit": {"type": "integer", "default": 20},
@@ -2039,13 +2011,12 @@ MCP_TOOLS = [
     },
     {
         "name": "asset_search",
-        "description": "Search cataloged assets using hybrid FTS + vector search with optional collection, kind, and tag filters.",
+        "description": "Search cataloged assets using hybrid FTS + vector search with optional kind and tag filters.",
         "inputSchema": {
             "type": "object",
             "required": ["query"],
             "properties": {
                 "query": {"type": "string"},
-                "collection": {"type": "string"},
                 "kind": {"type": "string"},
                 "tag": {"type": "string"},
                 "limit": {"type": "integer", "default": 10},
@@ -2079,10 +2050,9 @@ MCP_TOOLS = [
         "description": "Register an asset referencing files already stored in the vault assets directory. Standalone assets do not create synthetic memories; pass memory_uid to link explicitly.",
         "inputSchema": {
             "type": "object",
-            "required": ["title", "collection", "media_items"],
+            "required": ["title", "media_items"],
             "properties": {
                 "title": {"type": "string"},
-                "collection": {"type": "string"},
                 "media_items": {"type": "array", "items": {"type": "object"}},
                 "description": {"type": "string", "default": ""},
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -2101,7 +2071,6 @@ MCP_TOOLS = [
             "properties": {
                 "file_path": {"type": "string", "description": "Local file path to upload via HTTP POST /assets/upload"},
                 "filename": {"type": "string", "description": "Required when using content_text or content_base64"},
-                "collection": {"type": "string", "default": "public"},
                 "title": {"type": "string"},
                 "description": {"type": "string", "default": ""},
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -2192,7 +2161,6 @@ class AgentVaultMCPAppServer:
     def _bootstrap_payload(
         self,
         tab: str = "memory",
-        collection: str = "all",
         kind: str = "all",
         tag: str = "",
         include_superseded: bool = False,
@@ -2201,7 +2169,6 @@ class AgentVaultMCPAppServer:
     ) -> dict[str, Any]:
         clear_all_caches()
         tab_clean = tab if tab in ("memory", "assets") else "memory"
-        col_clean = collection.strip() if collection and collection.strip() else "all"
         kind_clean = normalize_kind_filter(kind) or "all"
         tag_clean = normalize_tag_filter(tag) or ""
 
@@ -2214,14 +2181,13 @@ class AgentVaultMCPAppServer:
                 "error": config_error,
                 "profiles": profiles_public,
                 "tab": tab_clean,
-                "collection": col_clean,
                 "kind": kind_clean,
                 "tag": tag_clean,
                 "query": query or "",
                 "uid": uid or "",
-                "overview": {"memory": {"total": 0}, "assets": {"total": 0, "collections": {}, "kinds": {}}},
+                "overview": {"memory": {"total": 0}, "assets": {"total": 0, "kinds": {}}},
                 "memory": {"memories": [], "scopes": [], "top_tags": [], "total": 0, "offset": 0, "has_more": False},
-                "assets": {"entries": [], "collections": [], "kinds": [], "total": 0, "offset": 0, "has_more": False},
+                "assets": {"entries": [], "kinds": [], "top_tags": [], "total": 0, "offset": 0, "has_more": False},
             }
 
         mem_data: dict[str, Any] = {
@@ -2235,8 +2201,8 @@ class AgentVaultMCPAppServer:
         }
         asset_data: dict[str, Any] = {
             "entries": [],
-            "collections": [],
             "kinds": [],
+            "top_tags": [],
             "total": 0,
             "offset": 0,
             "has_more": False,
@@ -2254,7 +2220,6 @@ class AgentVaultMCPAppServer:
 
         def _fetch_ast() -> dict[str, Any]:
             return asset_list(
-                collection=col_clean,
                 kind=kind_clean,
                 tag=tag_clean if tab_clean == "assets" else "",
                 query=query if tab_clean == "assets" else "",
@@ -2277,11 +2242,6 @@ class AgentVaultMCPAppServer:
             logger.warning("Bootstrap asset_list failed: %s", exc)
 
         # Derive overview counts directly from memory_list and asset_list (no redundant get_overview RPC).
-        ov_collections = {
-            str(c["collection"]): int(c["count"])
-            for c in (asset_data.get("collections") or [])
-            if isinstance(c, dict) and c.get("collection")
-        }
         ov_kinds = {
             str(k["kind"]): int(k["count"])
             for k in (asset_data.get("kinds") or [])
@@ -2291,7 +2251,6 @@ class AgentVaultMCPAppServer:
             "memory": {"total": int(mem_data.get("total_available", mem_data.get("total", 0)))},
             "assets": {
                 "total": int(asset_data.get("total", 0)),
-                "collections": ov_collections,
                 "kinds": ov_kinds,
             },
         }
@@ -2302,7 +2261,6 @@ class AgentVaultMCPAppServer:
             "error": err_msg,
             "profiles": profiles_public,
             "tab": tab_clean,
-            "collection": col_clean,
             "kind": kind_clean,
             "tag": tag_clean,
             "query": query or "",
@@ -2317,7 +2275,6 @@ class AgentVaultMCPAppServer:
             if name == "agent_vault_open":
                 payload = self._bootstrap_payload(
                     tab=args.get("tab") or "memory",
-                    collection=args.get("collection") or "all",
                     query=args.get("query") or "",
                     uid=args.get("uid") or "",
                 )
@@ -2334,7 +2291,6 @@ class AgentVaultMCPAppServer:
             if name == "agent_vault_bootstrap":
                 payload = self._bootstrap_payload(
                     tab=args.get("tab") or "memory",
-                    collection=args.get("collection") or "all",
                     kind=args.get("kind") or "all",
                     tag=args.get("tag") or "",
                     include_superseded=bool(args.get("include_superseded", False)),
@@ -2371,7 +2327,6 @@ class AgentVaultMCPAppServer:
 
             if name == "agent_vault_asset_list":
                 data = asset_list(
-                    collection=args.get("collection") or "all",
                     kind=args.get("kind") or "all",
                     tag=args.get("tag") or "",
                     query=args.get("query") or "",

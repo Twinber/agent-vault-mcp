@@ -136,49 +136,36 @@ def test_p0_1_is_admin_context_fail_closed() -> None:
 
 
 def test_p0_2_asset_upload_isolation_and_register_validation(asset_store: Any) -> None:
-    alice_up = asset_store.save_upload("private", "secret.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
-    assert alice_up["rel_path"].startswith("alice/private/")
+    alice_up = asset_store.save_upload("secret.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
+    assert alice_up["rel_path"].startswith("alice/")
     assert alice_up["owner_id"] == "alice"
 
-    # Bob tries to register Alice's private file as his own public asset -> MUST fail
+    # Bob tries to register Alice's file as his own public asset -> MUST fail
     with pytest.raises(PermissionError):
         asset_store.register(
             title="Stolen",
-            collection="public",
             media_items=[{"rel_path": alice_up["rel_path"]}],
             owner_id="bob",
             visibility="public",
             is_admin=False,
         )
 
-    # Bob uploads to his own private dir, tries to register it under collection='public' -> MUST fail
-    bob_priv = asset_store.save_upload("private", "bob.png", VALID_PNG_BYTES, "image/png", owner_id="bob")
-    assert bob_priv["rel_path"].startswith("bob/private/")
-    with pytest.raises(PermissionError):
-        asset_store.register(
-            title="Mismatch",
-            collection="public",
-            media_items=[{"rel_path": bob_priv["rel_path"]}],
-            owner_id="bob",
-            visibility="public",
-            is_admin=False,
-        )
-
-    # Admin also cannot silently mismatch collection without explicit override
-    with pytest.raises(ValueError):
-        asset_store.register(
-            title="Admin Mismatch",
-            collection="public",
-            media_items=[{"rel_path": bob_priv["rel_path"]}],
-            owner_id="bob",
-            is_admin=True,
-        )
+    # Bob uploads to his own dir -> works, and legacy nested owner paths still work
+    bob_up = asset_store.save_upload("bob.png", VALID_PNG_BYTES, "image/png", owner_id="bob")
+    assert bob_up["rel_path"].startswith("bob/")
+    bob_entry = asset_store.register(
+        title="Bob Asset",
+        media_items=[{"rel_path": bob_up["rel_path"]}],
+        owner_id="bob",
+        visibility="private",
+        is_admin=False,
+    )
+    assert bob_entry["owner_id"] == "bob"
 
     # Spoofed sha256/size_bytes from client are ignored and recomputed from disk
     real_sha = hashlib.sha256(VALID_PNG_BYTES).hexdigest()
     alice_entry = asset_store.register(
         title="Alice Genuine",
-        collection="private",
         media_items=[
             {
                 "rel_path": alice_up["rel_path"],
@@ -197,8 +184,7 @@ def test_p0_2_asset_upload_isolation_and_register_validation(asset_store: Any) -
     with pytest.raises(PermissionError, match="invalid or inaccessible"):
         asset_store.register(
             title="Probe",
-            collection="private",
-            media_items=[{"rel_path": "alice/private/does-not-exist.png"}],
+            media_items=[{"rel_path": "alice/does-not-exist.png"}],
             owner_id="bob",
         )
 
@@ -449,10 +435,9 @@ def test_p1_s5_rate_limiter_slow_down_prune_and_session_version(auth_store: Any)
 
 
 def test_p1_s6_signed_url_cap_expiry_revocation_and_like_escape(asset_store: Any) -> None:
-    up_sh = asset_store.save_upload("shared", "team.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
+    up_sh = asset_store.save_upload("team.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
     entry = asset_store.register(
         title="Team Image",
-        collection="shared",
         media_items=[{"rel_path": up_sh["rel_path"]}],
         owner_id="alice",
         visibility="shared",
@@ -697,8 +682,8 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
         ]
         with httpx.Client(base_url=base_url, timeout=10.0) as c:
             for fname, data, mime, expect_inline in cases:
-                up = ast.save_upload("public", fname, data, mime, owner_id="alice")
-                ent = ast.register(title=fname, collection="public", media_items=[{"rel_path": up["rel_path"]}], owner_id="alice", visibility="public")
+                up = ast.save_upload(fname, data, mime, owner_id="alice")
+                ent = ast.register(title=fname, media_items=[{"rel_path": up["rel_path"]}], owner_id="alice", visibility="public")
                 mid = ast.get(ent["uid"], principal_id="alice")["media"][0]["media_id"]
                 tok = ast.create_signed_token(mid, principal_id="alice")["token"]
                 resp = c.get(f"/assets/signed/{tok}", headers={"Accept-Encoding": "gzip"})
@@ -730,9 +715,9 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
                 {"target_uid": m["uid"], "body": "x", "visibility": "public"},
             )[0] is True
             # Bob tries to attach nonexistent/foreign asset -> error
-            alice_priv_up = ast.save_upload("private", "a_secret.png", VALID_PNG_BYTES, "image/png", owner_id=alice["id"])
+            alice_priv_up = ast.save_upload("a_secret.png", VALID_PNG_BYTES, "image/png", owner_id=alice["id"])
             alice_priv_ast = ast.register(
-                title="Alice Priv Asset", collection="private",
+                title="Alice Priv Asset",
                 media_items=[{"rel_path": alice_priv_up["rel_path"]}],
                 owner_id=alice["id"], visibility="private",
             )
@@ -748,7 +733,6 @@ def test_e2e_http_p0_1_oauth_device_admin_blocked_and_p1_s1_s5_s6(
 
             # Chunked upload (no Content-Length) > max_upload_bytes (1024) -> HTTP 413
             def _gen() -> Iterator[bytes]:
-                yield b"--b\r\nContent-Disposition: form-data; name=\"collection\"\r\n\r\npublic\r\n"
                 yield b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\n\r\n"
                 yield b"X" * 1500
                 yield b"\r\n--b--\r\n"

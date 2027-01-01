@@ -537,16 +537,14 @@ def create_mcp_server(
 
     @mcp.tool()
     def asset_list(
-        collection: str | None = None,
         tag: str | None = None,
         kind: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List cataloged assets, optionally filtered by collection, tag, or kind."""
+        """List cataloged assets, optionally filtered by tag or kind."""
         principal_id, is_admin, _ = _caller_context()
         return assets.list_entries(
-            collection=collection,
             tag=tag,
             kind=kind,
             limit=limit,
@@ -558,7 +556,6 @@ def create_mcp_server(
     @mcp.tool()
     def asset_search(
         query: str,
-        collection: str | None = None,
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
@@ -567,7 +564,6 @@ def create_mcp_server(
         principal_id, is_admin, _ = _caller_context()
         return assets.search(
             query=query,
-            collection=collection,
             kind=kind,
             tag=tag,
             limit=limit,
@@ -612,7 +608,6 @@ def create_mcp_server(
     @mcp.tool()
     def asset_register(
         title: str,
-        collection: str,
         media_items: list[dict[str, Any]],
         description: str = "",
         tags: list[str] | None = None,
@@ -633,7 +628,6 @@ def create_mcp_server(
         res = dict(
             assets.register(
                 title=title,
-                collection=collection,
                 media_items=sanitized_items,
                 description=description,
                 tags=validated_tags,
@@ -660,7 +654,6 @@ def create_mcp_server(
     @mcp.tool()
     def asset_upload(
         filename: str,
-        collection: str = "public",
         title: str | None = None,
         description: str = "",
         tags: list[str] | None = None,
@@ -701,7 +694,6 @@ def create_mcp_server(
             )
 
         saved = assets.save_upload(
-            collection=collection,
             filename=filename,
             data=data,
             mime_type=mime_type,
@@ -717,7 +709,6 @@ def create_mcp_server(
         reg = dict(
             assets.register(
                 title=entry_title,
-                collection=collection,
                 media_items=[media_item],
                 description=description,
                 tags=validated_tags,

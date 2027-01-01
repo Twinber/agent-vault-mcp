@@ -445,13 +445,13 @@ def test_store_composite_sha256_and_isolation(vault_backend: tuple[str, Any, Any
     assert mem.get(b1["uid"], is_admin=True)["uid"] == b1["uid"]
 
     # Asset isolation checks.
-    f_priv = ast.save_upload("private", "bob_secret.txt", b"top secret bytes", owner_id=bob["id"])
-    f_pub = ast.save_upload("public", "bob_open.txt", b"open bytes", owner_id=bob["id"])
-    f_sh = ast.save_upload("shared", "bob_team.txt", b"team bytes", owner_id=bob["id"])
+    f_priv = ast.save_upload("bob_secret.txt", b"top secret bytes", owner_id=bob["id"])
+    f_pub = ast.save_upload("bob_open.txt", b"open bytes", owner_id=bob["id"])
+    f_sh = ast.save_upload("bob_team.txt", b"team bytes", owner_id=bob["id"])
 
-    ast_priv = ast.register("Bob Secret Asset", "private", [{"rel_path": f_priv["rel_path"]}], description="secretword", owner_id=bob["id"], visibility="private")
-    ast_pub = ast.register("Bob Public Asset", "public", [{"rel_path": f_pub["rel_path"]}], description="openword", owner_id=bob["id"], visibility="public")
-    ast_sh = ast.register("Bob Shared Asset", "shared", [{"rel_path": f_sh["rel_path"]}], description="teamword", owner_id=bob["id"], visibility="shared")
+    ast_priv = ast.register("Bob Secret Asset", [{"rel_path": f_priv["rel_path"]}], description="secretword", owner_id=bob["id"], visibility="private")
+    ast_pub = ast.register("Bob Public Asset", [{"rel_path": f_pub["rel_path"]}], description="openword", owner_id=bob["id"], visibility="public")
+    ast_sh = ast.register("Bob Shared Asset", [{"rel_path": f_sh["rel_path"]}], description="teamword", owner_id=bob["id"], visibility="shared")
 
     assert {e["uid"] for e in ast.list_entries(principal_id=alice["id"])["entries"]} == {ast_pub["uid"]}
     assert ast.list_entries(principal_id=alice["id"])["total"] == 1
@@ -528,7 +528,6 @@ def test_e2e_http_multiuser_and_remote_cli(
                 client, alice_h, "asset_upload",
                 {
                     "filename": "shared_note.txt",
-                    "collection": "shared",
                     "title": "Alice Shared File",
                     "description": "sharedassetkeyword",
                     "content_text": "hello shared world",
@@ -677,7 +676,6 @@ def test_e2e_http_multiuser_and_remote_cli(
         upload_file.write_text("remote cli uploaded payload", encoding="utf-8")
         assert cli_mod.main([
             "remote", "asset", "upload", str(upload_file),
-            "--collection", "public",
             "--title", "CLI Sample File",
             "--description", "cliartifactword",
             "--tags", "cli",

@@ -481,7 +481,6 @@ class FakeAssetStore:
 
     def save_upload(
         self,
-        collection: str,
         filename: str,
         data: bytes,
         mime_type: str | None = None,
@@ -489,9 +488,9 @@ class FakeAssetStore:
         owner_id: str = "default",
     ) -> dict[str, Any]:
         self.calls.append(
-            ("save_upload", {"collection": collection, "filename": filename, "size": len(data), "mime_type": mime_type, "owner_id": owner_id})
+            ("save_upload", {"filename": filename, "size": len(data), "mime_type": mime_type, "owner_id": owner_id})
         )
-        rel = f"{owner_id}/{collection}/{filename}"
+        rel = f"{owner_id}/{filename}"
         full = self.root / rel
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(data)
@@ -506,7 +505,6 @@ class FakeAssetStore:
     def register(
         self,
         title: str,
-        collection: str,
         media_items: list[dict[str, Any]],
         description: str = "",
         tags: list[str] | None = None,
@@ -516,7 +514,6 @@ class FakeAssetStore:
         visibility: str = "private",
         *,
         is_admin: bool = False,
-        allow_collection_mismatch: bool = False,
         cleanup_on_error: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
@@ -524,7 +521,6 @@ class FakeAssetStore:
                 "register",
                 {
                     "title": title,
-                    "collection": collection,
                     "media_items": media_items,
                     "description": description,
                     "tags": tags,
@@ -537,7 +533,6 @@ class FakeAssetStore:
         resolved_kind = kind or ("code" if media_items and media_items[0].get("rel_path", "").endswith(".py") else "document")
         entry = {
             "uid": uid,
-            "collection": collection,
             "kind": resolved_kind,
             "title": title,
             "description": description,
@@ -557,7 +552,6 @@ class FakeAssetStore:
         self.entries[uid] = entry
         return {
             "uid": uid,
-            "collection": collection,
             "kind": resolved_kind,
             "owner_id": owner_id,
             "visibility": visibility,
@@ -569,7 +563,6 @@ class FakeAssetStore:
 
     def list_entries(
         self,
-        collection: str | None = None,
         tag: str | None = None,
         kind: str | None = None,
         limit: int = 20,
@@ -578,13 +571,12 @@ class FakeAssetStore:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
-            ("list_entries", {"collection": collection, "tag": tag, "kind": kind, "limit": limit, "offset": offset})
+            ("list_entries", {"tag": tag, "kind": kind, "limit": limit, "offset": offset})
         )
         rows = [
             e
             for e in self.entries.values()
-            if (collection is None or e["collection"] == collection)
-            and (tag is None or tag in e["tags"])
+            if (tag is None or tag in e["tags"])
             and (kind is None or e["kind"] == kind)
         ]
         return {
@@ -592,15 +584,14 @@ class FakeAssetStore:
             "count": len(rows[offset : offset + limit]),
             "limit": limit,
             "offset": offset,
-            "collections": {},
             "kinds": {},
+            "top_tags": [],
             "entries": rows[offset : offset + limit],
         }
 
     def search(
         self,
         query: str,
-        collection: str | None = None,
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
@@ -608,7 +599,7 @@ class FakeAssetStore:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         self.calls.append(
-            ("search", {"query": query, "collection": collection, "kind": kind, "tag": tag, "limit": limit})
+            ("search", {"query": query, "kind": kind, "tag": tag, "limit": limit})
         )
         return {"query": query, "count": 0, "results": []}
 
@@ -637,7 +628,6 @@ class FakeAssetStore:
                 primary = e["media"][0] if e["media"] else {}
                 out[uid] = {
                     "uid": e["uid"],
-                    "collection": e["collection"],
                     "title": e["title"],
                     "kind": e["kind"],
                     "ts": e["ts"],
@@ -652,7 +642,6 @@ class FakeAssetStore:
         return [
             {
                 "uid": e["uid"],
-                "collection": e["collection"],
                 "title": e["title"],
                 "description": e["description"],
                 "kind": e["kind"],
@@ -874,7 +863,6 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
                 "asset_upload",
                 {
                     "filename": "notes.md",
-                    "collection": "public",
                     "title": "Design Notes",
                     "description": "Draft spec",
                     "tags": ["design"],
@@ -885,7 +873,7 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
             up_payload = json.loads(up_res["content"][0]["text"])
             assert up_payload["linked_memory_uid"] is None
             assert len(mem.entries) == 0
-            assert up_payload["rel_path"] == "admin/public/notes.md"
+            assert up_payload["rel_path"] == "admin/notes.md"
             assert up_payload["size_bytes"] == len(b"# Hello clean vault\n")
 
             # asset_upload with unknown tag fails BEFORE saving file
@@ -896,13 +884,12 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
                 "asset_upload",
                 {
                     "filename": "should-not-exist.md",
-                    "collection": "public",
                     "tags": ["unknown-tag"],
                     "content_text": "nope",
                 },
             )
             assert bad_tag_up.get("isError") is True
-            assert not (tmp_path / "assets_root" / "admin" / "public" / "should-not-exist.md").exists()
+            assert not (tmp_path / "assets_root" / "admin" / "should-not-exist.md").exists()
 
             # asset_upload with multiline base64 & explicit memory_uid links cleanly
             explicit_mem = mem.append("Explicit Parent", "Parent body", scope="project", tags=["spec"])
@@ -915,7 +902,6 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
                 "asset_upload",
                 {
                     "filename": "run.py",
-                    "collection": "public",
                     "memory_uid": explicit_mem["uid"],
                     "content_base64": b64_multiline,
                 },
@@ -957,8 +943,7 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
                 "asset_register",
                 {
                     "title": "Registered Item",
-                    "collection": "public",
-                    "media_items": [{"rel_path": "public/notes.md"}],
+                    "media_items": [{"rel_path": "notes.md"}],
                     "kind": "document",
                 },
             )
@@ -1053,7 +1038,6 @@ def test_http_upload_limits_and_signed_download_headers(tmp_path: Path, monkeypa
             r_early = client.post(
                 "/assets/upload",
                 headers=auth,
-                data={"collection": "public"},
                 files={"file": ("big.bin", b"A" * 1500, "application/octet-stream")},
             )
             assert r_early.status_code == 413
@@ -1110,7 +1094,6 @@ def test_http_upload_post_read_limit_413(tmp_path: Path, monkeypatch: pytest.Mon
         resp = client.post(
             "/assets/upload",
             headers={"Authorization": "Bearer tok"},
-            data={"collection": "public"},
             files={"file": ("over.bin", b"Z" * 1025, "application/octet-stream")},
         )
         assert resp.status_code == 413
@@ -1142,7 +1125,7 @@ def test_cli_scopes_tags_and_cleanup_commands(
     capsys.readouterr()
     assert cli_mod.main(["tags", "create", "modern-tag"]) == 0
     capsys.readouterr()
-    ast.register(title="Asset", collection="public", media_items=[{"rel_path": "public/a.png"}], tags=["legacy-tag"])
+    ast.register(title="Asset", media_items=[{"rel_path": "a.png"}], tags=["legacy-tag"])
     mem.append("Mem", "Body", scope="journal", tags=["legacy-tag"], owner_id="default")
 
     assert cli_mod.main(["tags", "list"]) == 0

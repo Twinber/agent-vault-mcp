@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.5] - 2027-01-02
+
+### Added
+- **Clickable `top_tags` ribbon on Assets:** `AssetStore.list_entries()` and `PostgresAssetStore.list_entries()` now return `top_tags` (owner-scoped tag counts across visible assets), surfaced in the Antigravity viewer Assets tab with cross-filtering to Memory.
+
+### Changed
+- **Removed legacy `collection` concept from assets:** Assets are now classified solely by `kind` (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`), shared per-user `tags`, and unified `visibility` (`private` | `shared` | `public`).
+  - SQLite (`_migrate_schema`) drops `idx_asset_collection`, rebuilds `asset_fts` over `(title, description)`, and drops `asset_entry.collection`.
+  - PostgreSQL (`_asset_schema_sql`) idempotently drops `idx_pg_asset_collection` and `asset_entry.collection`.
+  - Existing files on disk remain untouched: `_is_within_owner_dir()` accepts both legacy nested `assets/<owner>/<old_sub>/<file>` and new flat `assets/<owner>/<file>` paths.
+  - Updated `POST /assets/upload`, `asset_list`, `asset_search`, `asset_register`, `asset_upload`, `agent-vault remote asset ...`, and plugin tool schemas to drop `collection`.
+- **Antigravity plugin (`addons/antigravity/agent-vault/` → `v0.4.1`):**
+  - Removed asset collection pills, `Discreet` blur toggle, and `🔒 public` card badges; added a clickable `top_tags` ribbon mirroring the Memory tab.
+  - Kept the header `Assets` / `Memory` count badges synced when unfiltered lists reload (fixing the stale `Assets 0` badge).
+
 ## [0.6.4] - 2027-01-02
 
 ### Added

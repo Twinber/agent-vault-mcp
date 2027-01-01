@@ -675,8 +675,6 @@ def _cmd_memory_supersede(args: argparse.Namespace) -> int:
 
 def _cmd_asset_list(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"limit": args.limit, "offset": args.offset}
-    if args.collection:
-        payload["collection"] = args.collection
     if args.tag:
         payload["tag"] = args.tag
     if args.kind:
@@ -686,8 +684,6 @@ def _cmd_asset_list(args: argparse.Namespace) -> int:
 
 def _cmd_asset_search(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"query": args.query, "limit": args.limit}
-    if args.collection:
-        payload["collection"] = args.collection
     if args.tag:
         payload["tag"] = args.tag
     if args.kind:
@@ -706,7 +702,6 @@ def _cmd_asset_upload(args: argparse.Namespace) -> int:
     data = path.read_bytes()
     payload: dict[str, Any] = {
         "filename": args.filename or path.name,
-        "collection": args.collection,
         "description": args.description or "",
         "visibility": args.visibility,
     }
@@ -873,7 +868,6 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     asset_sub = p_asset.add_subparsers(dest="asset_command", required=True)
 
     p_a_list = asset_sub.add_parser("list", help="List cataloged assets", parents=[conn_opts])
-    p_a_list.add_argument("--collection", default=None)
     p_a_list.add_argument("--tag", default=None)
     p_a_list.add_argument("--kind", default=None)
     p_a_list.add_argument("--limit", type=int, default=20)
@@ -882,7 +876,6 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
 
     p_a_search = asset_sub.add_parser("search", help="Search cataloged assets", parents=[conn_opts])
     p_a_search.add_argument("query", help="Search query")
-    p_a_search.add_argument("--collection", default=None)
     p_a_search.add_argument("--tag", default=None)
     p_a_search.add_argument("--kind", default=None)
     p_a_search.add_argument("--limit", type=int, default=10)
@@ -895,7 +888,6 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_a_up = asset_sub.add_parser("upload", help="Upload a file via MCP asset_upload", parents=[conn_opts])
     p_a_up.add_argument("file", help="Local file path to upload")
     p_a_up.add_argument("--filename", default=None, help="Override stored filename")
-    p_a_up.add_argument("--collection", default="public")
     p_a_up.add_argument("--title", default=None)
     p_a_up.add_argument("--description", default="")
     p_a_up.add_argument("--tags", default=None, help="Comma-separated tags")

@@ -463,7 +463,7 @@ def build_app(settings: Settings) -> Starlette:
             )
         owner_id = auth_ctx.principal_id or DEFAULT_OWNER_ID
         try:
-            collection, filename, content_type, data = await read_multipart_upload_streaming(
+            filename, content_type, data = await read_multipart_upload_streaming(
                 request,
                 settings.max_upload_bytes,
             )
@@ -484,7 +484,6 @@ def build_app(settings: Settings) -> Starlette:
 
         saved = await anyio.to_thread.run_sync(
             lambda: assets.save_upload(
-                collection=collection,
                 filename=filename,
                 data=data,
                 mime_type=content_type,

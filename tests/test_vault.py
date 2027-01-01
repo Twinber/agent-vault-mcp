@@ -118,12 +118,11 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         store.resolve_safe_path("/etc/passwd")
 
-    pub_up = store.save_upload("public", "banner.png", b"PNGDATA_PUBLIC", "image/png")
-    priv_up = store.save_upload("private", "diary.png", b"PNGDATA_PRIVATE", "image/png")
+    pub_up = store.save_upload("banner.png", b"PNGDATA_PUBLIC", "image/png")
+    priv_up = store.save_upload("diary.png", b"PNGDATA_PRIVATE", "image/png")
 
     pub_entry = store.register(
         title="Public Banner",
-        collection="public",
         description="Hero artwork for docs",
         tags=["artwork", "banner"],
         visibility="public",
@@ -131,14 +130,13 @@ def test_asset_store_privacy_and_signing(tmp_path: Path) -> None:
     )
     priv_entry = store.register(
         title="Private Snapshot",
-        collection="private",
         description="Personal archive image",
         tags=["personal"],
         visibility="private",
         media_items=[{"rel_path": priv_up["rel_path"], "role": "image", "label": "Private"}],
     )
 
-    assert store.list_entries(collection="public")["count"] == 1
+    assert store.list_entries()["count"] == 2
     assert store.list_entries(tag="personal")["count"] == 1
     assert store.search("Hero artwork")["count"] == 1
 
@@ -325,7 +323,6 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             up_resp = client.post(
                 "/assets/upload",
                 headers={"Authorization": f"Bearer {token}"},
-                data={"collection": "private"},
                 files={"file": ("secret_plan.png", b"SECRET_IMAGE_BYTES", "image/png")},
             )
             assert up_resp.status_code == 201
@@ -342,7 +339,6 @@ def test_end_to_end_http_and_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                         "name": "asset_register",
                         "arguments": {
                             "title": "Secret Plan",
-                            "collection": "private",
                             "media_items": [{"rel_path": up_data["rel_path"], "role": "image"}],
                         },
                     },
@@ -508,10 +504,9 @@ def _run_postgres_pgvector_hybrid_optional(
         assets_root=tmp_path / "assets",
         signing_secret="pg-test-secret",
     )
-    up = ast_sq.save_upload("public", "stage.png", b"STAGE_PNG_BYTES", "image/png")
+    up = ast_sq.save_upload("stage.png", b"STAGE_PNG_BYTES", "image/png")
     ast_sq.register(
         title="Trío abrazado tras el último acorde",
-        collection="public",
         description="Fotografía sobre el escenario al terminar el concierto con guitarra y piano.",
         tags=["concierto", "escenario", "trio"],
         media_items=[{"rel_path": up["rel_path"], "role": "image"}],

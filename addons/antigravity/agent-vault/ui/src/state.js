@@ -1,7 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { BoundedMap, escapeHtml } from './utils.js';
 
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.4.1';
 export const app = new App({ name: 'Agent Vault', version: APP_VERSION }, {});
 
 export const thumbCache = new BoundedMap(200);
@@ -16,7 +16,6 @@ export const runtime = {
   needsOnboarding: false,
   configError: '',
   profiles: { active_profile_id: null, profiles: [] },
-  blurPrivate: false,
   thumbLoadGen: 0,
   thumbObserver: null,
   thumbQueue: new Set(),
@@ -44,7 +43,6 @@ export const state = {
     loadingMore: false,
   },
   assets: {
-    collection: 'all',
     kind: 'all',
     tag: '',
     query: '',
@@ -53,8 +51,8 @@ export const state = {
     offset: 0,
     hasMore: false,
     totalAvailable: 0,
-    collections: [],
     kinds: [],
+    topTags: [],
     selectedUid: null,
     detail: null,
     activeMediaIdx: 0,
@@ -105,13 +103,10 @@ export const el = {
   pmManageList: document.getElementById('pm-manage-list'),
   searchInput: document.getElementById('search-input'),
   filtersMemory: document.getElementById('filters-memory'),
-  filtersAssets: document.getElementById('filters-assets'),
   memScope: document.getElementById('mem-scope'),
   btnMemIncludeHistory: document.getElementById('btn-mem-include-history'),
   btnMemConstellation: document.getElementById('btn-mem-constellation'),
   memoryTagsRibbon: document.getElementById('memory-tags-ribbon'),
-  assetColSeg: document.getElementById('asset-col-seg'),
-  btnBlurPrivate: document.getElementById('btn-blur-private'),
   assetKindRibbon: document.getElementById('asset-kind-ribbon'),
   assetTagRibbon: document.getElementById('asset-tag-ribbon'),
   splitView: document.getElementById('split-view'),

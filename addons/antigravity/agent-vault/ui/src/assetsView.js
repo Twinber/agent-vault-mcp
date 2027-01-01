@@ -10,6 +10,7 @@ import {
   state,
   textPreviewCache,
   thumbCache,
+  updateBadges,
 } from './state.js';
 import {
   KIND_ORDER,
@@ -86,8 +87,9 @@ export function renderAssetKindRibbon() {
 
 export function renderAssetTagRibbon() {
   if (!el.assetTagRibbon) return;
+  const tags = state.assets.topTags || [];
   const activeTag = state.assets.tag;
-  if (runtime.activeTab !== 'assets' || !activeTag) {
+  if (runtime.activeTab !== 'assets' || (!tags.length && !activeTag)) {
     el.assetTagRibbon.classList.add('hidden');
     return;
   }
@@ -96,67 +98,47 @@ export function renderAssetTagRibbon() {
 
   const lbl = document.createElement('span');
   lbl.className = 'ribbon-label';
-  lbl.textContent = 'Tag';
+  lbl.textContent = 'Tags';
   el.assetTagRibbon.appendChild(lbl);
 
-  const clearBtn = document.createElement('button');
-  clearBtn.className = 'pill-clear';
-  clearBtn.type = 'button';
-  clearBtn.textContent = `#${activeTag} ×`;
-  clearBtn.title = 'Clear tag filter';
-  clearBtn.addEventListener('click', () => runSafe('Filter failed', () => {
-    state.assets.tag = '';
-    closeAssetDetail();
-    return fetchAssetList();
-  }));
-  el.assetTagRibbon.appendChild(clearBtn);
-
-  const crossBtn = document.createElement('button');
-  crossBtn.className = 'facet-chip cross-btn';
-  crossBtn.type = 'button';
-  crossBtn.textContent = '→ Memory';
-  crossBtn.title = `Filter Memory by #${activeTag}`;
-  crossBtn.addEventListener('click', () => runSafe('Cross-filter failed', () => _callbacks.crossFilterTagToMemory(activeTag)));
-  el.assetTagRibbon.appendChild(crossBtn);
-}
-
-export function renderAssetFilters() {
-  const ovCols = runtime.overview?.assets?.collections || {};
-  const colSet = new Set(Object.keys(ovCols));
-  for (const c of state.assets.collections || []) {
-    if (c.collection) colSet.add(c.collection);
-  }
-  if (state.assets.collection !== 'all') colSet.add(state.assets.collection);
-  const colNames = [...colSet].sort();
-
-  el.assetColSeg.innerHTML = '';
-  const allBtn = document.createElement('button');
-  allBtn.className = `seg-btn${state.assets.collection === 'all' ? ' active' : ''}`;
-  allBtn.dataset.col = 'all';
-  allBtn.textContent = 'All';
-  allBtn.addEventListener('click', () => runSafe('Filter failed', () => {
-    state.assets.collection = 'all';
-    closeAssetDetail();
-    return fetchAssetList();
-  }));
-  el.assetColSeg.appendChild(allBtn);
-
-  for (const col of colNames) {
-    const btn = document.createElement('button');
-    const isPriv = col.toLowerCase() === 'private';
-    btn.className = `seg-btn${isPriv ? ' seg-private' : ' seg-accent'}${state.assets.collection === col ? ' active' : ''}`;
-    btn.dataset.col = col;
-    btn.textContent = isPriv ? `🔒 ${col}` : col;
-    btn.addEventListener('click', () => runSafe('Filter failed', () => {
-      state.assets.collection = col;
+  if (activeTag) {
+    const clearBtn = document.createElement('button');
+    clearBtn.className = 'pill-clear';
+    clearBtn.type = 'button';
+    clearBtn.textContent = `#${activeTag} ×`;
+    clearBtn.title = 'Clear tag filter';
+    clearBtn.addEventListener('click', () => runSafe('Filter failed', () => {
+      state.assets.tag = '';
       closeAssetDetail();
       return fetchAssetList();
     }));
-    el.assetColSeg.appendChild(btn);
+    el.assetTagRibbon.appendChild(clearBtn);
+
+    const crossBtn = document.createElement('button');
+    crossBtn.className = 'facet-chip cross-btn';
+    crossBtn.type = 'button';
+    crossBtn.textContent = '→ Memory';
+    crossBtn.title = `Filter Memory by #${activeTag}`;
+    crossBtn.addEventListener('click', () => runSafe('Cross-filter failed', () => _callbacks.crossFilterTagToMemory(activeTag)));
+    el.assetTagRibbon.appendChild(crossBtn);
   }
 
-  el.btnBlurPrivate.classList.toggle('active', runtime.blurPrivate);
-  el.galleryView.classList.toggle('blur-private', runtime.blurPrivate);
+  for (const t of tags.slice(0, 18)) {
+    if (t.tag === activeTag) continue;
+    const chip = document.createElement('button');
+    chip.className = 'facet-chip';
+    chip.type = 'button';
+    chip.textContent = t.count > 0 ? `#${t.tag} (${t.count})` : `#${t.tag}`;
+    chip.addEventListener('click', () => runSafe('Filter failed', () => {
+      state.assets.tag = t.tag;
+      closeAssetDetail();
+      return fetchAssetList();
+    }));
+    el.assetTagRibbon.appendChild(chip);
+  }
+}
+
+export function renderAssetFilters() {
   renderAssetKindRibbon();
   renderAssetTagRibbon();
 }
@@ -181,11 +163,6 @@ function appendAssetLoadMoreButton() {
   el.galleryGrid.appendChild(wrap);
 }
 
-function isEntryPrivate(entry) {
-  if (entry?.visibility) return String(entry.visibility).toLowerCase() === 'private';
-  return String(entry?.collection || '').toLowerCase() === 'private';
-}
-
 function visibilityBadgeHtml(visibility) {
   const vis = String(visibility || 'private').toLowerCase();
   if (vis === 'public') return '<span class="vis-badge vis-public">🌐 Public</span>';
@@ -195,18 +172,13 @@ function visibilityBadgeHtml(visibility) {
 
 export function renderAssetGrid() {
   const { items, query, degraded, kind, tag, totalAvailable } = state.assets;
-  const ov = runtime.overview?.assets;
   const hasQuery = Boolean(query && query.trim());
-  const colBreakdown = ov?.collections
-    ? Object.entries(ov.collections).map(([k, v]) => `${v} ${k}`).join(' · ')
-    : '';
   const countText = totalAvailable > items.length
     ? `${items.length} of ${totalAvailable} assets`
     : `${items.length} assets`;
   el.galleryMeta.textContent = countText
     + (kind && kind !== 'all' ? ` · ${kind}` : '')
     + (tag ? ` · #${tag}` : '')
-    + (colBreakdown ? ` · ${colBreakdown}` : '')
     + (degraded ? ' · lexical fallback' : '');
   el.galleryGrid.innerHTML = '';
 
@@ -220,18 +192,18 @@ export function renderAssetGrid() {
 
   for (const entry of items) {
     const card = document.createElement('div');
-    const isPriv = isEntryPrivate(entry);
     const entryKind = entry.kind || 'other';
+    const vis = String(entry.visibility || 'private').toLowerCase();
     const canThumb = entryKind === 'image' || entryKind === 'video';
-    card.className = `gal-card col-${isPriv ? 'private' : escapeAttr(entry.collection)}`;
+    card.className = 'gal-card';
     card.dataset.uid = entry.uid;
 
-    const colBadge = isPriv
-      ? `<span class="gal-badge gal-badge-private">🔒 ${escapeHtml(entry.collection)}</span>`
-      : `<span class="gal-badge gal-badge-public">${escapeHtml(entry.collection)}</span>`;
+    const leftBadges = [];
+    if (entryKind !== 'image') leftBadges.push(`<span class="gal-badge">${kindIcon(entryKind)} ${escapeHtml(entryKind)}</span>`);
+    if (vis === 'public') leftBadges.push('<span class="gal-badge">🌐 public</span>');
+    else if (vis === 'shared') leftBadges.push('<span class="gal-badge">👥 shared</span>');
 
     const rightBadges = [];
-    if (entryKind !== 'image') rightBadges.push(`<span class="gal-badge">${kindIcon(entryKind)} ${escapeHtml(entryKind)}</span>`);
     if (entry.media_count > 1) rightBadges.push(`<span class="gal-badge">+${entry.media_count - 1}</span>`);
     const matchBadge = renderMatchBadge(entry, hasQuery);
 
@@ -253,10 +225,10 @@ export function renderAssetGrid() {
     card.innerHTML = `
       <div class="gal-thumb-wrap">
         ${thumbHtml}
-        <div class="gal-badges">
-          ${colBadge}
+        ${(leftBadges.length || rightBadges.length) ? `<div class="gal-badges">
+          <span class="card-badges-inline">${leftBadges.join('')}</span>
           <span class="card-badges-inline">${rightBadges.join('')}</span>
-        </div>
+        </div>` : ''}
       </div>
       <div class="gal-card-body">
         <div class="gal-card-date">${escapeHtml(formatDate(entry.ts))} ${matchBadge}</div>
@@ -437,7 +409,6 @@ async function renderAssetDetail(entry) {
   const visualMedia = audioOnlyEntry ? [] : allMedia.filter((m) => m.role !== 'audio' && m.kind !== 'audio');
   const audioMedia = allMedia.filter((m) => m.role === 'audio' || m.kind === 'audio');
   const activeItem = visualMedia[state.assets.activeMediaIdx] || visualMedia[0] || null;
-  const isPriv = isEntryPrivate(entry);
   const entryKind = entry.kind || (audioOnlyEntry ? 'audio' : 'other');
 
   const canCtx = Boolean(runtime.hostCaps.updateModelContext);
@@ -507,10 +478,9 @@ async function renderAssetDetail(entry) {
       `).join('')}
     </div>
 
-    <div class="doc-hero ${isPriv ? 'theme-private' : 'theme-accent'}">
+    <div class="doc-hero theme-accent">
       <div class="hero-eyebrow">
         <span class="card-badges-inline">
-          <span class="pill ${isPriv ? 'pill-private' : 'pill-accent'}">${escapeHtml(entry.collection)}</span>
           ${kindBadgeHtml(entryKind)}
           ${visibilityBadgeHtml(entry.visibility)}
         </span>
@@ -564,13 +534,13 @@ async function renderAssetDetail(entry) {
 
   document.getElementById('btn-cite-asset')?.addEventListener('click', () => runSafe('Cite failed', async () => {
     const tagsLine = assetTags.length ? `\nTags: ${assetTags.join(', ')}` : '';
-    const text = `[Agent Vault Asset · ${entry.collection} · ${entryKind} · ${entry.uid} · ${entry.ts}]${tagsLine}\nTitle: ${entry.title}\n${entry.description || ''}`;
+    const text = `[Agent Vault Asset · ${entryKind} · ${entry.uid} · ${entry.ts}]${tagsLine}\nTitle: ${entry.title}\n${entry.description || ''}`;
     await app.updateModelContext({ content: [{ type: 'text', text }] });
     showToast('Asset attached to your next message');
   }));
 
   document.getElementById('btn-ask-asset')?.addEventListener('click', () => runSafe('Send failed', async () => {
-    const msg = `Let's look at Agent Vault asset "${entry.title}" (collection ${entry.collection}, kind ${entryKind}, uid ${entry.uid}).`;
+    const msg = `Let's look at Agent Vault asset "${entry.title}" (kind ${entryKind}, uid ${entry.uid}).`;
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: msg }] });
     showToast('Sent to chat');
   }));
@@ -704,7 +674,6 @@ export async function fetchAssetList(append = false) {
     const res = await app.callServerTool({
       name: 'agent_vault_asset_list',
       arguments: {
-        collection: state.assets.collection,
         kind: state.assets.kind,
         tag: state.assets.tag,
         query: state.assets.query,
@@ -723,12 +692,25 @@ export async function fetchAssetList(append = false) {
     } else {
       state.assets.items = incoming;
       state.assets.offset = incoming.length;
-      if (Array.isArray(data.collections) && data.collections.length) state.assets.collections = data.collections;
       if (Array.isArray(data.kinds) && data.kinds.length) state.assets.kinds = data.kinds;
+      if (Array.isArray(data.top_tags)) state.assets.topTags = data.top_tags;
     }
     state.assets.totalAvailable = data.total ?? state.assets.items.length;
     state.assets.hasMore = Boolean(data.has_more);
     state.assets.degraded = data.degraded || null;
+    if (!append && !state.assets.query.trim() && state.assets.kind === 'all' && !state.assets.tag) {
+      runtime.overview = runtime.overview || { memory: { total: 0 }, assets: { total: 0, kinds: {} } };
+      const ovKinds = {};
+      for (const entry of state.assets.kinds || []) {
+        if (entry?.kind) ovKinds[entry.kind] = Number(entry.count) || 0;
+      }
+      runtime.overview.assets = {
+        ...(runtime.overview.assets || {}),
+        total: state.assets.totalAvailable,
+        kinds: Object.keys(ovKinds).length ? ovKinds : (runtime.overview.assets?.kinds || {}),
+      };
+      updateBadges();
+    }
   } catch (err) {
     showToast(`Failed loading assets: ${err?.message || err}`);
     return;

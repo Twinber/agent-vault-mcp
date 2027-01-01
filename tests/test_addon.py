@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.0)."""
+"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.1)."""
 
 from __future__ import annotations
 
@@ -681,8 +681,8 @@ def test_bootstrap_omits_media_token_derives_overview_and_tool_surface(
                     "total": 7,
                     "offset": 0,
                     "has_more": False,
-                    "collections": [{"collection": "public", "count": 7}],
                     "kinds": [{"kind": "image", "count": 7}],
+                    "top_tags": [{"tag": "art", "count": 4}],
                 },
             ) as mock_ast,
         ):
@@ -692,7 +692,7 @@ def test_bootstrap_omits_media_token_derives_overview_and_tool_surface(
         assert "media_origin" not in payload
         assert payload["overview"]["memory"]["total"] == 12
         assert payload["overview"]["assets"]["total"] == 7
-        assert payload["overview"]["assets"]["collections"] == {"public": 7}
+        assert "collections" not in payload["overview"]["assets"]
         assert mock_mem.call_args.kwargs["limit"] == 50
         assert mock_ast.call_args.kwargs["limit"] == 50
         assert addon_server._VAULT_ENTRY_CACHE.get("stale") is None
@@ -729,12 +729,12 @@ def test_addon_versions_synced() -> None:
     state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.4.0"
-    assert addon_server.APP_VERSION == "0.4.0"
-    assert addon_client.CLIENT_VERSION == "0.4.0"
-    assert pkg_json["version"] == "0.4.0"
-    assert "'0.4.0'" in state_js
-    assert "'0.4.0'" in app_js
+    assert plugin_json["version"] == "0.4.1"
+    assert addon_server.APP_VERSION == "0.4.1"
+    assert addon_client.CLIENT_VERSION == "0.4.1"
+    assert pkg_json["version"] == "0.4.1"
+    assert "'0.4.1'" in state_js
+    assert "'0.4.1'" in app_js
 
 
 def test_write_private_file_and_download_without_os_fchmod(
@@ -1274,8 +1274,7 @@ def test_asset_upload_file_path_and_download_sha256(
                 upload_seen["has_payload"] = payload in body
                 resp = json.dumps(
                     {
-                        "collection": "public",
-                        "rel_path": "owner/public/photo.bin",
+                        "rel_path": "owner/photo.bin",
                         "mime_type": "application/octet-stream",
                         "sha256": expected_sha,
                         "size_bytes": len(payload),
@@ -1322,13 +1321,12 @@ def test_asset_upload_file_path_and_download_sha256(
             args_dict = dict(arguments or {})
             if name == "asset_register":
                 reg_captured.append(args_dict)
-                return {"uid": "ast-1", "collection": args_dict["collection"], "visibility": args_dict["visibility"]}
+                return {"uid": "ast-1", "visibility": args_dict["visibility"]}
             if name == "asset_get":
                 return {
                     "uid": "ast-1",
-                    "collection": "public",
                     "visibility": "public",
-                    "media": [{"media_id": 7, "rel_path": "owner/public/photo.bin", "sha256": expected_sha}],
+                    "media": [{"media_id": 7, "rel_path": "owner/photo.bin", "sha256": expected_sha}],
                 }
             if name == "asset_signed_url":
                 signed_flags.append(bool(args_dict.get("public_only")))
@@ -1341,7 +1339,6 @@ def test_asset_upload_file_path_and_download_sha256(
                 "asset_upload",
                 {
                     "file_path": str(src_file),
-                    "collection": "public",
                     "title": "Uploaded Bin",
                     "visibility": "public",
                     "tags": ["bin"],
@@ -1351,7 +1348,7 @@ def test_asset_upload_file_path_and_download_sha256(
             assert upload_seen["has_payload"] is True
             assert "multipart/form-data" in str(upload_seen["content_type"])
             assert reg_captured[0]["visibility"] == "public"
-            assert reg_captured[0]["media_items"][0]["rel_path"] == "owner/public/photo.bin"  # type: ignore[index]
+            assert reg_captured[0]["media_items"][0]["rel_path"] == "owner/photo.bin"  # type: ignore[index]
 
             out_ok = tmp_path / "dl_ok.bin"
             _txt, is_err, dl_res = app_srv.execute_tool(

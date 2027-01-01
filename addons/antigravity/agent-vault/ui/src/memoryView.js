@@ -7,6 +7,7 @@ import {
   showToast,
   state,
   thumbCache,
+  updateBadges,
 } from './state.js';
 import {
   PAGE_SIZE,
@@ -286,7 +287,7 @@ export async function openMemory(uid) {
                     ${a.visibility === 'private' ? '<span class="priv-badge">🔒</span>' : visibilityBadgeHtml(a.visibility)}
                   </div>
                   <div class="linked-asset-title">${escapeHtml(a.title)}</div>
-                  <div class="related-top"><span>${escapeHtml(a.collection || '')}</span><span>${escapeHtml(formatDate(a.ts))}</span></div>
+                  <div class="related-top"><span>${escapeHtml(formatDate(a.ts))}</span></div>
                 </div>
               </button>
             `;
@@ -425,6 +426,11 @@ export async function fetchMemoryList(autoSelect = false, append = false) {
     state.memory.totalAvailable = data.total_available ?? data.total ?? state.memory.items.length;
     state.memory.hasMore = Boolean(data.has_more);
     state.memory.degraded = data.degraded || null;
+    if (!append && !state.memory.query.trim() && state.memory.scope === 'all' && !state.memory.tag && !state.memory.includeHistory) {
+      runtime.overview = runtime.overview || { memory: { total: 0 }, assets: { total: 0, kinds: {} } };
+      runtime.overview.memory = { ...(runtime.overview.memory || {}), total: state.memory.totalAvailable };
+      updateBadges();
+    }
   } catch (err) {
     showToast(`Failed loading memories: ${err?.message || err}`);
     return;

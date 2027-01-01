@@ -792,9 +792,6 @@ html, body {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
 }
 
-.gal-card.col-accent-green:hover { border-color: rgba(61, 220, 132, 0.55); }
-.gal-card.col-private:hover { border-color: rgba(167, 139, 250, 0.55); }
-
 .gal-thumb-wrap {
   position: relative;
   width: 100%;
@@ -824,11 +821,6 @@ html, body {
   transform: scale(1.03);
 }
 
-.blur-private .gal-card.col-private .gal-thumb-wrap img,
-.blur-private .gal-card.col-private .gal-thumb-wrap video {
-  filter: blur(16px) brightness(0.65);
-}
-
 .gal-badges {
   position: absolute;
   top: 6px;
@@ -849,10 +841,6 @@ html, body {
   color: #f3f7ff;
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
-
-.gal-badge-green { color: var(--green); border-color: rgba(61, 220, 132, 0.45); }
-.gal-badge-private { color: var(--violet); border-color: rgba(167, 139, 250, 0.45); }
-.gal-badge-public { color: var(--accent); border-color: rgba(0, 229, 255, 0.45); }
 
 .gal-card-body {
   padding: 9px 10px 10px;

@@ -45,10 +45,10 @@ Scopes and tags are **strictly enforced per user**:
 Standalone assets **do not** create synthetic `scope="asset"` origin memories. Link an asset to a real memory only when relevant via `memory_uid` on upload/register, or later with `memory_link_asset(memory_uid, asset_uid, role="attachment")` / `memory_unlink_asset(memory_uid, asset_uid)`.
 
 - **Upload a local file (recommended for images, video, audio, binaries):**
-  `asset_upload(file_path="/path/to/file", collection="public", title="...", description="...", tags=[...], visibility="private")`
+  `asset_upload(file_path="/path/to/file", title="...", description="...", tags=[...], visibility="private")`
   Uploads via multipart HTTP `POST /assets/upload` and registers the asset in one call.
 - **Upload small inline text or base64 content:**
-  `asset_upload(filename="notes.md", content_text="...", collection="public", title="...", tags=[...], visibility="private")`
+  `asset_upload(filename="notes.md", content_text="...", title="...", tags=[...], visibility="private")`
   (Provide either `file_path`, `content_text`, or `content_base64`.)
 - **Download with SHA-256 verification:**
   `asset_download(uid="...", dest_path="/path/to/out.png", media_index=0, public_only=False)`
@@ -64,4 +64,4 @@ Standalone assets **do not** create synthetic `scope="asset"` origin memories. L
 
 ## 6. Interactive Viewer & Connection Setup
 
-Call `agent_vault_open(tab="memory" | "assets", collection=None, query=None, uid=None)` whenever the user wants to visually browse memories, explore the 3D Semantic Constellation, inspect assets, switch vault profiles (Browser Sign-In, Pairing Code, or API Token), or manage scopes and tags in the **Taxonomy Manager** modal.
+Call `agent_vault_open(tab="memory" | "assets", query=None, uid=None)` whenever the user wants to visually browse memories, explore the 3D Semantic Constellation, inspect assets, switch vault profiles (Browser Sign-In, Pairing Code, or API Token), or manage scopes and tags in the **Taxonomy Manager** modal.

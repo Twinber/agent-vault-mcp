@@ -10,7 +10,7 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
 
 ---
 
-## Key Features (v0.6.4)
+## Key Features (v0.6.5)
 
 - **Streamable HTTP MCP (`2025-06-18` / `2025-03-26`)**: Works out of the box with remote MCP clients, desktop IDEs, and CLI agents over HTTPS `/mcp` with `Authorization: Bearer <token>` or `X-API-Key`.
 - **Multi-User Isolation & OAuth 2.1**:
@@ -27,8 +27,8 @@ Designed so your agent's identity files (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`) 
   - **Owner-scoped duplicate detection & kNN graph**: `memory_append` checks nearest active neighbors against `AGENT_VAULT_DEDUP_THRESHOLD` (`0.85` default); `agent-vault weave` and `memory_related` traverse semantic links.
   - **UTC ISO-8601 timestamps**: `ts` is normalized to `YYYY-MM-DDTHH:MM:SSZ` on write across both memories and assets, with `agent-vault normalize-ts` to clean legacy records.
 - **Unified Asset Vault & N:M `memory_asset` Links**:
-  - Physically isolates uploads under `assets_root/<owner_id>/<collection>/`.
-  - Classifies every file by normalized `kind` (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`) across collections with resilient hybrid search and pagination (`total`, `collections`, `kinds`, up to 100 items per page).
+  - Physically isolates uploads under `assets_root/<owner_id>/` (legacy nested paths remain readable).
+  - Classifies every file by normalized `kind` (`image`, `video`, `audio`, `document`, `code`, `archive`, `other`) with resilient hybrid search, pagination (`total`, `kinds`, `top_tags`, up to 100 items per page), and unified `visibility` (`private` | `shared` | `public`).
   - **Explicit N:M memory links**: standalone `asset_register` and `asset_upload` do **not** create synthetic `scope="asset"` origin memories. Pass `memory_uid` on register/upload or use `memory_link_asset` / `memory_unlink_asset` to connect assets to real memories; `memory_get` returns linked `assets` and `asset_get` returns linked `memories`.
   - **Pure-MCP upload (`asset_upload`)**: accepts UTF-8 `content_text` or `content_base64` (bounded by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`, default `10 MiB`), alongside streaming HTTP `POST /assets/upload` (bounded by `AGENT_VAULT_MAX_UPLOAD_BYTES`, default `50 MiB`, returning HTTP `413` if exceeded).
   - **Safe signed asset delivery**: `GET /assets/signed/{token}` enforces a TTL cap (`<= 3600s`), access revalidation for non-public assets, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and a strict inline allowlist (forcing SVG/SVGZ/HTML/XML/MathML/XSL/PDF/JS and unknown types to `Content-Disposition: attachment` + `application/octet-stream`).
@@ -111,13 +111,13 @@ uv run agent-vault serve
 
 | Tool / Endpoint | Mode | Description |
 |---|---|---|
-| `asset_list(collection=None, tag=None, kind=None, limit=20, offset=0)` | Read | Paginated asset list (`limit<=100`) returning filtered `total`, `collections`, `kinds`, and entries. |
-| `asset_search(query, collection=None, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search over assets with optional `collection`, `kind`, and `tag` filters. |
+| `asset_list(tag=None, kind=None, limit=20, offset=0)` | Read | Paginated asset list (`limit<=100`) returning filtered `total`, `kinds`, `top_tags`, and entries. |
+| `asset_search(query, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search over assets with optional `kind` and `tag` filters. |
 | `asset_get(uid)` | Read | Full entry metadata, `kind`, `tags`, `media_id` descriptors, and linked `memories`. |
 | `asset_signed_url(media_id, public_only=False, ttl_seconds=None)` | Read | Generate an expiring HMAC-SHA256 download URL (capped at `<= 3600s`; `public_only=True` requires `visibility == "public"`). |
-| `asset_register(title, collection, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None, visibility="private")` | Write | Register files inside the caller's `assets/<owner_id>/<collection>/` directory (recomputing `sha256`/`size_bytes` from disk, validating strict per-user tags), with optional explicit `memory_uid` link. |
-| `asset_upload(filename, collection="public", title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None, visibility="private")` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`), validating strict per-user tags, with optional explicit `memory_uid` link. |
-| `POST /assets/upload` | Write (HTTP) | Streaming multipart upload (`file`, `collection`) protected by Bearer token and `AGENT_VAULT_MAX_UPLOAD_BYTES` (`413` if exceeded). |
+| `asset_register(title, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None, visibility="private")` | Write | Register files inside the caller's `assets/<owner_id>/` directory (recomputing `sha256`/`size_bytes` from disk, validating strict per-user tags), with optional explicit `memory_uid` link. |
+| `asset_upload(filename, title=None, description="", tags=None, kind=None, memory_uid=None, content_text=None, content_base64=None, mime_type=None, ts=None, visibility="private")` | Write | Pure-MCP upload for text/code or small base64 payloads (capped by `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES`), validating strict per-user tags, with optional explicit `memory_uid` link. |
+| `POST /assets/upload` | Write (HTTP) | Streaming multipart upload (`file`) protected by Bearer token and `AGENT_VAULT_MAX_UPLOAD_BYTES` (`413` if exceeded). |
 | `GET /assets/signed/{token}` | Read (HTTP) | Serves file bytes with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and strict inline allowlist. |
 | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | Auth (HTTP) | RFC 9728 Protected Resource Metadata (also under `/mcp`) and RFC 8414 Authorization Server Metadata. |
 | `GET /login`, `POST /login`, `POST /logout` | Auth (HTTP) | Local/admin sign-in (CSRF-protected) and server-side session revocation (`session_version` bump). |
@@ -190,7 +190,7 @@ uv run agent-vault remote tags
 uv run agent-vault remote memory digest
 uv run agent-vault remote memory search "architecture"
 uv run agent-vault remote asset list --kind image
-uv run agent-vault remote asset upload ./diagram.png --collection public
+uv run agent-vault remote asset upload ./diagram.png
 ```
 
 ## CI/CD Workflows
@@ -210,7 +210,7 @@ uv run mypy src
 
 ## Addons
 
-- **Antigravity All-in-One Plugin (`addons/antigravity/agent-vault/` v0.4.0):** client-agnostic IDE plugin bundling the interactive viewer (zero-env multi-profile switcher, episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery, and visual **Taxonomy Manager** modal), 26 model-visible MCP agent tools (including local `asset_upload(file_path=...)` and SHA-256 verified `asset_download`), and the official `skills/agent-vault/SKILL.md` skill. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
+- **Antigravity All-in-One Plugin (`addons/antigravity/agent-vault/` v0.4.1):** client-agnostic IDE plugin bundling the interactive viewer (zero-env multi-profile switcher, episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with kind filters & clickable tag ribbon, and visual **Taxonomy Manager** modal), 26 model-visible MCP agent tools (including local `asset_upload(file_path=...)` and SHA-256 verified `asset_download`), and the official `skills/agent-vault/SKILL.md` skill. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
 
 ## Security
 

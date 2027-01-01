@@ -308,10 +308,9 @@ def test_oauth_pkce_refresh_device_oidc_and_memory_preservation(
         mem_store.create_tag("default", "core", "Core architecture")
         m1 = mem_store.append("Origin Note", "Historic memory before OAuth rollout.", scope="project", tags=["core"])
         m1_v2 = mem_store.supersede(m1["uid"], body="Updated memory preserving history.")
-        up = ast_store.save_upload("public", "diagram.txt", b"architecture diagram text", "text/plain")
+        up = ast_store.save_upload("diagram.txt", b"architecture diagram text", "text/plain")
         a1 = ast_store.register(
             title="Vault Diagram",
-            collection="public",
             media_items=[{"rel_path": up["rel_path"], "role": "file"}],
             tags=["core"],
         )

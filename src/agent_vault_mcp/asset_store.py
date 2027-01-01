@@ -39,7 +39,6 @@ ASSET_SCHEMA = """
 CREATE TABLE IF NOT EXISTS asset_entry (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     uid         TEXT UNIQUE NOT NULL,
-    collection  TEXT NOT NULL,
     kind        TEXT NOT NULL DEFAULT 'other',
     title       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -49,7 +48,6 @@ CREATE TABLE IF NOT EXISTS asset_entry (
     created_at  TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_asset_collection ON asset_entry(collection);
 CREATE INDEX IF NOT EXISTS idx_asset_ts ON asset_entry(ts);
 CREATE INDEX IF NOT EXISTS idx_asset_ts_id ON asset_entry(ts DESC, id DESC);
 
@@ -78,27 +76,26 @@ CREATE INDEX IF NOT EXISTS idx_asset_tag_tag ON asset_tag(tag);
 CREATE VIRTUAL TABLE IF NOT EXISTS asset_fts USING fts5(
     title,
     description,
-    collection,
     content='asset_entry',
     content_rowid='id',
     tokenize='unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS asset_ai AFTER INSERT ON asset_entry BEGIN
-    INSERT INTO asset_fts(rowid, title, description, collection)
-    VALUES (new.id, new.title, new.description, new.collection);
+    INSERT INTO asset_fts(rowid, title, description)
+    VALUES (new.id, new.title, new.description);
 END;
 
 CREATE TRIGGER IF NOT EXISTS asset_ad AFTER DELETE ON asset_entry BEGIN
-    INSERT INTO asset_fts(asset_fts, rowid, title, description, collection)
-    VALUES('delete', old.id, old.title, old.description, old.collection);
+    INSERT INTO asset_fts(asset_fts, rowid, title, description)
+    VALUES('delete', old.id, old.title, old.description);
 END;
 
-CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description, collection ON asset_entry BEGIN
-    INSERT INTO asset_fts(asset_fts, rowid, title, description, collection)
-    VALUES('delete', old.id, old.title, old.description, old.collection);
-    INSERT INTO asset_fts(rowid, title, description, collection)
-    VALUES (new.id, new.title, new.description, new.collection);
+CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description ON asset_entry BEGIN
+    INSERT INTO asset_fts(asset_fts, rowid, title, description)
+    VALUES('delete', old.id, old.title, old.description);
+    INSERT INTO asset_fts(rowid, title, description)
+    VALUES (new.id, new.title, new.description);
 END;
 
 CREATE TABLE IF NOT EXISTS resource_grant (
@@ -134,26 +131,13 @@ def _b64u_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + pad)
 
 
-def _is_within_owner_collection(
+def _is_within_owner_dir(
     abs_path: Path,
     assets_root: Path,
     safe_owner: str,
-    safe_col: str,
 ) -> bool:
-    expected_dir = (assets_root / safe_owner / safe_col).resolve()
+    expected_dir = (assets_root / safe_owner).resolve()
     return abs_path != expected_dir and abs_path.is_relative_to(expected_dir)
-
-
-def _path_matches_collection(abs_path: Path, assets_root: Path, clean_col: str) -> bool:
-    try:
-        parts = abs_path.relative_to(assets_root).parts
-    except ValueError:
-        return False
-    if len(parts) >= 3:
-        return parts[1].lower() == clean_col
-    if len(parts) == 2:
-        return parts[0].lower() == clean_col
-    return False
 
 
 def _sha256_file(path: Path) -> str:
@@ -166,18 +150,16 @@ def _sha256_file(path: Path) -> str:
 
 def _atomic_save_upload(
     assets_root: Path,
-    collection: str,
     filename: str,
     data: bytes,
     mime_type: str | None = None,
     *,
     owner_id: str = DEFAULT_OWNER_ID,
 ) -> dict[str, Any]:
-    """Atomically persist uploaded bytes under assets_root/<owner_id>/<collection>/<filename>."""
+    """Atomically persist uploaded bytes under assets_root/<owner_id>/<filename>."""
     safe_owner = _sanitize_segment(owner_id, DEFAULT_OWNER_ID)
-    safe_col = _sanitize_segment(collection.lower(), "public")
     safe_name = _sanitize_segment(Path(filename).name, "upload.bin")
-    dest_dir = assets_root / safe_owner / safe_col
+    dest_dir = assets_root / safe_owner
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     digest = hashlib.sha256(data).hexdigest()
@@ -243,7 +225,6 @@ def _atomic_save_upload(
     rel_path = dest.relative_to(assets_root).as_posix()
     guessed_mime = mime_type or mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
     return {
-        "collection": safe_col,
         "owner_id": safe_owner,
         "rel_path": rel_path,
         "mime_type": guessed_mime,
@@ -384,6 +365,39 @@ class AssetStore:
             con.execute("ALTER TABLE asset_entry ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'default'")
         if "visibility" not in cols:
             con.execute("ALTER TABLE asset_entry ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
+        if "collection" in cols:
+            con.execute("DROP INDEX IF EXISTS idx_asset_collection")
+            con.execute("DROP TRIGGER IF EXISTS asset_ai")
+            con.execute("DROP TRIGGER IF EXISTS asset_ad")
+            con.execute("DROP TRIGGER IF EXISTS asset_au")
+            con.execute("DROP TABLE IF EXISTS asset_fts")
+            con.execute("ALTER TABLE asset_entry DROP COLUMN collection")
+            con.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS asset_fts USING fts5(
+                    title,
+                    description,
+                    content='asset_entry',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                );
+                CREATE TRIGGER IF NOT EXISTS asset_ai AFTER INSERT ON asset_entry BEGIN
+                    INSERT INTO asset_fts(rowid, title, description)
+                    VALUES (new.id, new.title, new.description);
+                END;
+                CREATE TRIGGER IF NOT EXISTS asset_ad AFTER DELETE ON asset_entry BEGIN
+                    INSERT INTO asset_fts(asset_fts, rowid, title, description)
+                    VALUES('delete', old.id, old.title, old.description);
+                END;
+                CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description ON asset_entry BEGIN
+                    INSERT INTO asset_fts(asset_fts, rowid, title, description)
+                    VALUES('delete', old.id, old.title, old.description);
+                    INSERT INTO asset_fts(rowid, title, description)
+                    VALUES (new.id, new.title, new.description);
+                END;
+                INSERT INTO asset_fts(asset_fts) VALUES('rebuild');
+                """
+            )
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_kind ON asset_entry(kind)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_owner ON asset_entry(owner_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_asset_visibility ON asset_entry(visibility)")
@@ -414,11 +428,11 @@ class AssetStore:
             finally:
                 con.execute(
                     """
-                    CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description, collection ON asset_entry BEGIN
-                        INSERT INTO asset_fts(asset_fts, rowid, title, description, collection)
-                        VALUES('delete', old.id, old.title, old.description, old.collection);
-                        INSERT INTO asset_fts(rowid, title, description, collection)
-                        VALUES (new.id, new.title, new.description, new.collection);
+                    CREATE TRIGGER IF NOT EXISTS asset_au AFTER UPDATE OF title, description ON asset_entry BEGIN
+                        INSERT INTO asset_fts(asset_fts, rowid, title, description)
+                        VALUES('delete', old.id, old.title, old.description);
+                        INSERT INTO asset_fts(rowid, title, description)
+                        VALUES (new.id, new.title, new.description);
                     END;
                     """
                 )
@@ -537,17 +551,15 @@ class AssetStore:
 
     def save_upload(
         self,
-        collection: str,
         filename: str,
         data: bytes,
         mime_type: str | None = None,
         *,
         owner_id: str = DEFAULT_OWNER_ID,
     ) -> dict[str, Any]:
-        """Atomically persist uploaded bytes inside assets_root/<owner_id>/<collection>/<filename>."""
+        """Atomically persist uploaded bytes inside assets_root/<owner_id>/<filename>."""
         return _atomic_save_upload(
             self.assets_root,
-            collection,
             filename,
             data,
             mime_type,
@@ -584,7 +596,6 @@ class AssetStore:
     def register(
         self,
         title: str,
-        collection: str,
         media_items: list[dict[str, Any]],
         description: str = "",
         tags: list[str] | None = None,
@@ -594,14 +605,12 @@ class AssetStore:
         visibility: str = "private",
         *,
         is_admin: bool = False,
-        allow_collection_mismatch: bool = False,
         cleanup_on_error: bool = False,
     ) -> dict[str, Any]:
         """Register an asset entry, verifying ownership boundaries and recomputing hashes from disk."""
         raw_items = list(media_items or [])
         try:
             clean_title = title.strip()
-            clean_col = _sanitize_segment(collection.lower(), "public")
             if not clean_title:
                 raise ValueError("title must not be empty")
             if not raw_items:
@@ -620,17 +629,13 @@ class AssetStore:
                         raise PermissionError(_GENERIC_ASSET_PATH_ERROR) from exc
                     raise
                 if not is_admin:
-                    if not _is_within_owner_collection(
-                        abs_path, self.assets_root, safe_owner, clean_col
+                    if not _is_within_owner_dir(
+                        abs_path, self.assets_root, safe_owner
                     ) or not abs_path.is_file():
                         raise PermissionError(_GENERIC_ASSET_PATH_ERROR)
                 else:
                     if not abs_path.is_file():
                         raise ValueError(f"Asset file does not exist: {rel_path}")
-                    if not allow_collection_mismatch and not _path_matches_collection(
-                        abs_path, self.assets_root, clean_col
-                    ):
-                        raise ValueError("Asset collection does not match file path")
 
                 norm_rel_path = abs_path.relative_to(self.assets_root).as_posix()
                 # Always recompute integrity metadata directly from disk.
@@ -670,7 +675,7 @@ class AssetStore:
             now_utc = datetime.now(UTC)
             entry_ts = normalize_ts_utc(ts)
             created_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-            seed = f"{clean_owner}\n{clean_col}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
+            seed = f"{clean_owner}\n{clean_title}\n{validated_media[0]['sha256']}\n{created_at}"
             uid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
 
             with self._connect() as con:
@@ -697,13 +702,12 @@ class AssetStore:
                 cur = con.execute(
                     """
                     INSERT INTO asset_entry (
-                        uid, collection, kind, title, description, owner_id, visibility, ts, created_at
+                        uid, kind, title, description, owner_id, visibility, ts, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uid,
-                        clean_col,
                         entry_kind,
                         clean_title,
                         description.strip(),
@@ -744,7 +748,6 @@ class AssetStore:
 
         return {
             "uid": uid,
-            "collection": clean_col,
             "kind": entry_kind,
             "owner_id": clean_owner,
             "visibility": clean_visibility,
@@ -757,7 +760,6 @@ class AssetStore:
 
     def list_entries(
         self,
-        collection: str | None = None,
         tag: str | None = None,
         kind: str | None = None,
         limit: int = 20,
@@ -767,7 +769,7 @@ class AssetStore:
         *,
         include_facets: bool = True,
     ) -> dict[str, Any]:
-        """List asset entries filtered optionally by collection, kind, or tag."""
+        """List asset entries filtered optionally by kind or tag."""
         clamped_limit = max(1, min(int(limit), 100))
         clamped_offset = max(0, int(offset))
 
@@ -778,9 +780,6 @@ class AssetStore:
         params: list[Any] = []
         join_tag = ""
 
-        if collection and collection.strip():
-            where_clauses.append("e.collection = ?")
-            params.append(collection.strip().lower())
         if kind and kind.strip():
             where_clauses.append("e.kind = ?")
             params.append(kind.strip().lower())
@@ -799,7 +798,7 @@ class AssetStore:
         where_sql = f"WHERE {' AND '.join(where_clauses)}"
         count_sql = f"SELECT COUNT(DISTINCT e.id) FROM asset_entry e {join_tag} {where_sql}"
         sql = f"""
-            SELECT e.id, e.uid, e.collection, e.kind, e.title, e.ts, e.owner_id, e.visibility,
+            SELECT e.id, e.uid, e.kind, e.title, e.ts, e.owner_id, e.visibility,
                    (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count
             FROM asset_entry e
             {join_tag}
@@ -811,20 +810,27 @@ class AssetStore:
 
         with self._connect() as con:
             if include_facets:
-                col_rows = con.execute(
-                    f"SELECT e.collection, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.collection ORDER BY cnt DESC, e.collection ASC",
-                    vis_params,
-                ).fetchall()
-                collections_dict = {str(r["collection"]): int(r["cnt"]) for r in col_rows}
-
                 kind_rows = con.execute(
                     f"SELECT e.kind, COUNT(*) AS cnt FROM asset_entry e {base_where} GROUP BY e.kind ORDER BY cnt DESC, e.kind ASC",
                     vis_params,
                 ).fetchall()
                 kinds_dict = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
+                tag_rows = con.execute(
+                    f"""
+                    SELECT t.tag, COUNT(*) AS cnt
+                    FROM asset_tag t
+                    JOIN asset_entry e ON e.id = t.entry_id
+                    {base_where}
+                    GROUP BY t.tag
+                    ORDER BY cnt DESC, t.tag ASC
+                    LIMIT 30
+                    """,
+                    vis_params,
+                ).fetchall()
+                top_tags = [{"tag": str(r["tag"]), "count": int(r["cnt"])} for r in tag_rows]
             else:
-                collections_dict = {}
                 kinds_dict = {}
+                top_tags = []
 
             total = int(con.execute(count_sql, params).fetchone()[0])
             rows = con.execute(sql, query_params).fetchall()
@@ -833,7 +839,6 @@ class AssetStore:
         entries = [
             {
                 "uid": r["uid"],
-                "collection": r["collection"],
                 "kind": r["kind"],
                 "owner_id": r["owner_id"],
                 "visibility": r["visibility"],
@@ -850,22 +855,21 @@ class AssetStore:
             "count": len(entries),
             "limit": clamped_limit,
             "offset": clamped_offset,
-            "collections": collections_dict,
             "kinds": kinds_dict,
+            "top_tags": top_tags,
             "entries": entries,
         }
 
     def search(
         self,
         query: str,
-        collection: str | None = None,
         kind: str | None = None,
         tag: str | None = None,
         limit: int = 10,
         principal_id: str | None = None,
         is_admin: bool = False,
     ) -> dict[str, Any]:
-        """Search asset entries by title, description, or collection using FTS5."""
+        """Search asset entries by title or description using FTS5."""
         fts_expr = _sanitize_fts_query(query)
         if not fts_expr:
             raise ValueError("query must contain searchable terms")
@@ -874,9 +878,6 @@ class AssetStore:
         join_tag = ""
         params: list[Any] = [fts_expr]
         filters = ""
-        if collection and collection.strip():
-            filters += " AND e.collection = ?"
-            params.append(collection.strip().lower())
         if kind and kind.strip():
             filters += " AND e.kind = ?"
             params.append(kind.strip().lower())
@@ -894,7 +895,7 @@ class AssetStore:
         params.append(clamped_limit)
 
         sql = f"""
-            SELECT e.id, e.uid, e.collection, e.kind, e.owner_id, e.visibility, e.title, e.description, e.ts
+            SELECT e.id, e.uid, e.kind, e.owner_id, e.visibility, e.title, e.description, e.ts
             FROM asset_fts
             JOIN asset_entry e ON e.id = asset_fts.rowid
             {join_tag}
@@ -909,7 +910,6 @@ class AssetStore:
         results = [
             {
                 "uid": r["uid"],
-                "collection": r["collection"],
                 "kind": r["kind"],
                 "owner_id": r["owner_id"],
                 "visibility": r["visibility"],
@@ -949,7 +949,6 @@ class AssetStore:
 
         return {
             "uid": entry["uid"],
-            "collection": entry["collection"],
             "kind": entry["kind"],
             "owner_id": entry["owner_id"],
             "visibility": entry["visibility"],
@@ -980,7 +979,7 @@ class AssetStore:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = con.execute(
                     f"""
-                    SELECT e.uid, e.collection, e.title, e.kind, e.owner_id, e.visibility, e.ts,
+                    SELECT e.uid, e.title, e.kind, e.owner_id, e.visibility, e.ts,
                            (SELECT COUNT(*) FROM asset_media m WHERE m.entry_id = e.id) AS media_count,
                            pm.id AS primary_media_id,
                            pm.mime_type AS primary_mime_type,
@@ -996,7 +995,6 @@ class AssetStore:
                 for r in rows:
                     out[str(r["uid"])] = {
                         "uid": str(r["uid"]),
-                        "collection": str(r["collection"]),
                         "title": str(r["title"]),
                         "kind": str(r["kind"]),
                         "owner_id": str(r["owner_id"]),
@@ -1126,13 +1124,12 @@ class AssetStore:
         """Return minimal metadata (including tags) for all asset entries ordered chronologically."""
         with self._connect() as con:
             rows = con.execute(
-                "SELECT id, uid, collection, title, description, kind, owner_id, visibility, ts FROM asset_entry ORDER BY ts ASC, id ASC"
+                "SELECT id, uid, title, description, kind, owner_id, visibility, ts FROM asset_entry ORDER BY ts ASC, id ASC"
             ).fetchall()
             tags_map = self._fetch_tags_map(con, [int(r["id"]) for r in rows])
         return [
             {
                 "uid": str(r["uid"]),
-                "collection": str(r["collection"]),
                 "title": str(r["title"]),
                 "description": str(r["description"]),
                 "kind": str(r["kind"]),
@@ -1284,7 +1281,7 @@ class AssetStore:
         with self._connect() as con:
             row = con.execute(
                 """
-                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.collection, e.uid, e.owner_id, e.visibility
+                SELECT m.id, m.rel_path, m.mime_type, m.sha256, e.uid, e.owner_id, e.visibility
                 FROM asset_media m
                 JOIN asset_entry e ON e.id = m.entry_id
                 WHERE m.id = ?
@@ -1322,7 +1319,6 @@ class AssetStore:
             "token": token,
             "media_id": row["id"],
             "entry_uid": row["uid"],
-            "collection": row["collection"],
             "visibility": visibility,
             "mime_type": row["mime_type"],
             "sha256": row["sha256"],
@@ -1336,7 +1332,7 @@ class AssetStore:
         with self._connect() as con:
             row = con.execute(
                 """
-                SELECT m.rel_path, m.mime_type, e.uid, e.owner_id, e.visibility, e.collection
+                SELECT m.rel_path, m.mime_type, e.uid, e.owner_id, e.visibility
                 FROM asset_media m
                 JOIN asset_entry e ON e.id = m.entry_id
                 WHERE m.id = ?

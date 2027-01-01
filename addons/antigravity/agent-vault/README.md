@@ -1,4 +1,4 @@
-# Agent Vault — Antigravity All-in-One Plugin (`v0.4.0`)
+# Agent Vault — Antigravity All-in-One Plugin (`v0.4.1`)
 
 A **client-agnostic Antigravity plugin** for [Antigravity](https://antigravity.google) that connects to any self-hosted [`agent-vault-mcp`](https://github.com/Twinber/agent-vault-mcp) server (remote HTTPS or local HTTP).
 
@@ -15,10 +15,10 @@ It bundles everything in a single installable unit:
   - **Bearer API Token** (validated via `memory_index` before saving).
   - Stored atomically in `${PLUGIN_DATA}/profiles.json` (`0o600`), tokens never sent to the UI iframe, and disk caches strictly partitioned per profile (`media/<profile_id>/`, `thumbs/<profile_id>/`).
 - **Visual Taxonomy Manager (`v0.4.0`)** — manage per-user strict scopes (`create`, `update`, `merge`, `delete`) and shared tags (with combined memory + asset counts) directly from the header **🏷️** button. Degrades gracefully on older servers that do not expose `vault_scopes`/`vault_tags`.
-- **Unified `visibility` Privacy Model (`v0.4.0`)** — removed legacy `is_private` / `exclude_private` flags across memories, assets, and the 3D constellation; `visibility` (`private` | `shared` | `public`) is the sole privacy gate.
-- **Episodic Memory** — hybrid search (`⚡ Hybrid`, `✨ Semantic`, `🔎 Exact`), scope filter, canonical **tag chips** (with cross-filtering to Assets), opt-in **Include history** toggle for superseded memories, **version chain banner** with previous/newer jump buttons, discreet mode (`🔒 Discreet`), temporal navigation (`memory_around`), clickable semantic links (`memory_related`), **incremental pagination** (`50` items/page + **Load more**), and **linked assets** with role badges (`origin` / `attachment` / `reference`) that jump directly to the Assets tab.
+- **Unified `visibility` Privacy Model (`v0.4.0+`)** — removed legacy `is_private` / `exclude_private` flags and asset `collection` labels (`v0.4.1`); `visibility` (`private` | `shared` | `public`) is the sole privacy gate and assets are organized by `kind` and shared `tags`.
+- **Episodic Memory** — hybrid search (`⚡ Hybrid`, `✨ Semantic`, `🔎 Exact`), scope filter, canonical **tag chips** (with cross-filtering to Assets), opt-in **Include history** toggle for superseded memories, **version chain banner** with previous/newer jump buttons, temporal navigation (`memory_around`), clickable semantic links (`memory_related`), **incremental pagination** (`50` items/page + **Load more**), and **linked assets** with role badges (`origin` / `attachment` / `reference`) that jump directly to the Assets tab.
 - **3D Semantic Constellation** — powered by the server-side single-query `memory_graph` tool (`agent-vault-mcp >= v0.6.1`, with graceful `ToolNotFoundError`-only fallback to `memory_index` + `memory_related` for older servers). Interactive force-directed 3D graph rendered on pure Canvas 2D with orbit rotation, pan, zoom, scope legend filtering, neighbor jumping, and automatic `requestAnimationFrame` pause when `document.hidden` is true.
-- **Unified Asset Vault** — dynamic collections, **kind filters** (`image`, `video`, `audio`, `document`, `code`, `archive`, `other` — including `.svg` classified as `image` in parity with server `taxonomy.py`, while still treated as an active file type), shared tag cross-filtering to Memory, discreet blur toggle for private assets, **incremental pagination** (`50` items/page + **Load more**), lazy batched thumbnails for visual media (never auto-downloading oversized multi-MB videos for grid thumbnails), high-res image viewer, inline audio playback, loopback HTTP `Range (206)` streaming for video, **safe escaped `<pre><code>` text preview** for code/documents, and **linked memories** that jump directly to the Memory tab.
+- **Unified Asset Vault (`v0.4.1`)** — **kind filters** (`image`, `video`, `audio`, `document`, `code`, `archive`, `other` — including `.svg` classified as `image` in parity with server `taxonomy.py`, while still treated as an active file type), clickable shared **tag ribbon** (with cross-filtering to Memory), **incremental pagination** (`50` items/page + **Load more**), lazy batched thumbnails for visual media (never auto-downloading oversized multi-MB videos for grid thumbnails), high-res image viewer, inline audio playback, loopback HTTP `Range (206)` streaming for video, **safe escaped `<pre><code>` text preview** for code/documents, and **linked memories** that jump directly to the Memory tab.
 - **Windows Compatibility (`v0.2.4`)**:
   - Reconfigures `stdin`/`stdout`/`stderr` to UTF-8 and serializes JSON-RPC responses with `ensure_ascii=True` so `cp1252` consoles never fail when serving Unicode UI assets (`ui://agent-vault/app.html`).
   - Guards `os.fchmod()` behind a POSIX availability helper (`chmod_private_fd()`) in `cache.py` and `vault_client.py` so cache writes and signed downloads work on Windows.
@@ -65,12 +65,12 @@ Once published to the Antigravity Agent Marketplace:
 
 Each addon release (`addon-v*`) and server release (`v*`) attaches a prebuilt, deterministic `agent-vault-antigravity-v<version>.zip` archive (plus `.sha256` checksum) with no Git clone or Node.js required:
 
-1. Download `agent-vault-antigravity-v0.4.0.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
+1. Download `agent-vault-antigravity-v0.4.1.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
 2. If upgrading from an older version, uninstall the previous **Agent Vault** plugin in Antigravity (or run `agy plugin uninstall agent-vault`).
 3. Extract and install:
    - **With `agy` CLI:**
      ```bash
-     unzip agent-vault-antigravity-v0.4.0.zip
+     unzip agent-vault-antigravity-v0.4.1.zip
      agy plugin install ./agent-vault
      ```
    - **Without CLI:** extract the `agent-vault/` folder directly into `~/.gemini/config/plugins/` (Linux/macOS) or `%USERPROFILE%\.gemini\config\plugins\` (Windows) and restart Antigravity.
@@ -121,7 +121,7 @@ For fast UI iteration without restarting the host, set `AGENT_VAULT_APP_HTML=/ab
 
 ```text
 addons/antigravity/agent-vault/
-├── plugin.json                # Marketplace manifest (v0.4.0)
+├── plugin.json                # Marketplace manifest (v0.4.1)
 ├── mcp_config.json            # Stdio MCP server (zero required env variables)
 ├── README.md                  # This guide
 ├── assets/
@@ -138,7 +138,7 @@ addons/antigravity/agent-vault/
 │   ├── vault_client.py        # Persistent keep-alive Streamable HTTP MCP + multipart upload client
 │   └── server.py              # All-in-one MCP server (26 model-visible + 20 app-only tools)
 └── ui/
-    ├── package.json           # v0.4.0 + test script
+    ├── package.json           # v0.4.1 + test script
     ├── build.mjs              # esbuild single-file bundler
     ├── src/
     │   ├── template.html
@@ -161,7 +161,7 @@ addons/antigravity/agent-vault/
 
 | Tool | Visibility | Purpose |
 |---|---|---|
-| `agent_vault_open` | Model + App | Opens Agent Vault (optional `tab`, `collection`, `query`, `uid`) |
+| `agent_vault_open` | Model + App | Opens Agent Vault (optional `tab`, `query`, `uid`) |
 | `memory_*` (11 tools) | Model + App | Proxied memory tools (`index`, `digest`, `search`, `get`, `around`, `related`, `graph`, `append`, `supersede`, `link_asset`, `unlink_asset`) |
 | `vault_scopes`, `vault_scope_manage`, `vault_tags`, `vault_tag_manage` | Model + App | Per-user taxonomy lookup & human-confirmation-gated management |
 | `resource_grant`, `resource_revoke`, `resource_grants` | Model + App | Owner/admin explicit principal sharing grants |
@@ -172,7 +172,7 @@ addons/antigravity/agent-vault/
 | `agent_vault_memory_list` | App-only | Paginated memory listing & hybrid search (`limit`, `offset`, `scope`, `tag`, history) |
 | `agent_vault_memory_get` | App-only | Fetches full memory, version chain, tags, linked assets, parallel temporal neighbors & semantic links |
 | `agent_vault_memory_graph` | App-only | Single-query `memory_graph` (with `ToolNotFoundError`-only fallback to `memory_related` fan-out) |
-| `agent_vault_asset_list` | App-only | Paginated asset listing & search (`limit`, `offset`, dynamic collections, kinds, tags) |
+| `agent_vault_asset_list` | App-only | Paginated asset listing & search (`limit`, `offset`, `kind`, `tag`, `query`) |
 | `agent_vault_asset_get` | App-only | Fetches full asset metadata, kind, tags, linked memories, and media descriptors |
 | `agent_vault_asset_thumbs` | App-only | Returns cached JPEG thumbnail data URIs (skips oversized remote videos) |
 | `agent_vault_asset_media` | App-only | Returns image/audio data URI, per-file signed Range streaming URL, or forced-attachment download URL |

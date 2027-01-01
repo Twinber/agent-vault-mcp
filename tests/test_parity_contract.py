@@ -113,10 +113,9 @@ def test_parity_scopes_tags_and_index_scope(
     mem.append("A", "Body A", scope="project", tags=["alpha-tag", "only-project"])
     mem.append("B", "Body B", scope="journal", tags=["alpha-tag", "only-journal"])
 
-    up = ast.save_upload("public", "parity-tag.txt", b"hello", "text/plain")
+    up = ast.save_upload("parity-tag.txt", b"hello", "text/plain")
     ast.register(
         title="Asset Tag",
-        collection="public",
         media_items=[{"rel_path": up["rel_path"]}],
         tags=["alpha-tag", "asset-only"],
     )
@@ -198,10 +197,9 @@ def test_parity_search_default_mode_matched_by_and_around_keyset(
     assert [e["uid"] for e in ctx["entries"]] == [uids[1], uids[2], uids[3]]
 
     # AssetStore.search includes matched_by on both backends
-    up = ast.save_upload("public", "hero.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
+    up = ast.save_upload("hero.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
     ast.register(
         title="Hero Graphic",
-        collection="public",
         media_items=[{"rel_path": up["rel_path"]}],
         description="Banner for parity search.",
         owner_id="alice",
@@ -215,10 +213,9 @@ def test_parity_search_default_mode_matched_by_and_around_keyset(
     # Asset resolve_safe_path, public_only hard block, verify_files
     with pytest.raises(ValueError):
         ast.resolve_safe_path("../../etc/passwd")
-    priv_up = ast.save_upload("private", "priv.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
+    priv_up = ast.save_upload("priv.png", VALID_PNG_BYTES, "image/png", owner_id="alice")
     priv_entry = ast.register(
         title="Priv Img",
-        collection="private",
         media_items=[{"rel_path": priv_up["rel_path"]}],
         owner_id="alice",
         visibility="private",
@@ -280,10 +277,9 @@ def test_parity_tag_visibility_and_like_escape_memory(
     assert mem.index(tag="   ", principal_id="alice")["count"] >= 1
     assert mem.index(tag=None, principal_id="alice")["count"] >= 1
 
-    up = ast.save_upload("public", "tagcheck.txt", b"hello tag filter", owner_id="alice")
+    up = ast.save_upload("tagcheck.txt", b"hello tag filter", owner_id="alice")
     ast.register(
         title="TagCheck",
-        collection="public",
         media_items=[{"role": "file", "rel_path": up["rel_path"]}],
         tags=["alpha"],
         owner_id="alice",

@@ -241,10 +241,10 @@ async def read_multipart_upload_streaming(
     max_upload_bytes: int,
     *,
     framing_overhead: int = _MULTIPART_FRAMING_OVERHEAD,
-) -> tuple[str, str, str | None, bytes]:
+) -> tuple[str, str | None, bytes]:
     """Stream a multipart file upload and abort with PayloadTooLargeError before buffering unbounded data.
 
-    Returns ``(collection, filename, content_type, data)``.
+    Returns ``(filename, content_type, data)``.
     Raises ``ValueError`` for missing/empty file or invalid multipart payload.
     Raises ``PayloadTooLargeError`` if raw stream exceeds ``max_upload_bytes + framing_overhead``
     or the uploaded file exceeds ``max_upload_bytes``.
@@ -265,7 +265,6 @@ async def read_multipart_upload_streaming(
         upload = form.get("file")
         if upload is None or isinstance(upload, str) or not hasattr(upload, "read"):
             raise ValueError("missing multipart field 'file'")
-        collection = str(form.get("collection") or "public")
         filename = getattr(upload, "filename", None) or "upload.bin"
         content_type = getattr(upload, "content_type", None)
 
@@ -279,7 +278,7 @@ async def read_multipart_upload_streaming(
                 raise PayloadTooLargeError(f"Uploaded file exceeds {max_upload_bytes} bytes")
         if not buf:
             raise ValueError("uploaded file is empty")
-        return collection, filename, content_type, bytes(buf)
+        return filename, content_type, bytes(buf)
     finally:
         await form.close()
 

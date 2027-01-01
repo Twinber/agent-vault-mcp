@@ -491,7 +491,6 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
 
     a1 = store.register(
         title="Sample Photo",
-        collection="public",
         media_items=[img_meta],
         description="A reference image.",
         tags=["#Photo Shot", "photo-shot", "UI_Asset"],
@@ -503,7 +502,6 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
     # Same-second identical upload must not collide on uid
     a1_dup = store.register(
         title="Sample Photo",
-        collection="public",
         media_items=[img_meta],
         tags=["photo-shot"],
         ts="2026-04-01",
@@ -512,7 +510,6 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
 
     a2 = store.register(
         title="Design Spec",
-        collection="private",
         media_items=[doc_meta],
         description="Internal markdown spec.",
         tags=["docs", "photo-shot"],
@@ -522,7 +519,6 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
 
     a3 = store.register(
         title="Helper Script",
-        collection="public",
         media_items=[code_meta],
         description="Python automation script.",
         tags=["scripts"],
@@ -534,20 +530,19 @@ def test_asset_store_v04_kinds_tags_pagination_and_helpers(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="Invalid asset kind"):
         store.register(
             title="Bad Kind",
-            collection="public",
             media_items=[code_meta],
             kind="hologram",
         )
 
-    # list_entries returns unfiltered collections/kinds, filtered total, and cap up to 100
+    # list_entries returns unfiltered kinds, top_tags, filtered total, and cap up to 100
     lst = store.list_entries(kind="image", limit=200)
     assert lst["limit"] == 100
     assert lst["total"] == 2
     assert lst["count"] == 2
-    assert lst["collections"]["public"] == 3
-    assert lst["collections"]["private"] == 1
+    assert "collections" not in lst
     assert lst["kinds"]["image"] == 2
-    assert all(e["kind"] == "image" for e in lst["entries"])
+    assert any(t["tag"] == "photo-shot" and t["count"] == 3 for t in lst["top_tags"])
+    assert all(e["kind"] == "image" and "collection" not in e for e in lst["entries"])
     assert "photo-shot" in lst["entries"][0]["tags"]
 
     lst_tag = store.list_entries(tag="#Photo Shot")

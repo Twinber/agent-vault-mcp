@@ -427,7 +427,6 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
     # Register same image twice in same second to verify uid collision handling
     r_img1 = store.register(
         title="Architecture diagram",
-        collection="public",
         media_items=[img_item],
         description="System diagram image",
         tags=["#Diagrams", "SQL Schema", "diagrams"],
@@ -435,7 +434,6 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
     )
     r_img2 = store.register(
         title="Architecture diagram",
-        collection="public",
         media_items=[img_item],
         description="Duplicate upload same second",
         tags=["diagrams"],
@@ -447,7 +445,6 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
 
     r_code = store.register(
         title="Migration script",
-        collection="private",
         media_items=[code_item],
         description="Postgres schema helper",
         tags=["sql-schema", "old-tag"],
@@ -457,22 +454,22 @@ def test_asset_store_v04_parity_and_backfill(pg_schema_url: str, tmp_path: Path)
     assert r_code["kind"] == "code"
 
     with pytest.raises(ValueError, match="Invalid asset kind"):
-        store.register(title="Bad kind", collection="public", media_items=[img_item], kind="hologram")
+        store.register(title="Bad kind", media_items=[img_item], kind="hologram")
 
-    # list_entries cap=100, full breakdowns, filtered total
+    # list_entries cap=100, full breakdowns, top_tags, filtered total
     listed_all = store.list_entries(limit=100)
     assert listed_all["total"] == 4
     assert listed_all["count"] == 4
     assert listed_all["limit"] == 100
-    assert listed_all["collections"] == {"public": 3, "private": 1}
+    assert "collections" not in listed_all
     assert listed_all["kinds"] == {"image": 2, "document": 1, "code": 1}
-    assert all("kind" in e and "tags" in e for e in listed_all["entries"])
+    assert any(t["tag"] == "diagrams" and t["count"] == 2 for t in listed_all["top_tags"])
+    assert all("kind" in e and "tags" in e and "collection" not in e for e in listed_all["entries"])
 
     listed_code = store.list_entries(kind="code", tag="SQL Schema")
     assert listed_code["total"] == 1
     assert listed_code["entries"][0]["uid"] == r_code["uid"]
     # Breakdowns remain full across all entries
-    assert listed_code["collections"] == {"public": 3, "private": 1}
     assert listed_code["kinds"] == {"image": 2, "document": 1, "code": 1}
 
     # search with kind & tag filters

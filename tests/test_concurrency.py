@@ -201,7 +201,7 @@ def test_concurrent_save_upload_same_filename_no_corruption(
     def _upload(i: int) -> dict[str, Any]:
         raw = payloads[i].encode("utf-8")
         barrier.wait()
-        res = ast.save_upload("public", "shared_name.txt", raw, "text/plain", owner_id="alice")
+        res = ast.save_upload("shared_name.txt", raw, "text/plain", owner_id="alice")
         return {"res": res, "raw": raw, "expected_sha": hashlib.sha256(raw).hexdigest()}
 
     with ThreadPoolExecutor(max_workers=workers) as ex:

@@ -386,7 +386,6 @@ def test_http_auth_scopes_pairing_and_static_token(
             up_xkey = client.post(
                 "/assets/upload",
                 headers={"X-API-Key": rw_tok},
-                data={"collection": "public"},
                 files={"file": ("ok.txt", b"hello world", "text/plain")},
             )
             assert up_xkey.status_code == 201, up_xkey.text
@@ -395,7 +394,6 @@ def test_http_auth_scopes_pairing_and_static_token(
             up_ro = client.post(
                 "/assets/upload",
                 headers={"Authorization": f"Bearer {read_tok}"},
-                data={"collection": "public"},
                 files={"file": ("blocked.txt", b"nope", "text/plain")},
             )
             assert up_ro.status_code == 403
@@ -530,7 +528,6 @@ def test_http_without_static_token_requires_device_or_oauth_token(
                 client.post(
                     "/assets/upload",
                     headers={"Authorization": "Bearer static-admin-token"},
-                    data={"collection": "public"},
                     files={"file": ("no.txt", b"x", "text/plain")},
                 ).status_code
                 == 401
@@ -541,7 +538,6 @@ def test_http_without_static_token_requires_device_or_oauth_token(
                 client.post(
                     "/assets/upload",
                     headers={"Authorization": f"Bearer {dev_tok}"},
-                    data={"collection": "public"},
                     files={"file": ("yes.txt", b"x", "text/plain")},
                 ).status_code
                 == 201
