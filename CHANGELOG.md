@@ -14,6 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Partitioned disk caches per profile (`media/<profile_id>/`, `thumbs/<profile_id>/`) and added generation-guarded client/cache invalidation on profile switch.
   - Kept Token-Zero design: all 8 new profile tools carry `_meta.ui.visibility = ["app"]` (only `agent_vault_open` is visible to the LLM).
   - Updated CI addon gate (`.github/workflows/ci.yml`) and `tests/test_addon.py` to match the zero-env config and cover multi-profile CRUD, cache partitioning, Device Flow, DCR `redirect_uris`, concurrent `401` single-refresh, pairing, and concurrent Pillow thumbnail generation.
+- **Antigravity addon `.zip` release packaging (`addons/antigravity/package_addon.py`, `.github/workflows/release-addon.yml`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`):**
+  - Added stdlib-only deterministic packager emitting `agent-vault-antigravity-v<version>.zip` (runtime-only, prefixed `agent-vault/`) plus `.sha256` checksum sidecar.
+  - Added CI archive verification + extracted-zip stdio JSON-RPC smoke test, attached the addon `.zip` + `.sha256` to `v*` server GitHub Releases, and added an independent `Release Addon` workflow (`addon-v*` tags) that publishes standalone addon releases without triggering `deploy.yml`.
 
 ### Fixed
 - **Antigravity addon Windows compatibility (`addons/antigravity/agent-vault/` → `v0.2.4`):**

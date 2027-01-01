@@ -32,7 +32,7 @@ jobs:
         run: uv run python -m py_compile src/agent_vault_mcp/*.py
 
       - name: Run ruff check
-        run: uv run ruff check src tests addons/antigravity/agent-vault/mcp_server
+        run: uv run ruff check src tests addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
 
       - name: Run mypy
         run: uv run mypy src
@@ -349,6 +349,85 @@ jobs:
                   f"Expected only ['agent_vault_open'] visible to model, got {model_visible}"
               )
               print(f"Smoke test passed: {len(tools)} total tools, model-visible={model_visible}")
+          PY
+
+      - name: Package addon zip and smoke-test extracted archive
+        run: |
+          set -euo pipefail
+          META_FILE="$RUNNER_TEMP/addon-meta.json"
+          DIST_DIR="$RUNNER_TEMP/addon-dist"
+          rm -rf "$DIST_DIR" "$META_FILE"
+          python3 addons/antigravity/package_addon.py --out "$DIST_DIR" --json > "$META_FILE"
+          (cd "$DIST_DIR" && sha256sum -c ./*.sha256)
+
+          python3 - "$META_FILE" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          meta = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          zip_path = Path(meta["zip_path"])
+          prefix = f"{meta['name']}/"
+
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              assert names, "Empty addon archive"
+              for entry in names:
+                  assert entry.startswith(prefix), f"Entry missing prefix {prefix!r}: {entry}"
+                  assert "node_modules" not in entry, f"Forbidden node_modules entry: {entry}"
+                  assert "/ui/src/" not in entry, f"Forbidden ui/src entry: {entry}"
+                  assert "/ui/test/" not in entry, f"Forbidden ui/test entry: {entry}"
+                  assert "__pycache__" not in entry, f"Forbidden __pycache__ entry: {entry}"
+
+              with tempfile.TemporaryDirectory() as td:
+                  zf.extractall(td)
+                  server = Path(td) / meta["name"] / "mcp_server" / "server.py"
+                  assert server.is_file(), f"Missing extracted server: {server}"
+                  requests = [
+                      {
+                          "jsonrpc": "2.0",
+                          "id": 1,
+                          "method": "initialize",
+                          "params": {
+                              "protocolVersion": "2024-11-05",
+                              "capabilities": {},
+                              "clientInfo": {"name": "ci-zip-smoke", "version": "1.0.0"},
+                          },
+                      },
+                      {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                      {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                  ]
+                  payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+                  proc = subprocess.run(
+                      [sys.executable, str(server), f"--data-dir={td}/data"],
+                      input=payload,
+                      text=True,
+                      capture_output=True,
+                      timeout=15,
+                      check=True,
+                  )
+                  responses = {}
+                  for line in proc.stdout.splitlines():
+                      line = line.strip()
+                      if not line:
+                          continue
+                      msg = json.loads(line)
+                      if "id" in msg:
+                          responses[msg["id"]] = msg
+
+                  tools = responses[2]["result"]["tools"]
+                  model_visible = [
+                      t["name"]
+                      for t in tools
+                      if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
+                  ]
+                  assert model_visible == ["agent_vault_open"], (
+                      f"Expected only ['agent_vault_open'] visible to model, got {model_visible}"
+                  )
+                  print(f"Extracted zip smoke test passed: {len(tools)} total tools, archive={zip_path.name}")
           PY
 
   hygiene-and-secrets:

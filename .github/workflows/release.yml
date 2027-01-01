@@ -34,7 +34,7 @@ jobs:
 
       - name: Run ruff and mypy
         run: |
-          uv run ruff check src tests addons/antigravity/agent-vault/mcp_server
+          uv run ruff check src tests addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
           uv run mypy src
 
       - name: Run pytest (SQLite)
@@ -174,7 +174,18 @@ jobs:
         run: |
           set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          rm -f "$NOTES_FILE"
+          ADDON_DIST="$RUNNER_TEMP/addon-dist"
+          ADDON_META="$RUNNER_TEMP/addon-meta.json"
+          rm -rf "$NOTES_FILE" "$ADDON_DIST" "$ADDON_META"
+
+          python3 addons/antigravity/package_addon.py --out "$ADDON_DIST" --json > "$ADDON_META"
+          (cd "$ADDON_DIST" && sha256sum -c ./*.sha256)
+
+          ADDON_ZIP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["zip_path"])' "$ADDON_META")"
+          ADDON_SHA_FILE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256_path"])' "$ADDON_META")"
+          ADDON_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ADDON_META")"
+          ADDON_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$ADDON_META")"
+          ADDON_ZIP_NAME="$(basename "$ADDON_ZIP")"
 
           python3 - "$TAG" "$NOTES_FILE" <<'PY'
           import re
@@ -203,21 +214,25 @@ jobs:
             ARGS+=("--prerelease")
           fi
 
-          if [ -s "$NOTES_FILE" ]; then
-            {
+          {
+            if [ -s "$NOTES_FILE" ]; then
               echo ""
-              echo "### Container Image"
-              echo '```'
-              echo "${IMAGE_NAME}:${TAG}"
-              echo '```'
-            } >> "$NOTES_FILE"
-            ARGS+=("--notes-file" "$NOTES_FILE")
-          else
-            ARGS+=("--generate-notes")
-          fi
+            fi
+            echo "### Container Image"
+            echo '```'
+            echo "${IMAGE_NAME}:${TAG}"
+            echo '```'
+            echo ""
+            echo "### Antigravity Addon (v${ADDON_VERSION})"
+            echo "Download \`${ADDON_ZIP_NAME}\` (checksum \`${ADDON_ZIP_NAME}.sha256\`)."
+            echo '```'
+            echo "${ADDON_SHA256}  ${ADDON_ZIP_NAME}"
+            echo '```'
+          } >> "$NOTES_FILE"
+          ARGS+=("--notes-file" "$NOTES_FILE")
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; skipping creation."
           else
-            gh release create "${ARGS[@]}"
+            gh release create "${ARGS[@]}" "$ADDON_ZIP" "$ADDON_SHA_FILE"
           fi

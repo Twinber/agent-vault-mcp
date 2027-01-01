@@ -56,7 +56,22 @@ Once published to the Antigravity Agent Marketplace:
 1. Search for **Agent Vault** and click **Install**.
 2. Open **Agent Vault** from the side pane `+` menu or sidebar and click **Connect a Vault**.
 
-### Option B — Local Install (from this repository)
+### Option B — Download `.zip` from GitHub Releases (Recommended Today)
+
+Each addon release (`addon-v*`) and server release (`v*`) attaches a prebuilt, deterministic `agent-vault-antigravity-v<version>.zip` archive (plus `.sha256` checksum) with no Git clone or Node.js required:
+
+1. Download `agent-vault-antigravity-v0.3.0.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
+2. If upgrading from an older version, uninstall the previous **Agent Vault** plugin in Antigravity (or run `agy plugin uninstall agent-vault`).
+3. Extract and install:
+   - **With `agy` CLI:**
+     ```bash
+     unzip agent-vault-antigravity-v0.3.0.zip
+     agy plugin install ./agent-vault
+     ```
+   - **Without CLI:** extract the `agent-vault/` folder directly into `~/.gemini/config/plugins/` (Linux/macOS) or `%USERPROFILE%\.gemini\config\plugins\` (Windows) and restart Antigravity.
+4. Open **Agent Vault** inside Antigravity → **Connect a Vault** → **Browser Sign-In**.
+
+### Option C — Local Install (from this repository)
 
 ```bash
 agy plugin validate /path/to/agent-vault-mcp/addons/antigravity/agent-vault --strict
@@ -101,26 +116,28 @@ For fast UI iteration without restarting the host, set `AGENT_VAULT_APP_HTML=/ab
 
 ```text
 addons/antigravity/agent-vault/
-├── plugin.json                # Marketplace manifest (v0.2.4)
-├── mcp_config.json            # Stdio MCP server + user-facing variables
+├── plugin.json                # Marketplace manifest (v0.3.0)
+├── mcp_config.json            # Stdio MCP server (zero required env variables)
 ├── README.md                  # This guide
 ├── assets/
 │   └── logo.svg               # Square plugin icon (dark/light legible)
 ├── mcp_server/
 │   ├── cache.py               # Bounded LRUTTLCache, disk quota eviction, 0o700/0o600 helpers
 │   ├── media_server.py        # Hardened loopback server with per-file HMAC URLs & Range 206
+│   ├── profiles.py            # Multi-profile store (${PLUGIN_DATA}/profiles.json), Device Flow & pairing
 │   ├── taxonomy.py            # Kind classification & active-content rules (parity w/ server)
 │   ├── thumbnails.py          # Cached JPEG thumbnails & audio preview transcoding
 │   ├── vault_client.py        # Persistent keep-alive Streamable HTTP MCP client + DELETE /mcp
 │   └── server.py              # Token-Zero MCP App server + persistent ThreadPoolExecutors
 └── ui/
-    ├── package.json           # v0.2.4 + test script
+    ├── package.json           # v0.3.0 + test script
     ├── build.mjs              # esbuild single-file bundler
     ├── src/
     │   ├── template.html
     │   ├── styles.css
     │   ├── utils.js           # Pure helpers, escapeHtml/escapeAttr, safeMediaSrc, BoundedMap
     │   ├── state.js           # Shared state, bounded caches, safe async runner
+    │   ├── profilesView.js    # Header profile switcher, onboarding screen & connections modal
     │   ├── memoryView.js      # Memory list (paginated), reader, cross-links
     │   ├── assetsView.js      # Asset grid (paginated), lazy thumbs, safe previews
     │   ├── constellation3d.js # Canvas 2D 3D semantic graph (pauses when tab hidden)
@@ -145,6 +162,7 @@ addons/antigravity/agent-vault/
 | `agent_vault_asset_thumbs` | App-only | Returns cached JPEG thumbnail data URIs (skips oversized remote videos) |
 | `agent_vault_asset_media` | App-only | Returns image/audio data URI, per-file signed Range streaming URL, or forced-attachment download URL |
 | `agent_vault_asset_preview_text` | App-only | Downloads a code/text document to cache and returns a safe truncated UTF-8 text preview |
+| `agent_vault_profile_*` (8 tools) | App-only | Multi-profile management: list, switch, rename, delete, add Bearer token, redeem pairing code, start/poll OAuth Device Flow |
 
 ## License
 

@@ -1,0 +1,186 @@
+name: Release Addon
+
+on:
+  push:
+    tags:
+      - "addon-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-addon:
+    name: Build, Verify & Publish Antigravity Addon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: addons/antigravity/agent-vault/ui/package-lock.json
+
+      - name: Install Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --frozen
+
+      - name: Lint addon packager, server, and tests
+        run: uv run ruff check addons/antigravity/package_addon.py addons/antigravity/agent-vault/mcp_server tests/test_addon.py
+
+      - name: Build UI, run JS tests, and check bundle drift
+        run: |
+          set -euo pipefail
+          cd addons/antigravity/agent-vault/ui
+          npm ci
+          npm run build
+          if compgen -G "test/*.test.mjs" > /dev/null; then
+            node --test test/*.test.mjs
+          fi
+          git diff --exit-code dist/agent-vault.html
+
+      - name: Run addon Python tests
+        run: uv run pytest tests/test_addon.py -q
+
+      - name: Package addon zip, verify checksum, and smoke-test extracted archive
+        id: pkg
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" == addon-v* ]]; then
+            EXTRA_ARGS+=("--expected-version" "${REF_NAME#addon-v}")
+          fi
+
+          META_FILE="$RUNNER_TEMP/addon-meta.json"
+          DIST_DIR="$RUNNER_TEMP/addon-dist"
+          rm -rf "$DIST_DIR" "$META_FILE"
+          python3 addons/antigravity/package_addon.py --out "$DIST_DIR" "${EXTRA_ARGS[@]}" --json > "$META_FILE"
+          cat "$META_FILE"
+
+          (cd "$DIST_DIR" && sha256sum -c ./*.sha256)
+
+          python3 - "$META_FILE" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          meta = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          zip_path = Path(meta["zip_path"])
+          prefix = f"{meta['name']}/"
+
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              assert names, "Empty addon archive"
+              for entry in names:
+                  assert entry.startswith(prefix), f"Entry missing prefix {prefix!r}: {entry}"
+                  assert "node_modules" not in entry, f"Forbidden node_modules entry: {entry}"
+                  assert "/ui/src/" not in entry, f"Forbidden ui/src entry: {entry}"
+                  assert "__pycache__" not in entry, f"Forbidden __pycache__ entry: {entry}"
+
+              with tempfile.TemporaryDirectory() as td:
+                  zf.extractall(td)
+                  server = Path(td) / meta["name"] / "mcp_server" / "server.py"
+                  assert server.is_file(), f"Missing extracted server: {server}"
+                  requests = [
+                      {
+                          "jsonrpc": "2.0",
+                          "id": 1,
+                          "method": "initialize",
+                          "params": {
+                              "protocolVersion": "2024-11-05",
+                              "capabilities": {},
+                              "clientInfo": {"name": "release-addon-smoke", "version": "1.0.0"},
+                          },
+                      },
+                      {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                      {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                  ]
+                  payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+                  proc = subprocess.run(
+                      [sys.executable, str(server), f"--data-dir={td}/data"],
+                      input=payload,
+                      text=True,
+                      capture_output=True,
+                      timeout=15,
+                      check=True,
+                  )
+                  responses = {}
+                  for line in proc.stdout.splitlines():
+                      line = line.strip()
+                      if not line:
+                          continue
+                      msg = json.loads(line)
+                      if "id" in msg:
+                          responses[msg["id"]] = msg
+
+                  tools = responses[2]["result"]["tools"]
+                  model_visible = [
+                      t["name"]
+                      for t in tools
+                      if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
+                  ]
+                  assert model_visible == ["agent_vault_open"], f"Unexpected model-visible tools: {model_visible}"
+                  print(f"Extracted zip smoke test passed: {len(tools)} total tools")
+
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          with open(gh_out, "a", encoding="utf-8") as fh:
+              fh.write(f"version={meta['version']}\n")
+              fh.write(f"zip_path={meta['zip_path']}\n")
+              fh.write(f"sha256_path={meta['sha256_path']}\n")
+              fh.write(f"zip_name={zip_path.name}\n")
+              fh.write(f"sha256={meta['sha256']}\n")
+          PY
+
+      - name: Create GitHub Release for addon
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/addon-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          ADDON_VERSION: ${{ steps.pkg.outputs.version }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha256_path }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping creation."
+            exit 0
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/addon-release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Agent Vault — Antigravity Addon v${ADDON_VERSION}
+
+          Standalone, prebuilt plugin package for **Antigravity** (no Git clone or Node.js required; requires Python 3.10+ and optional \`Pillow\` for resized thumbnails).
+
+          ### Quick Install / Update
+          1. If upgrading from an older version, uninstall the previous **Agent Vault** plugin in Antigravity (or run \`agy plugin uninstall agent-vault\`).
+          2. Download \`${ZIP_NAME}\` (and verify \`${ZIP_NAME}.sha256\`).
+          3. Extract the zip:
+             - **With \`agy\` CLI:** unzip it and run \`agy plugin install ./agent-vault\`
+             - **Without CLI:** extract the \`agent-vault\` folder into \`~/.gemini/config/plugins/\` (Linux/macOS) or \`%USERPROFILE%\\.gemini\\config\\plugins\\\` (Windows) and restart Antigravity.
+          4. Open **Agent Vault** in Antigravity → **Connect a Vault** → **Browser Sign-In** (e.g. \`https://mcp.twinber.net\`).
+
+          ### Checksum
+          \`\`\`
+          ${SHA256}  ${ZIP_NAME}
+          \`\`\`
+          EOF
+
+          gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" \
+            --title "Antigravity Addon v${ADDON_VERSION}" \
+            --notes-file "$NOTES_FILE"

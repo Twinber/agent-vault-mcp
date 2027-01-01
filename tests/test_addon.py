@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1094,3 +1096,47 @@ def test_make_thumb_data_uri_concurrent_threads(tmp_path: Path) -> None:
     assert all(r.startswith("data:image/jpeg;base64,") for r in results)
     written = list(thumb_dir.glob("*.jpg"))
     assert len(written) == len(files)
+
+
+def test_package_addon_zip_deterministic_and_clean(tmp_path: Path) -> None:
+    script_path = REPO_ROOT / "addons" / "antigravity" / "package_addon.py"
+    spec = importlib.util.spec_from_file_location("package_addon", script_path)
+    assert spec is not None and spec.loader is not None
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+
+    r1 = packager.package_addon(ADDON_ROOT, tmp_path / "run1")
+    r2 = packager.package_addon(ADDON_ROOT, tmp_path / "run2")
+
+    zip1 = Path(r1["zip_path"])
+    zip2 = Path(r2["zip_path"])
+    sha_file = Path(r1["sha256_path"])
+
+    assert r1["sha256"] == r2["sha256"]
+    assert zip1.read_bytes() == zip2.read_bytes()
+    assert sha_file.read_text(encoding="utf-8") == f"{r1['sha256']}  {zip1.name}\n"
+
+    with zipfile.ZipFile(zip1) as zf:
+        names = set(zf.namelist())
+        assert names
+        assert all(name.startswith("agent-vault/") for name in names)
+        for required in (
+            "agent-vault/plugin.json",
+            "agent-vault/mcp_config.json",
+            "agent-vault/README.md",
+            "agent-vault/assets/logo.svg",
+            "agent-vault/ui/dist/agent-vault.html",
+            "agent-vault/mcp_server/server.py",
+            "agent-vault/mcp_server/profiles.py",
+        ):
+            assert required in names, f"Missing {required} in packaged zip"
+        for name in names:
+            assert "node_modules" not in name
+            assert "/ui/src/" not in name
+            assert "/ui/test/" not in name
+            assert "package.json" not in name
+            assert "__pycache__" not in name
+            assert not name.endswith(".pyc")
+
+    with pytest.raises(ValueError, match="does not match expected version"):
+        packager.package_addon(ADDON_ROOT, tmp_path / "run3", expected_version="0.0.0-mismatch")
