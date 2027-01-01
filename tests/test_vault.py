@@ -602,7 +602,7 @@ def _run_postgres_pgvector_hybrid_optional(
             raise EmbeddingError("down")
 
     broken_mem = PostgresMemoryStore(db_url, embedder=BrokenEmbedder(), embedding_dim=256)
-    res_down = broken_mem.append("Registro resiliente", "Se guarda aunque el embedder caiga.", scope="diario")
+    res_down = broken_mem.append("Registro resiliente", "Se guarda aunque el embedder caiga.", scope="journal")
     assert res_down["created"] is True
     assert res_down["embedded"] is False
     deg = broken_mem.search("resiliente", mode="hybrid")
