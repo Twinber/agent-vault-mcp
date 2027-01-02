@@ -191,7 +191,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ### `v0.6.7` — Structural Refactor, Modular Stores & Hardened Tooling *(Next)*
 
-**Goal:** Reduce maintenance overhead and eliminate large-file duplication without changing external MCP, HTTP, or CLI contracts. *(Scoped on branch `refactor/v0.6.7` prior to implementation.)*
+**Goal:** Reduce maintenance overhead and eliminate large-file duplication without changing external MCP, HTTP, or CLI contracts. *(Scoped on branch `refactor/v0.6.7` — see [plan/REFACTOR_0_6_7.md](REFACTOR_0_6_7.md).)*
 
 - Consolidate duplicated `AuthStore` / `PostgresAuthStore` logic behind `_BaseAuthStore` (`auth_store_base.py`, `pg_auth_store.py`).
 - Modularize `server.py:build_app()` routes into `src/agent_vault_mcp/routes/`.
