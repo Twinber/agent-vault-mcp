@@ -192,7 +192,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent-vault-mcp
-          image: ghcr.io/your-org/agent-vault-mcp:v0.6.6
+          image: ghcr.io/your-org/agent-vault-mcp:v0.6.7
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -356,7 +356,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: backup
-              image: ghcr.io/your-org/agent-vault-mcp:v0.6.6
+              image: ghcr.io/your-org/agent-vault-mcp:v0.6.7
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

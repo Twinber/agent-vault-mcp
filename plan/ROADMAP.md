@@ -2,7 +2,7 @@
 
 This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
 
-> **Status:** `v0.4.0` through `v0.6.6` (and Antigravity plugin `v0.4.3`) are **shipped and deployed**; **`v0.6.7`** (structural refactor) is the next milestone, followed by `v0.7.0`.  
+> **Status:** `v0.4.0` through `v0.6.7` (and Antigravity plugin `v0.4.4`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
 > **Rule:** Never break existing contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
 
 ---
@@ -189,9 +189,9 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.6.7` — Structural Refactor, Modular Stores & Hardened Tooling *(Next)*
+### `v0.6.7` — Structural Refactor, Modular Stores & Hardened Tooling *(Shipped)*
 
-**Goal:** Reduce maintenance overhead and eliminate large-file duplication without changing external MCP, HTTP, or CLI contracts. *(Scoped on branch `refactor/v0.6.7` — see [plan/REFACTOR_0_6_7.md](REFACTOR_0_6_7.md).)*
+**Goal:** Reduce maintenance overhead and eliminate large-file duplication without changing external MCP, HTTP, or CLI contracts. *(See [plan/REFACTOR_0_6_7.md](REFACTOR_0_6_7.md).)*
 
 - Consolidate duplicated `AuthStore` / `PostgresAuthStore` logic behind `_BaseAuthStore` (`auth_store_base.py`, `pg_auth_store.py`).
 - Modularize `server.py:build_app()` routes into `src/agent_vault_mcp/routes/`.
@@ -202,7 +202,7 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.7.0` — Memory Quality, Runtime Privacy & Consolidation *(Planned)*
+### `v0.7.0` — Memory Quality, Runtime Privacy & Consolidation *(Next)*
 
 **Goal:** Prevent memory decay and accidental secret ingestion, improve recall on long technical notes, and support bounded, reversible memory consolidation while keeping the dual-backend (SQLite / PostgreSQL) contract intact. *(Draft scope — to be refined item by item before implementation.)*
 
@@ -262,4 +262,3 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 - Storage backend options for stateless deployments (S3/GCS adapter for `assets/`).
 - External/off-cluster backup destination and retention policy for Kubernetes deployments.
-- Scope and sequencing of `v0.7.0` structural refactoring (`_BaseAuthStore`, service layer, strict `protocols.py`).

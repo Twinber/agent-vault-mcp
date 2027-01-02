@@ -19,7 +19,7 @@ Instead, report vulnerabilities privately using **GitHub Security Advisories**:
 
 We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-## Hardened Security Model (v0.6.6)
+## Hardened Security Model (v0.6.7)
 
 - **Strict multi-tenant authorization & admin privilege boundary:**
   - Administrative access (`is_admin_context`) is fail-closed and requires **both** `role == "admin"` **and** the `"admin"` token scope.

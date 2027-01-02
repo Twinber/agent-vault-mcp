@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.7] - 2027-01-02
+
 ### Added
 - **Remote CLI full 24-tool parity (`remote_client.py`, `remote_cli.py`):**
   - Extracted reusable stdlib HTTP/SSE/profile transport into `remote_client.py` (keeping backward-compatible re-exports in `remote_cli.py`).
@@ -16,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Auth store consolidation (`auth_store_base.py`, `pg_auth_store.py`, `auth_store.py`):** Extracted shared dialect-neutral `_BaseAuthStore` and PostgreSQL `PostgresAuthStore` into dedicated modules, cutting 1,269 net lines of duplicated code while preserving `FOR UPDATE`, `pg_advisory_xact_lock`, `RETURNING`, `BEGIN IMMEDIATE`, fast `slow_down` pre-checks, and backward-compatible re-exports from `auth_store.py`.
 - **HTTP route modularization (`src/agent_vault_mcp/routes/`):** Split `server.py:build_app()` (1,483 → 228 lines) into `routes/{deps,health,auth_web,oauth,assets}.py` with unchanged route paths, middleware ordering, `app.state` attributes, exception handlers, and lifespan management.
 - **Shared memory store helpers (`memory_helpers.py`):** Extracted dialect-neutral scope/tag validation, access checks, digest shaping, graph edge deduplication, tag merging, and non-blocking embedding helpers shared by `memory_store.py` and `pg_memory_store.py` (eliminating private cross-module imports).
-- **Antigravity addon hardening & hygiene (`profiles.py`, `styles.css`):** Added cross-process advisory file locking (`fcntl.flock` / `msvcrt.locking` on `.profiles.lock`) around `profiles.json` read-modify-write operations, and pruned 24 confirmed-unused legacy CSS selectors (rebuilding `ui/dist/agent-vault.html` from 648.3 to 645.6 KiB).
+- **Antigravity addon hardening & hygiene (`profiles.py`, `styles.css` → plugin `v0.4.4`):** Added cross-process advisory file locking (`fcntl.flock` / `msvcrt.locking` on `.profiles.lock`) around `profiles.json` read-modify-write operations, and pruned 24 confirmed-unused legacy CSS selectors (rebuilding `ui/dist/agent-vault.html` from 648.3 to 645.6 KiB).
 - **Release CI supply-chain hardening (`.github/workflows/release.yml`):** Added commit-SHA-pinned `docker/setup-qemu-action` (`v4.4.0`) and a pre-push single-arch Trivy CRITICAL/HIGH scan gate (`ghcr.io/aquasecurity/trivy:0.77.0`) ahead of multi-arch GHCR pushes.
 
 ## [0.6.6] - 2027-01-02
@@ -293,7 +295,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.6...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.7...HEAD
+[0.6.7]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.6...v0.6.7
 [0.6.6]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.3...v0.6.4

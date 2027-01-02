@@ -1,4 +1,4 @@
-# Agent Vault — Antigravity All-in-One Plugin (`v0.4.3`)
+# Agent Vault — Antigravity All-in-One Plugin (`v0.4.4`)
 
 A **client-agnostic Antigravity plugin** for [Antigravity](https://antigravity.google) that connects to any self-hosted [`agent-vault-mcp`](https://github.com/Twinber/agent-vault-mcp) server (remote HTTPS or local HTTP).
 
@@ -9,6 +9,7 @@ It bundles everything in a single installable unit:
 
 ## Features
 
+- **Concurrency, Hygiene & UI Tests (`v0.4.4`)** — adds cross-process advisory file locking (`fcntl.flock` / `msvcrt.locking` on `.profiles.lock`) around `profiles.json` read-modify-write operations, prunes 24 dead legacy CSS selectors (trimming the bundle to `645.6 KiB`), and expands `node:test` coverage across `state.js`, `profilesView.js`, `taxonomyView.js`, `memoryView.js`, and `assetsView.js` (21 tests total).
 - **Security & Reliability Hardening (`v0.4.3`)** — validates same-origin `http`/`https` `verification_uri*` and blocks cross-origin redirects during Device Flow, isolates per-profile client invalidation with generation counters (`_PROFILE_GENS`), rotates `LocalMediaServer` HMAC secrets on profile switch/delete (with relative-path signed tokens, `no-store`, timeouts, and cache cleanup), fixes `asset_upload` contract and SSE framing, supports `audio/x-wav` playback on Linux, verifies SHA-256 on downloads before replace, protects inline markdown code spans, restricts external links to `http:`/`https:`, and adds `fullMediaCache` TTL plus `Escape`/connect-CTA fixes.
 - **Optional Per-Call `profile` Routing (`v0.4.2`)** — all 25 agent tools accept an optional `profile` parameter (saved profile label, case-insensitive, or exact ID) to route a call to a specific vault without switching the viewer's active profile. Unknown or ambiguous profiles fail closed. Omitting `profile` keeps using the active profile.
 - **In-App Multi-Profile Vault Switcher (`v0.3.0+`)** — zero required plugin settings or `.env` files! Manage and switch between multiple Agent Vault servers or accounts directly from the viewer header dropdown:
@@ -67,12 +68,12 @@ Once published to the Antigravity Agent Marketplace:
 
 Each addon release (`addon-v*`) and server release (`v*`) attaches a prebuilt, deterministic `agent-vault-antigravity-v<version>.zip` archive (plus `.sha256` checksum) with no Git clone or Node.js required:
 
-1. Download `agent-vault-antigravity-v0.4.3.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
+1. Download `agent-vault-antigravity-v0.4.4.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
 2. If upgrading from an older version, uninstall the previous **Agent Vault** plugin in Antigravity (or run `agy plugin uninstall agent-vault`).
 3. Extract and install:
    - **With `agy` CLI:**
      ```bash
-     unzip agent-vault-antigravity-v0.4.3.zip
+     unzip agent-vault-antigravity-v0.4.4.zip
      agy plugin install ./agent-vault
      ```
    - **Without CLI:** extract the `agent-vault/` folder directly into `~/.gemini/config/plugins/` (Linux/macOS) or `%USERPROFILE%\.gemini\config\plugins\` (Windows) and restart Antigravity.
@@ -123,7 +124,7 @@ For fast UI iteration without restarting the host, set `AGENT_VAULT_APP_HTML=/ab
 
 ```text
 addons/antigravity/agent-vault/
-├── plugin.json                # Marketplace manifest (v0.4.3)
+├── plugin.json                # Marketplace manifest (v0.4.4)
 ├── mcp_config.json            # Stdio MCP server (zero required env variables)
 ├── README.md                  # This guide
 ├── assets/
@@ -140,7 +141,7 @@ addons/antigravity/agent-vault/
 │   ├── vault_client.py        # Persistent keep-alive Streamable HTTP MCP + multipart upload client
 │   └── server.py              # All-in-one MCP server (26 model-visible + 20 app-only tools)
 └── ui/
-    ├── package.json           # v0.4.3 + test script
+    ├── package.json           # v0.4.4 + test script
     ├── build.mjs              # esbuild single-file bundler
     ├── src/
     │   ├── template.html

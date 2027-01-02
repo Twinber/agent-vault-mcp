@@ -1,6 +1,6 @@
 # Engineering Plan — `v0.6.7` Structural Refactor
 
-> **Status:** All 6 refactor tracks implemented and verified locally on branch `refactor/v0.6.7` (pending review, CI PostgreSQL verification, and `v0.6.7` release bump).  
+> **Status:** Shipped in `v0.6.7` (Antigravity plugin `v0.4.4`).  
 > **Target Release:** `v0.6.7` (Antigravity plugin `v0.4.4`).  
 > **Rule:** Zero breaking changes to public imports, HTTP routes, MCP tool schemas, CLI flags, or database schemas.
 
