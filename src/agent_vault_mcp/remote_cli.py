@@ -1,16 +1,12 @@
-"""Agnostic, stdlib-only remote HTTP/MCP CLI for Agent Vault MCP."""
+"""Agnostic, stdlib-only remote HTTP/MCP CLI for Agent Vault MCP (full 24-tool parity)."""
 
 from __future__ import annotations
 
 import argparse
 import base64
-import gzip
-import http.client
 import json
 import os
-import ssl
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -18,400 +14,32 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import __version__
-
-_RETRYABLE_CONN_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    http.client.CannotSendRequest,
-    BrokenPipeError,
-    ConnectionResetError,
-    ConnectionAbortedError,
+from .remote_client import (
+    _KeepAliveHTTPClient,
+    _load_profiles,
+    _mask_token,
+    _parse_sse_or_json,
+    _profiles_path,
+    _resolve_connection,
+    _save_profiles,
+    _validate_http_url,
+    download_verified_file,
+    mcp_call_tool,
 )
 
+__all__ = [
+    "_KeepAliveHTTPClient",
+    "_http_json",
+    "_load_profiles",
+    "_parse_sse_or_json",
+    "_resolve_connection",
+    "_save_profiles",
+    "_validate_http_url",
+    "mcp_call_tool",
+    "register_remote_parser",
+]
 
-def _profiles_path() -> Path:
-    env_path = os.environ.get("AGENT_VAULT_PROFILES_FILE", "").strip()
-    if env_path:
-        return Path(env_path).expanduser().resolve()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
-    return (base / "agent-vault" / "profiles.json").resolve()
-
-
-def _load_profiles() -> dict[str, Any]:
-    path = _profiles_path()
-    if not path.is_file():
-        return {"default_profile": None, "profiles": {}}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        return {"default_profile": None, "profiles": {}}
-    profiles = raw.get("profiles")
-    if not isinstance(profiles, dict):
-        profiles = {}
-    default_profile = raw.get("default_profile")
-    if default_profile is not None:
-        default_profile = str(default_profile)
-    return {"default_profile": default_profile, "profiles": profiles}
-
-
-def _save_profiles(data: dict[str, Any]) -> Path:
-    path = _profiles_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".profiles-", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        if hasattr(os, "fchmod"):
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return path
-
-
-def _validate_http_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Server URL must use http:// or https:// scheme (got {url!r})")
-    clean = url.strip().rstrip("/")
-    if clean.endswith("/mcp"):
-        clean = clean[:-4].rstrip("/")
-    return clean
-
-
-def _mask_token(token: str) -> str:
-    if not token:
-        return ""
-    if len(token) <= 8:
-        return "***"
-    return f"{token[:4]}...{token[-4:]}"
-
-
-def _resolve_connection(args: argparse.Namespace, *, require_token: bool = True) -> tuple[str, str, str | None]:
-    """Resolve (url, token, profile_name) using precedence: CLI flags > env vars > profile."""
-    profile_name = getattr(args, "profile", None)
-    flag_url = getattr(args, "url", None)
-    flag_token = getattr(args, "token", None)
-
-    env_url = os.environ.get("AGENT_VAULT_URL", "").strip()
-    env_token = os.environ.get("AGENT_VAULT_TOKEN", "").strip()
-
-    store = _load_profiles()
-    profiles: dict[str, Any] = store["profiles"]
-    chosen_profile = str(profile_name).strip() if profile_name else store.get("default_profile")
-    entry: dict[str, Any] = {}
-    if profile_name:
-        if chosen_profile not in profiles:
-            raise ValueError(f"Profile '{chosen_profile}' not found in {_profiles_path()}")
-        entry = profiles[chosen_profile]
-    elif chosen_profile and chosen_profile in profiles:
-        entry = profiles[chosen_profile]
-
-    url = (flag_url or env_url or str(entry.get("url") or "")).strip().rstrip("/")
-    token = (flag_token or env_token or str(entry.get("token") or "")).strip()
-
-    if not url:
-        raise ValueError(
-            "Remote server URL is required (pass --url, set AGENT_VAULT_URL, "
-            "or configure a profile with 'agent-vault remote profile set')."
-        )
-    if require_token and not token:
-        raise ValueError(
-            "Remote bearer token is required (pass --token, set AGENT_VAULT_TOKEN, "
-            "or pair/configure a profile)."
-        )
-    url = _validate_http_url(url)
-    return url, token, chosen_profile
-
-
-def _decode_response_bytes(raw: bytes, headers: dict[str, str]) -> str:
-    if "gzip" in headers.get("content-encoding", "").lower() and raw:
-        try:
-            raw = gzip.decompress(raw)
-        except OSError:
-            pass
-    return raw.decode("utf-8", errors="replace")
-
-
-class _KeepAliveHTTPClient:
-    """Single persistent HTTP/HTTPS keep-alive connection with transparent gzip decoding."""
-
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
-        parsed = urllib.parse.urlparse(_validate_http_url(base_url))
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname or ""
-        self._port = parsed.port or (443 if self._scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
-        self._timeout = timeout
-        self._conn: http.client.HTTPConnection | None = None
-
-    def __enter__(self) -> _KeepAliveHTTPClient:
-        return self
-
-    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
-        self.close()
-
-    def _get_conn(self) -> http.client.HTTPConnection:
-        if self._conn is None:
-            if self._scheme == "https":
-                self._conn = http.client.HTTPSConnection(
-                    self._host,
-                    self._port,
-                    timeout=self._timeout,
-                    context=ssl.create_default_context(),
-                )
-            else:
-                self._conn = http.client.HTTPConnection(
-                    self._host,
-                    self._port,
-                    timeout=self._timeout,
-                )
-        return self._conn
-
-    def close(self) -> None:
-        conn = self._conn
-        self._conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-    def _resolve_path(self, path: str) -> str:
-        rel = path if path.startswith("/") else f"/{path}"
-        return f"{self._base_path}{rel}" if self._base_path else rel
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> tuple[int, dict[str, str], str]:
-        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req_headers = dict(headers or {})
-        req_headers.setdefault("Accept-Encoding", "gzip")
-        req_headers.setdefault("Connection", "keep-alive")
-        if payload is not None:
-            req_headers.setdefault("Content-Type", "application/json")
-        target_path = self._resolve_path(path)
-        allow_retry = method.upper() in ("GET", "HEAD", "DELETE", "OPTIONS") or (
-            isinstance(payload, dict) and payload.get("method") in ("initialize", "notifications/initialized")
-        )
-
-        for attempt in range(2):
-            conn = self._get_conn()
-            try:
-                conn.request(method, target_path, body=body_bytes, headers=req_headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                status = int(resp.status)
-                if resp_headers.get("connection", "").lower() == "close":
-                    self.close()
-                return status, resp_headers, _decode_response_bytes(raw, resp_headers)
-            except _RETRYABLE_CONN_ERRORS:
-                self.close()
-                if attempt == 0 and allow_retry:
-                    continue
-                raise
-        raise RuntimeError("Unreachable retry state")
-
-
-def _http_json(
-    method: str,
-    url: str,
-    *,
-    payload: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float = 30.0,
-) -> tuple[int, dict[str, str], str]:
-    body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = dict(headers or {})
-    req_headers.setdefault("Accept-Encoding", "gzip")
-    if payload is not None:
-        req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw_text = _decode_response_bytes(resp.read(), resp_headers)
-            return int(resp.status), resp_headers, raw_text
-    except urllib.error.HTTPError as exc:
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        raw_text = _decode_response_bytes(exc.read(), resp_headers)
-        return int(exc.code), resp_headers, raw_text
-
-
-def _parse_sse_or_json(
-    content_type: str,
-    text: str,
-    *,
-    expected_id: int | str | None = None,
-) -> dict[str, Any]:
-    if "application/json" in content_type.lower():
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-        return {"result": parsed}
-    # Parse SSE event blocks delimited by blank lines, accumulating multi-line data: fields.
-    events: list[dict[str, Any]] = []
-    data_lines: list[str] = []
-
-    def _flush_event() -> None:
-        if not data_lines:
-            return
-        raw_ev = "\n".join(data_lines).strip()
-        data_lines.clear()
-        if not raw_ev:
-            return
-        try:
-            obj = json.loads(raw_ev)
-        except ValueError:
-            return
-        if isinstance(obj, dict):
-            events.append(obj)
-
-    for line in text.splitlines():
-        if line == "":
-            _flush_event()
-            continue
-        if line.startswith("data:"):
-            val = line[5:]
-            if val.startswith(" "):
-                val = val[1:]
-            data_lines.append(val)
-    _flush_event()
-
-    if expected_id is not None:
-        for ev in events:
-            if ev.get("id") == expected_id:
-                return ev
-    for ev in reversed(events):
-        if "result" in ev or "error" in ev:
-            return ev
-    if events:
-        return events[-1]
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    raise RuntimeError(f"Unexpected MCP response payload: {text[:400]!r}")
-
-
-def _extract_tool_output(rpc_payload: dict[str, Any]) -> tuple[bool, Any]:
-    if "error" in rpc_payload and rpc_payload["error"] is not None:
-        return True, rpc_payload["error"]
-    result = rpc_payload.get("result")
-    if not isinstance(result, dict):
-        return False, result
-    is_error = bool(result.get("isError"))
-    structured = result.get("structuredContent")
-    if not is_error and structured is not None:
-        return False, structured
-    content = result.get("content")
-    if isinstance(content, list):
-        texts: list[str] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                texts.append(str(item.get("text") or ""))
-        joined = "\n".join(texts).strip()
-        if not is_error and joined:
-            try:
-                return False, json.loads(joined)
-            except ValueError:
-                return False, joined
-        return is_error, joined or result
-    return is_error, result
-
-
-def mcp_call_tool(
-    url: str,
-    token: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    *,
-    timeout: float = 30.0,
-) -> tuple[bool, Any]:
-    """Call an MCP tool over Streamable HTTP using stdlib keep-alive + gzip."""
-    base_headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json, text/event-stream",
-    }
-    with _KeepAliveHTTPClient(url, timeout=timeout) as client:
-        status, headers, text = client.request(
-            "POST",
-            "/mcp",
-            payload={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "agent-vault-remote", "version": __version__},
-                },
-            },
-            headers=base_headers,
-        )
-        if status >= 300:
-            return True, {"http_status": status, "detail": text, "location": headers.get("location")}
-
-        session_id = headers.get("mcp-session-id")
-        session_headers = dict(base_headers)
-        if session_id:
-            session_headers["mcp-session-id"] = session_id
-
-        try:
-            init_status, _init_headers, init_text = client.request(
-                "POST",
-                "/mcp",
-                payload={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                headers=session_headers,
-            )
-            if init_status >= 300:
-                return True, {"http_status": init_status, "detail": init_text, "location": _init_headers.get("location")}
-            call_status, call_headers, call_text = client.request(
-                "POST",
-                "/mcp",
-                payload={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": arguments},
-                },
-                headers=session_headers,
-            )
-            if call_status >= 300:
-                return True, {"http_status": call_status, "detail": call_text, "location": call_headers.get("location")}
-            parsed = _parse_sse_or_json(call_headers.get("content-type", ""), call_text, expected_id=2)
-            return _extract_tool_output(parsed)
-        finally:
-            if session_id:
-                try:
-                    client.request("DELETE", "/mcp", headers=session_headers)
-                except (http.client.HTTPException, OSError) as exc:
-                    if os.environ.get("AGENT_VAULT_DEBUG"):
-                        print(f"debug: DELETE /mcp cleanup failed: {exc}", file=sys.stderr)
+from .remote_client import _http_json
 
 
 def _print_result(data: Any, *, is_error: bool = False) -> int:
@@ -513,8 +141,6 @@ def _cmd_login(args: argparse.Namespace) -> int:
     client_name = (args.client_name or "Agent Vault Remote CLI").strip()
     scope = (args.scope or "read write").strip()
 
-    # Register a public OAuth client via DCR when no explicit client_id is supplied so
-    # issued refresh tokens can be rotated via /oauth/token.
     if not client_id:
         reg_status, _reg_hdrs, reg_text = _http_json(
             "POST",
@@ -596,7 +222,6 @@ def _cmd_login(args: argparse.Namespace) -> int:
                     interval += 5.0
                 continue
             return _print_result(err_obj, is_error=True)
-
         except (urllib.error.URLError, TimeoutError, OSError):
             continue
 
@@ -685,11 +310,7 @@ def _cmd_memory_index(args: argparse.Namespace) -> int:
 
 
 def _cmd_memory_digest(args: argparse.Namespace) -> int:
-    return _run_tool(
-        args,
-        "memory_digest",
-        {"budget": args.budget},
-    )
+    return _run_tool(args, "memory_digest", {"budget": args.budget})
 
 
 def _cmd_memory_search(args: argparse.Namespace) -> int:
@@ -708,6 +329,66 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
 
 def _cmd_memory_get(args: argparse.Namespace) -> int:
     return _run_tool(args, "memory_get", {"uid": args.uid})
+
+
+def _cmd_memory_around(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "memory_around",
+        {
+            "uid": args.uid,
+            "window": args.window,
+            "include_superseded": bool(args.include_superseded),
+        },
+    )
+
+
+def _cmd_memory_related(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "memory_related",
+        {
+            "uid": args.uid,
+            "limit": args.limit,
+            "min_similarity": args.min_similarity,
+            "include_superseded": bool(args.include_superseded),
+        },
+    )
+
+
+def _cmd_memory_graph(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {
+        "limit": args.limit,
+        "min_similarity": args.min_similarity,
+        "max_edges_per_node": args.max_edges_per_node,
+        "include_superseded": bool(args.include_superseded),
+    }
+    if args.scope:
+        payload["scope"] = args.scope
+    return _run_tool(args, "memory_graph", payload)
+
+
+def _cmd_memory_link_asset(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "memory_link_asset",
+        {
+            "memory_uid": args.memory_uid,
+            "asset_uid": args.asset_uid,
+            "role": args.role,
+        },
+    )
+
+
+def _cmd_memory_unlink_asset(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "memory_unlink_asset",
+        {
+            "memory_uid": args.memory_uid,
+            "asset_uid": args.asset_uid,
+        },
+    )
 
 
 def _cmd_memory_append(args: argparse.Namespace) -> int:
@@ -777,6 +458,85 @@ def _cmd_asset_get(args: argparse.Namespace) -> int:
     return _run_tool(args, "asset_get", {"uid": args.uid})
 
 
+def _cmd_asset_register(args: argparse.Namespace) -> int:
+    if args.media_json:
+        media_items = json.loads(args.media_json)
+        if not isinstance(media_items, list):
+            raise ValueError("--media-json must be a JSON array")
+    elif args.path:
+        item: dict[str, Any] = {"path": args.path}
+        if args.mime:
+            item["mime_type"] = args.mime
+        media_items = [item]
+    else:
+        raise ValueError("Provide either --media-json or --path")
+    payload: dict[str, Any] = {
+        "title": args.title,
+        "media_items": media_items,
+        "description": args.description or "",
+        "visibility": args.visibility,
+    }
+    if args.ts:
+        payload["ts"] = args.ts
+    if args.kind:
+        payload["kind"] = args.kind
+    if args.memory_uid:
+        payload["memory_uid"] = args.memory_uid
+    tags = _split_csv(args.tags)
+    if tags is not None:
+        payload["tags"] = tags
+    return _run_tool(args, "asset_register", payload)
+
+
+def _cmd_asset_signed_url(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {
+        "media_id": args.media_id,
+        "public_only": bool(args.public_only),
+    }
+    if args.ttl is not None:
+        payload["ttl_seconds"] = args.ttl
+    return _run_tool(args, "asset_signed_url", payload)
+
+
+def _cmd_asset_download(args: argparse.Namespace) -> int:
+    url, token, _profile = _resolve_connection(args, require_token=True)
+    is_err, meta = mcp_call_tool(url, token, "asset_get", {"uid": args.uid})
+    if is_err or not isinstance(meta, dict):
+        return _print_result(meta, is_error=True)
+    media = meta.get("media") or []
+    if not isinstance(media, list) or not media:
+        return _print_result({"error": "Asset has no attached media items"}, is_error=True)
+    idx = int(args.media_index)
+    if idx < 0 or idx >= len(media):
+        return _print_result({"error": f"media_index {idx} out of range (0..{len(media) - 1})"}, is_error=True)
+    item = media[idx]
+    media_id = item.get("id")
+    if media_id is None:
+        return _print_result({"error": "Media entry missing id"}, is_error=True)
+    expected_sha = str(item.get("sha256") or "").strip().lower()
+    is_err, signed = mcp_call_tool(
+        url,
+        token,
+        "asset_signed_url",
+        {"media_id": int(media_id), "public_only": bool(args.public_only)},
+    )
+    if is_err or not isinstance(signed, dict):
+        return _print_result(signed, is_error=True)
+    download_url = str(signed.get("url") or "").strip()
+    if not download_url:
+        return _print_result({"error": "asset_signed_url did not return a URL"}, is_error=True)
+    if download_url.startswith("/"):
+        download_url = f"{url}{download_url}"
+    result = download_verified_file(
+        download_url,
+        Path(args.out),
+        expected_sha256=expected_sha,
+    )
+    result["uid"] = meta.get("uid", args.uid)
+    result["media_id"] = int(media_id)
+    return _print_result(result)
+
+
 def _cmd_asset_upload(args: argparse.Namespace) -> int:
     path = Path(args.file).expanduser().resolve()
     if not path.is_file():
@@ -808,8 +568,59 @@ def _cmd_scopes(args: argparse.Namespace) -> int:
     return _run_tool(args, "vault_scopes", {})
 
 
+def _cmd_scope_manage(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {"action": args.scope_action, "name": args.name}
+    if getattr(args, "description", None) is not None:
+        payload["description"] = args.description
+    if getattr(args, "target_name", None) is not None:
+        payload["target_name"] = args.target_name
+    return _run_tool(args, "vault_scope_manage", payload)
+
+
 def _cmd_tags(args: argparse.Namespace) -> int:
-    return _run_tool(args, "vault_tags", {"limit": args.limit})
+    return _run_tool(args, "vault_tags", {"limit": getattr(args, "limit", 50)})
+
+
+def _cmd_tag_manage(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {"action": args.tag_action, "tag": args.tag}
+    if getattr(args, "description", None) is not None:
+        payload["description"] = args.description
+    if getattr(args, "target_tag", None) is not None:
+        payload["target_tag"] = args.target_tag
+    return _run_tool(args, "vault_tag_manage", payload)
+
+
+def _cmd_grants_list(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "resource_grants",
+        {"resource_type": args.resource_type, "resource_uid": args.resource_uid},
+    )
+
+
+def _cmd_grants_grant(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "resource_grant",
+        {
+            "resource_type": args.resource_type,
+            "resource_uid": args.resource_uid,
+            "principal_slug": args.principal_slug,
+            "permission": args.permission,
+        },
+    )
+
+
+def _cmd_grants_revoke(args: argparse.Namespace) -> int:
+    return _run_tool(
+        args,
+        "resource_revoke",
+        {
+            "resource_type": args.resource_type,
+            "resource_uid": args.resource_uid,
+            "principal_slug": args.principal_slug,
+        },
+    )
 
 
 def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argparse.ArgumentParser:
@@ -883,14 +694,83 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_pair.add_argument("--label", default=None, help="Optional override for device token label")
     p_pair.set_defaults(func=_cmd_pair)
 
-    # scopes
-    p_scopes = remote_sub.add_parser("scopes", help="List configured scopes for the active user", parents=[conn_opts])
+    # scopes (bare `remote scopes` lists scopes; subcommands manage them)
+    p_scopes = remote_sub.add_parser("scopes", help="List or manage per-user scopes", parents=[conn_opts])
     p_scopes.set_defaults(func=_cmd_scopes)
+    scopes_sub = p_scopes.add_subparsers(dest="scope_action")
 
-    # tags
-    p_tags = remote_sub.add_parser("tags", help="List allowed tags with memory and asset counts", parents=[conn_opts])
+    p_sc_list = scopes_sub.add_parser("list", help="List configured scopes", parents=[conn_opts])
+    p_sc_list.set_defaults(func=_cmd_scopes)
+
+    p_sc_create = scopes_sub.add_parser("create", help="Create a new scope", parents=[conn_opts])
+    p_sc_create.add_argument("name", help="Scope name")
+    p_sc_create.add_argument("--description", default="", help="Scope description")
+    p_sc_create.set_defaults(func=_cmd_scope_manage)
+
+    p_sc_update = scopes_sub.add_parser("update", help="Update a scope description", parents=[conn_opts])
+    p_sc_update.add_argument("name", help="Scope name")
+    p_sc_update.add_argument("--description", required=True, help="New description")
+    p_sc_update.set_defaults(func=_cmd_scope_manage)
+
+    p_sc_merge = scopes_sub.add_parser("merge", help="Merge one scope into another", parents=[conn_opts])
+    p_sc_merge.add_argument("name", help="Source scope name")
+    p_sc_merge.add_argument("target_name", help="Destination scope name")
+    p_sc_merge.set_defaults(func=_cmd_scope_manage)
+
+    p_sc_delete = scopes_sub.add_parser("delete", help="Delete an unused scope", parents=[conn_opts])
+    p_sc_delete.add_argument("name", help="Scope name to delete")
+    p_sc_delete.set_defaults(func=_cmd_scope_manage)
+
+    # tags (bare `remote tags` lists tags; subcommands manage them)
+    p_tags = remote_sub.add_parser("tags", help="List or manage per-user tags", parents=[conn_opts])
     p_tags.add_argument("--limit", type=int, default=50, help="Maximum tags to return")
     p_tags.set_defaults(func=_cmd_tags)
+    tags_sub = p_tags.add_subparsers(dest="tag_action")
+
+    p_tg_list = tags_sub.add_parser("list", help="List allowed tags with counts", parents=[conn_opts])
+    p_tg_list.add_argument("--limit", type=int, default=50, help="Maximum tags to return")
+    p_tg_list.set_defaults(func=_cmd_tags)
+
+    p_tg_create = tags_sub.add_parser("create", help="Create a new tag", parents=[conn_opts])
+    p_tg_create.add_argument("tag", help="Tag name")
+    p_tg_create.add_argument("--description", default="", help="Tag description")
+    p_tg_create.set_defaults(func=_cmd_tag_manage)
+
+    p_tg_update = tags_sub.add_parser("update", help="Update a tag description", parents=[conn_opts])
+    p_tg_update.add_argument("tag", help="Tag name")
+    p_tg_update.add_argument("--description", required=True, help="New description")
+    p_tg_update.set_defaults(func=_cmd_tag_manage)
+
+    p_tg_merge = tags_sub.add_parser("merge", help="Merge one tag into another", parents=[conn_opts])
+    p_tg_merge.add_argument("tag", help="Source tag name")
+    p_tg_merge.add_argument("target_tag", help="Destination tag name")
+    p_tg_merge.set_defaults(func=_cmd_tag_manage)
+
+    p_tg_delete = tags_sub.add_parser("delete", help="Delete a tag", parents=[conn_opts])
+    p_tg_delete.add_argument("tag", help="Tag name to delete")
+    p_tg_delete.set_defaults(func=_cmd_tag_manage)
+
+    # grants
+    p_grants = remote_sub.add_parser("grants", help="Manage explicit read/write resource grants")
+    grants_sub = p_grants.add_subparsers(dest="grants_command", required=True)
+
+    p_g_list = grants_sub.add_parser("list", help="List grants on a resource", parents=[conn_opts])
+    p_g_list.add_argument("resource_type", choices=("memory", "asset"))
+    p_g_list.add_argument("resource_uid", help="Resource UID")
+    p_g_list.set_defaults(func=_cmd_grants_list)
+
+    p_g_grant = grants_sub.add_parser("grant", help="Grant read or write access", parents=[conn_opts])
+    p_g_grant.add_argument("resource_type", choices=("memory", "asset"))
+    p_g_grant.add_argument("resource_uid", help="Resource UID")
+    p_g_grant.add_argument("principal_slug", help="Target principal slug")
+    p_g_grant.add_argument("--permission", default="read", choices=("read", "write"))
+    p_g_grant.set_defaults(func=_cmd_grants_grant)
+
+    p_g_revoke = grants_sub.add_parser("revoke", help="Revoke access from a principal", parents=[conn_opts])
+    p_g_revoke.add_argument("resource_type", choices=("memory", "asset"))
+    p_g_revoke.add_argument("resource_uid", help="Resource UID")
+    p_g_revoke.add_argument("principal_slug", help="Target principal slug")
+    p_g_revoke.set_defaults(func=_cmd_grants_revoke)
 
     # memory
     p_mem = remote_sub.add_parser("memory", help="Query and write remote episodic memories")
@@ -921,6 +801,38 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_m_get.add_argument("uid", help="Memory UID or unique prefix")
     p_m_get.set_defaults(func=_cmd_memory_get)
 
+    p_m_around = mem_sub.add_parser("around", help="Retrieve chronological neighbors of a memory", parents=[conn_opts])
+    p_m_around.add_argument("uid", help="Memory UID")
+    p_m_around.add_argument("--window", type=int, default=2)
+    p_m_around.add_argument("--include-superseded", action="store_true")
+    p_m_around.set_defaults(func=_cmd_memory_around)
+
+    p_m_rel = mem_sub.add_parser("related", help="Retrieve semantically linked memories", parents=[conn_opts])
+    p_m_rel.add_argument("uid", help="Memory UID")
+    p_m_rel.add_argument("--limit", type=int, default=5)
+    p_m_rel.add_argument("--min-similarity", type=float, default=0.4)
+    p_m_rel.add_argument("--include-superseded", action="store_true")
+    p_m_rel.set_defaults(func=_cmd_memory_related)
+
+    p_m_graph = mem_sub.add_parser("graph", help="Fetch semantic memory graph", parents=[conn_opts])
+    p_m_graph.add_argument("--scope", default=None)
+    p_m_graph.add_argument("--limit", type=int, default=300)
+    p_m_graph.add_argument("--min-similarity", type=float, default=0.45)
+    p_m_graph.add_argument("--max-edges-per-node", type=int, default=4)
+    p_m_graph.add_argument("--include-superseded", action="store_true")
+    p_m_graph.set_defaults(func=_cmd_memory_graph)
+
+    p_m_link = mem_sub.add_parser("link-asset", help="Link an asset to a memory", parents=[conn_opts])
+    p_m_link.add_argument("memory_uid", help="Memory UID")
+    p_m_link.add_argument("asset_uid", help="Asset UID")
+    p_m_link.add_argument("--role", default="attachment", choices=("attachment", "origin", "reference"))
+    p_m_link.set_defaults(func=_cmd_memory_link_asset)
+
+    p_m_unlink = mem_sub.add_parser("unlink-asset", help="Unlink an asset from a memory", parents=[conn_opts])
+    p_m_unlink.add_argument("memory_uid", help="Memory UID")
+    p_m_unlink.add_argument("asset_uid", help="Asset UID")
+    p_m_unlink.set_defaults(func=_cmd_memory_unlink_asset)
+
     p_m_app = mem_sub.add_parser("append", help="Append a new memory", parents=[conn_opts])
     p_m_app.add_argument("--title", required=True)
     p_m_app.add_argument("--body", required=True)
@@ -946,7 +858,7 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_m_sup.set_defaults(func=_cmd_memory_supersede)
 
     # asset
-    p_asset = remote_sub.add_parser("asset", help="Query and upload remote vault assets")
+    p_asset = remote_sub.add_parser("asset", help="Query, register, upload, and download remote vault assets")
     asset_sub = p_asset.add_subparsers(dest="asset_command", required=True)
 
     p_a_list = asset_sub.add_parser("list", help="List cataloged assets", parents=[conn_opts])
@@ -966,6 +878,32 @@ def register_remote_parser(subparsers: argparse._SubParsersAction[Any]) -> argpa
     p_a_get = asset_sub.add_parser("get", help="Retrieve asset metadata by UID", parents=[conn_opts])
     p_a_get.add_argument("uid", help="Asset UID or unique prefix")
     p_a_get.set_defaults(func=_cmd_asset_get)
+
+    p_a_reg = asset_sub.add_parser("register", help="Register an already-stored asset on the server", parents=[conn_opts])
+    p_a_reg.add_argument("title", help="Asset title")
+    p_a_reg.add_argument("--media-json", default=None, help="JSON array of media_items objects")
+    p_a_reg.add_argument("--path", default=None, help="Single stored media path")
+    p_a_reg.add_argument("--mime", default=None, help="Optional MIME type when using --path")
+    p_a_reg.add_argument("--description", default="")
+    p_a_reg.add_argument("--tags", default=None, help="Comma-separated tags")
+    p_a_reg.add_argument("--ts", default=None)
+    p_a_reg.add_argument("--kind", default=None)
+    p_a_reg.add_argument("--memory-uid", default=None)
+    p_a_reg.add_argument("--visibility", default="private", choices=("private", "shared", "public"))
+    p_a_reg.set_defaults(func=_cmd_asset_register)
+
+    p_a_signed = asset_sub.add_parser("signed-url", help="Generate a signed download URL for a media_id", parents=[conn_opts])
+    p_a_signed.add_argument("media_id", type=int, help="Numeric media ID")
+    p_a_signed.add_argument("--public-only", action="store_true")
+    p_a_signed.add_argument("--ttl", type=int, default=None, help="Optional TTL seconds")
+    p_a_signed.set_defaults(func=_cmd_asset_signed_url)
+
+    p_a_dl = asset_sub.add_parser("download", help="Download an asset with SHA-256 verification", parents=[conn_opts])
+    p_a_dl.add_argument("uid", help="Asset UID")
+    p_a_dl.add_argument("--out", required=True, help="Destination file path")
+    p_a_dl.add_argument("--media-index", type=int, default=0)
+    p_a_dl.add_argument("--public-only", action="store_true")
+    p_a_dl.set_defaults(func=_cmd_asset_download)
 
     p_a_up = asset_sub.add_parser("upload", help="Upload a file via MCP asset_upload", parents=[conn_opts])
     p_a_up.add_argument("file", help="Local file path to upload")
