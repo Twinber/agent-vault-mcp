@@ -1629,3 +1629,34 @@ def test_execute_tool_per_profile_routing_and_refresh(
         srv_b.server_close()
         th_a.join(timeout=2)
         th_b.join(timeout=2)
+
+
+def _multiprocess_upsert_worker(data_dir_str: str, idx: int) -> None:
+    store = addon_profiles.ProfileStore(Path(data_dir_str))
+    store.upsert_profile(
+        f"Vault {idx}",
+        f"https://vault-{idx}.example.com",
+        f"tok-{idx}",
+        activate=False,
+    )
+
+
+def test_profile_store_cross_process_flock_preserves_all_writes(tmp_path: Path) -> None:
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(target=_multiprocess_upsert_worker, args=(str(tmp_path), i))
+        for i in range(6)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0
+
+    store = addon_profiles.ProfileStore(tmp_path)
+    pub = store.list_public()
+    labels = {p["label"] for p in pub["profiles"]}
+    assert labels == {f"Vault {i}" for i in range(6)}
+    assert (tmp_path / ".profiles.lock").is_file()

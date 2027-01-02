@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
 import secrets
+import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -346,12 +350,53 @@ def verify_connection(base_url: str, token: str, timeout: float = 15.0) -> None:
 
 
 class ProfileStore:
-    """Thread-safe JSON store for Agent Vault connection profiles (0o600 atomic writes)."""
+    """Thread- and process-safe JSON store for Agent Vault connection profiles (0o600 atomic writes)."""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.path = self.data_dir / "profiles.json"
+        self.lock_path = self.data_dir / ".profiles.lock"
         self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Acquire a cross-process advisory lock around profiles.json read-modify-write."""
+        ensure_private_dir(self.data_dir)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        fh = os.fdopen(fd, "r+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    with contextlib.suppress(OSError):
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self._lock, self._file_lock():
+            yield
 
     def _load_unlocked(self, *, strict: bool = False) -> dict[str, Any]:
         if not self.path.is_file():
@@ -401,11 +446,11 @@ class ProfileStore:
         }
 
     def list_public(self) -> dict[str, Any]:
-        with self._lock:
+        with self._locked():
             return self._public_view_unlocked(self._load_unlocked())
 
     def get_active(self) -> dict[str, Any] | None:
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             active_id = data.get("active_profile_id")
             if not active_id:
@@ -416,7 +461,7 @@ class ProfileStore:
             return None
 
     def get_by_id(self, profile_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             for p in data["profiles"]:
                 if p.get("id") == profile_id:
@@ -429,7 +474,7 @@ class ProfileStore:
             return self.get_active()
         needle = str(profile).strip()
         needle_low = needle.lower()
-        with self._lock:
+        with self._locked():
             profiles = self._load_unlocked()["profiles"]
             for p in profiles:
                 if p.get("id") == needle:
@@ -477,7 +522,7 @@ class ProfileStore:
         clean_rt = str(refresh_token or "").strip()
         clean_cid = str(client_id or "").strip()
 
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             existing_idx: int | None = None
             if profile_id:
@@ -528,7 +573,7 @@ class ProfileStore:
 
     def switch(self, profile_id: str) -> dict[str, Any]:
         pid = validate_profile_id(profile_id)
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             if not any(p.get("id") == pid for p in data["profiles"]):
                 raise ValueError(f"Profile not found: {pid}")
@@ -539,7 +584,7 @@ class ProfileStore:
     def rename(self, profile_id: str, new_label: str) -> dict[str, Any]:
         pid = validate_profile_id(profile_id)
         clean_label = normalize_label(new_label)
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             for p in data["profiles"]:
                 if p.get("id") == pid:
@@ -552,7 +597,7 @@ class ProfileStore:
     def delete(self, profile_id: str) -> tuple[bool, dict[str, Any]]:
         """Delete a profile. Returns ``(was_active, public_state)``."""
         pid = validate_profile_id(profile_id)
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             before = len(data["profiles"])
             data["profiles"] = [p for p in data["profiles"] if p.get("id") != pid]
@@ -576,7 +621,7 @@ class ProfileStore:
         clean_tok = str(token or "").strip()
         if not clean_tok:
             raise ValueError("Updated token must not be empty.")
-        with self._lock:
+        with self._locked():
             data = self._load_unlocked()
             for p in data["profiles"]:
                 if p.get("id") == pid:

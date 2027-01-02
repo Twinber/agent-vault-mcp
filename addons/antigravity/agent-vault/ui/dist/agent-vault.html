@@ -137,11 +137,6 @@ html, body {
   color: var(--fg-1);
 }
 
-.tab-badge.has-alert {
-  background: rgba(245, 185, 66, 0.22);
-  color: var(--amber);
-}
-
 .icon-btn {
   background: var(--bg-2);
   color: var(--fg-0);
@@ -206,51 +201,6 @@ html, body {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.segmented {
-  display: inline-flex;
-  background: var(--bg-0);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 2px;
-  gap: 2px;
-}
-
-.seg-btn {
-  background: transparent;
-  color: var(--fg-1);
-  border: none;
-  border-radius: 5px;
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.seg-btn.active {
-  background: var(--bg-2);
-  color: var(--fg-0);
-}
-
-.seg-btn.seg-accent.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.seg-btn.seg-private.active {
-  background: var(--violet-soft);
-  color: var(--violet);
-}
-
-.seg-btn.seg-warn.active {
-  background: rgba(245, 185, 66, 0.2);
-  color: var(--amber);
-}
-
-.seg-btn.seg-success.active {
-  background: rgba(61, 220, 132, 0.2);
-  color: var(--green);
 }
 
 .select-ui {
@@ -360,10 +310,6 @@ html, body {
 }
 
 .item-card.scope-accent { border-left-color: var(--accent); }
-.item-card.scope-private { border-left-color: var(--violet); }
-.item-card.status-pending { border-left-color: var(--amber); }
-.item-card.status-cataloged { border-left-color: var(--green); }
-.item-card.status-archived { border-left-color: var(--fg-2); }
 
 .card-top {
   display: flex;
@@ -472,16 +418,6 @@ html, body {
   border-color: rgba(0, 229, 255, 0.3);
 }
 
-.doc-hero.theme-private {
-  background: linear-gradient(135deg, rgba(167, 139, 250, 0.14), rgba(59, 44, 122, 0.1) 65%, var(--bg-1));
-  border-color: rgba(167, 139, 250, 0.35);
-}
-
-.doc-hero.theme-success {
-  background: linear-gradient(135deg, rgba(61, 220, 132, 0.09), rgba(245, 185, 66, 0.06) 65%, var(--bg-1));
-  border-color: rgba(61, 220, 132, 0.28);
-}
-
 .hero-eyebrow {
   display: flex;
   align-items: center;
@@ -521,16 +457,7 @@ html, body {
   background: rgba(255, 255, 255, 0.05);
 }
 
-.pill-verified {
-  border-color: rgba(61, 220, 132, 0.45);
-  color: var(--green);
-  background: rgba(61, 220, 132, 0.12);
-}
-
 .pill-accent { border-color: rgba(0, 229, 255, 0.45); color: var(--accent); }
-.pill-private { border-color: rgba(167, 139, 250, 0.45); color: var(--violet); }
-.pill-pending { border-color: rgba(245, 185, 66, 0.5); color: var(--amber); background: rgba(245, 185, 66, 0.12); }
-.pill-success { border-color: rgba(61, 220, 132, 0.5); color: var(--green); background: rgba(61, 220, 132, 0.12); }
 
 /* Action bar */
 .action-bar {
@@ -596,12 +523,6 @@ html, body {
   font-size: 14px;
   line-height: 1.72;
   color: var(--fg-0);
-}
-
-.prose.epistolary {
-  font-family: var(--font-serif-read);
-  font-size: 15px;
-  line-height: 1.8;
 }
 
 .prose h1, .prose h2, .prose h3 {
@@ -673,41 +594,6 @@ html, body {
   color: var(--fg-2);
   text-transform: uppercase;
   margin-bottom: 6px;
-}
-
-.cmd-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.cmd-code {
-  flex: 1;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  background: var(--bg-0);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 7px 9px;
-  overflow-x: auto;
-}
-
-.stars {
-  display: inline-flex;
-  gap: 3px;
-}
-
-.star-btn {
-  background: transparent;
-  border: none;
-  font-size: 16px;
-  cursor: pointer;
-  color: var(--fg-2);
-  padding: 0 2px;
-}
-
-.star-btn.lit {
-  color: var(--warn-amber);
 }
 
 .doc-footer {
@@ -894,11 +780,6 @@ html, body {
   margin-right: auto;
 }
 
-.gallery-nav-btns {
-  display: flex;
-  gap: 6px;
-}
-
 .gallery-detail-body {
   max-width: 960px;
   width: 100%;
@@ -1043,16 +924,6 @@ html, body {
   color: #e9d5ff;
   background: rgba(167, 139, 250, 0.2);
   border: 1px solid rgba(167, 139, 250, 0.45);
-}
-
-.degraded-banner {
-  margin: 0 0 8px;
-  padding: 6px 10px;
-  border-radius: 7px;
-  font-size: 11px;
-  color: var(--amber);
-  background: rgba(245, 185, 66, 0.1);
-  border: 1px solid rgba(245, 185, 66, 0.32);
 }
 
 /* Related Memories (Semantic Graph) */
