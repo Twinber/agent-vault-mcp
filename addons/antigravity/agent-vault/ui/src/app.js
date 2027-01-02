@@ -54,7 +54,7 @@ import {
   configureTaxonomyView,
 } from './taxonomyView.js';
 
-export const UI_VERSION = '0.4.2';
+export const UI_VERSION = '0.4.3';
 
 let searchDebounce = null;
 

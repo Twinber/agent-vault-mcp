@@ -281,8 +281,9 @@ jobs:
           for srv_name, srv in servers.items():
               assert srv.get("command"), f"mcpServers.{srv_name} missing command"
               args = srv.get("args") or []
-              assert any("--data-dir=${PLUGIN_DATA}" in str(a) for a in args), (
-                  f"mcpServers.{srv_name} must pass --data-dir=${{PLUGIN_DATA}}"
+              expected_flag = "--data-dir=" + "${PLUGIN_DATA}"
+              assert any(expected_flag in str(a) for a in args), (
+                  f"mcpServers.{srv_name} must pass {expected_flag}"
               )
               assert not srv.get("variables"), (
                   f"mcpServers.{srv_name} must not require legacy env variables (profiles are managed in-app)"

@@ -82,7 +82,7 @@ logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.4.3"
 
 
 def _configure_stdio_utf8() -> None:

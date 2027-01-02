@@ -2,7 +2,7 @@
 
 This document captures the agreed scope, data-model decisions, and phased release plan for **Agent Vault MCP** (`v0.4.0` onward). It serves as the single source of truth before implementation begins.
 
-> **Status:** `v0.4.0` through `v0.6.5` (and Antigravity plugin `v0.4.2`) are **shipped and deployed**; **`v0.7.0`** is the next milestone.  
+> **Status:** `v0.4.0` through `v0.6.6` (and Antigravity plugin `v0.4.3`) are **shipped and deployed**; **`v0.6.7`** (structural refactor) is the next milestone, followed by `v0.7.0`.  
 > **Rule:** Never break existing contracts unexpectedly; update `CHANGELOG.md` under `[Unreleased]` with every shipped change.
 
 ---
@@ -189,7 +189,20 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-### `v0.7.0` — Memory Quality, Runtime Privacy & Consolidation *(Next)*
+### `v0.6.7` — Structural Refactor, Modular Stores & Hardened Tooling *(Next)*
+
+**Goal:** Reduce maintenance overhead and eliminate large-file duplication without changing external MCP, HTTP, or CLI contracts. *(Scoped on branch `refactor/v0.6.7` prior to implementation.)*
+
+- Consolidate duplicated `AuthStore` / `PostgresAuthStore` logic behind `_BaseAuthStore` (`auth_store_base.py`, `pg_auth_store.py`).
+- Modularize `server.py:build_app()` routes into `src/agent_vault_mcp/routes/`.
+- Extract dialect-neutral domain helpers shared between `memory_store.py` and `pg_memory_store.py`.
+- Bring `remote_cli.py` to full 24-tool parity with the MCP server.
+- Add cross-process locking for `ProfileStore`, prune unused CSS classes, and expand `node:test` UI coverage.
+- Pin `docker/setup-qemu-action` and add a pre-push Trivy scan gate in `.github/workflows/release.yml`.
+
+---
+
+### `v0.7.0` — Memory Quality, Runtime Privacy & Consolidation *(Planned)*
 
 **Goal:** Prevent memory decay and accidental secret ingestion, improve recall on long technical notes, and support bounded, reversible memory consolidation while keeping the dual-backend (SQLite / PostgreSQL) contract intact. *(Draft scope — to be refined item by item before implementation.)*
 

@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.2)."""
+"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.3)."""
 
 from __future__ import annotations
 
@@ -726,12 +726,12 @@ def test_addon_versions_synced() -> None:
     state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.4.2"
-    assert addon_server.APP_VERSION == "0.4.2"
-    assert addon_client.CLIENT_VERSION == "0.4.2"
-    assert pkg_json["version"] == "0.4.2"
-    assert "'0.4.2'" in state_js
-    assert "'0.4.2'" in app_js
+    assert plugin_json["version"] == "0.4.3"
+    assert addon_server.APP_VERSION == "0.4.3"
+    assert addon_client.CLIENT_VERSION == "0.4.3"
+    assert pkg_json["version"] == "0.4.3"
+    assert "'0.4.3'" in state_js
+    assert "'0.4.3'" in app_js
 
 
 def test_write_private_file_and_download_without_os_fchmod(

@@ -18,7 +18,7 @@ This document designs the **deployment architecture and comparison of targets** 
 | **PaaS / Serverless** (Coolify, Dokploy, Cloud Run) | Minimal ops / managed TLS via webhook | Low–Medium | Variable | Managed volume or Cloud SQL + object storage | Triggered cleanly via `DEPLOY_TARGET=webhook`. Note: Cloud Run requires external DB + object storage because local disk is ephemeral. |
 
 **Recommendation:**  
-- **Default (`v0.6.5`):** Run **Kubernetes manifests (`deploy/k8s/`)** on a single VPS (`k3s`), and keep **Docker Compose** as the zero-friction alternative for forks/local servers.  
+- **Default (`v0.6.6`):** Run **Kubernetes manifests (`deploy/k8s/`)** on a single VPS (`k3s`), and keep **Docker Compose** as the zero-friction alternative for forks/local servers.  
 - **Managed cloud / HA:** Use the **Kustomize overlay for GKE** (and, if running stateless pods, Cloud SQL + an object-storage adapter for `assets/`).
 
 ---
