@@ -303,8 +303,18 @@ class PostgresMemoryStore:
             )
 
     @contextmanager
-    def _connect(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
-        with pg_conn(self.database_url, pool=self._pool, register_pgvector=True) as con:
+    def _connect(
+        self,
+        *,
+        register_pgvector: bool = True,
+        autocommit: bool = False,
+    ) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+        with pg_conn(
+            self.database_url,
+            pool=self._pool,
+            register_pgvector=register_pgvector,
+            autocommit=autocommit,
+        ) as con:
             yield con
 
     def _enable_hnsw_iterative_scan(self, con: psycopg.Connection[dict[str, Any]]) -> None:
@@ -2924,7 +2934,7 @@ class PostgresMemoryStore:
     def health_ping(self) -> bool:
         """Fast PostgreSQL liveness check including pgvector extension availability."""
         try:
-            with self._connect() as con:
+            with self._connect(register_pgvector=False, autocommit=True) as con:
                 row = con.execute(
                     "SELECT 1 AS ok, EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') AS has_vector"
                 ).fetchone()
@@ -2939,7 +2949,7 @@ class PostgresMemoryStore:
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity and pgvector extension presence with error logging."""
         try:
-            with self._connect() as con:
+            with self._connect(register_pgvector=False, autocommit=True) as con:
                 row = con.execute(
                     "SELECT 1 AS ok, EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') AS has_vector"
                 ).fetchone()

@@ -7,9 +7,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Upgrade & migration guide (`UPGRADING.md`):** Documented breaking changes, mandatory backups, and irreversible `DROP COLUMN collection` migration across `v0.6.4` and `v0.6.5`.
 - **Antigravity plugin (`addons/antigravity/agent-vault/` → `v0.4.2`):**
   - Added optional per-call `profile` parameter (saved profile label, case-insensitive, or exact ID) across all 25 model-visible agent tools (`memory_*`, `vault_*`, `resource_*`, `asset_*`), routing each call with isolated per-profile HTTP sessions and fail-closed validation without switching the viewer's active profile.
   - Added `ProfileStore.get_by_id()` / `ProfileStore.resolve()` and per-profile HTTP 401 token refresh (`_try_refresh_token`) that leaves the active profile untouched.
+
+### Changed
+- **PostgreSQL pool performance (`db_pool.py`, `pg_memory_store.py`, `pg_asset_store.py`, `auth_store.py`):** Tracked pgvector adapter registration per connection via `WeakSet` to eliminate 4 redundant `pg_catalog.pg_type` round-trips per pool checkout, and switched `health_ping()` / `integrity_check()` to `autocommit=True` with `register_pgvector=False`.
+- **Repository & docs sync:** Updated `AGENTS.md`, `SECURITY.md`, `README.md`, `addons/antigravity/agent-vault/README.md`, `.env.example`, `plan/ROADMAP.md`, `plan/DEPLOYMENT.md`, `pyproject.toml` (PEP 639 license metadata), and `ui/package-lock.json` (`0.4.2`); added `pgdata/` to `.gitignore`/`.dockerignore` (and `deploy/` to `.dockerignore`); removed obsolete `plan/EXECUTION_PLAN.md`.
+
+### Fixed
+- **SQLite restore safety (`cli.py`):** `_restore_sqlite_file()` now copies and runs `PRAGMA integrity_check` before removing `-wal`/`-shm` sidecars of the active database.
+
+### Security
+- **Bounded request parsing (`http_security.py`, `server.py`):** `parse_request_params()` now streams and caps request bodies at `32 KiB` (returning HTTP `413` via `PayloadTooLargeError` handler) and rejects multipart payloads on non-upload routes.
+- **BREACH mitigation (`http_security.py`):** Excluded auth/session HTML paths (`/login`, `/logout`, `/device`, `/devices`, `/devices/token`, `/devices/revoke`, `/oauth/*`) and `text/html` responses from `SelectiveGZipMiddleware`.
 
 ## [0.6.5] - 2027-01-02
 
@@ -251,9 +263,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Multimedia asset vault** (`asset_store.py`): `asset_list`, `asset_search`, `asset_get`, `asset_register`, hard privacy boundary on `AGENT_VAULT_PRIVATE_COLLECTIONS`, authenticated `POST /assets/upload`, and expiring HMAC-SHA256 `GET /assets/signed/{token}` URLs.
 - Health probe endpoint (`GET /healthz`), CLI operations (`serve`, `backup`, `verify`), `Dockerfile`, Kubernetes k3s deployment template (`deploy/k3s/deployment.yaml`), and core test suite (`tests/test_vault.py`).
 
-[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/Twinber/agent-vault-mcp/compare/v0.6.0...v0.6.1
-[0.6.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...v0.6.0
+[0.6.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Twinber/agent-vault-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Twinber/agent-vault-mcp/compare/de99f31...v0.3.0
 [0.2.0]: https://github.com/Twinber/agent-vault-mcp/compare/fd25078...de99f31

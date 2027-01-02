@@ -10,12 +10,12 @@ This document captures the agreed scope, data-model decisions, and phased releas
 ## Core Architectural Principles
 
 1. **Client-agnostic & open-source first:** Zero hardcoded agent names, personal personas, or host-specific paths anywhere in the server, CLI, or addons.
-2. **Unified `assets` model:** Images, video, audio, documents, source code, Markdown, JSON, archives, and agent packages all live in `assets`. No duplicate parallel attachment table.
-3. **Every asset has a reason to exist:** Assets remain a first-class entity (independently listable, searchable, and deliverable), linked N:M to episodic memories so every memory can expose N assets and every asset traces back to at least one `origin` memory.
-4. **No cross-entity `is_private` coupling:** Keep memory scopes and asset collections independent; operators decide how they classify their own data. Multi-tenant privacy belongs to real ownership & access control (`v0.6.0`), not implicit cross-table inheritance.
+2. **Unified `assets` model:** Images, video, audio, documents, source code, Markdown, JSON, archives, and agent packages all live in `assets`, classified by `kind`, shared per-user `tags`, and unified `visibility` (no legacy `collection`).
+3. **Explicit N:M memory-asset links:** Assets remain first-class entities (independently listable, searchable, and deliverable) linked explicitly to memories via `memory_asset` without creating synthetic `scope="asset"` origin memories.
+4. **Unified `visibility` privacy model:** Every memory and asset uses `visibility` (`private` | `shared` | `public`). Multi-tenant isolation relies on `owner_id` and UID-keyed `resource_grant` (`read` | `write`) sharing.
 5. **Dual-backend parity:** Features must work identically on **PostgreSQL + `pgvector`** and **SQLite WAL + FTS5 + `memory_vec`**.
 6. **Non-blocking & resilient:** Writes commit before embedding generation; search degrades gracefully to lexical mode if embeddings are unavailable.
-7. **Controlled taxonomy over free-form drift:** Keep `scope` as a small closed enum per instance and govern `tags` with a shared normalized vocabulary (`memory` and `assets`) plus hygiene tooling.
+7. **Per-user controlled taxonomy:** Each owner maintains strictly enforced `user_scope` and normalized kebab-case `user_tag` tables shared across `memory` and `assets`, with mandatory human confirmation before agent mutations.
 
 ---
 
@@ -245,11 +245,8 @@ This document captures the agreed scope, data-model decisions, and phased releas
 
 ---
 
-## Open Decisions to Revisit Before Starting Each Milestone
+## Open Decisions to Revisit Before Starting `v0.7.0+`
 
-- Exact default size limit for `asset_upload` (`content_base64` / `content_text`, proposed: `10 MiB`).
-- Exact default allowlist for `AGENT_VAULT_ALLOWED_SCOPES` and max tags per entry (proposed: `8`).
-- Whether `memory_update` should be a separate tool name or just documentation/alias pointing to `memory_supersede`.
-- Whether `backfill-asset-origins` should run only via explicit CLI command (safer, recommended) rather than automatically on server startup.
-- In `v0.6.0`, exact sharing model for teams (per-principal grants vs. workspace/group namespaces).
-- Preferred default `DEPLOY_TARGET` order (`k3s` / `compose` / `webhook`) and exact `DEPLOY_BACKUP_BEFORE_ROLLOUT` target path/retention policy.
+- Storage backend options for stateless deployments (S3/GCS adapter for `assets/`).
+- External/off-cluster backup destination and retention policy for Kubernetes deployments.
+- Scope and sequencing of `v0.7.0` structural refactoring (`_BaseAuthStore`, service layer, strict `protocols.py`).

@@ -1530,7 +1530,7 @@ class PostgresAssetStore:
     def health_ping(self) -> bool:
         """Lightweight PostgreSQL connectivity check suitable for /healthz."""
         try:
-            with self._connect(register_pgvector=False) as con:
+            with self._connect(register_pgvector=False, autocommit=True) as con:
                 row = con.execute("SELECT 1 AS ok").fetchone()
             return bool(row and row["ok"] == 1)
         except Exception as exc:
@@ -1540,7 +1540,7 @@ class PostgresAssetStore:
     def integrity_check(self) -> bool:
         """Verify PostgreSQL connectivity and pgvector extension presence."""
         try:
-            with self._connect(register_pgvector=False) as con:
+            with self._connect(register_pgvector=False, autocommit=True) as con:
                 row = con.execute("SELECT 1 AS ok").fetchone()
                 ext = con.execute(
                     "SELECT 1 AS ok FROM pg_extension WHERE extname = 'vector'"

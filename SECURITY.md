@@ -19,7 +19,7 @@ Instead, report vulnerabilities privately using **GitHub Security Advisories**:
 
 We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-## Hardened Security Model (v0.6.2)
+## Hardened Security Model (v0.6.5)
 
 - **Strict multi-tenant authorization & admin privilege boundary:**
   - Administrative access (`is_admin_context`) is fail-closed and requires **both** `role == "admin"` **and** the `"admin"` token scope.
@@ -30,9 +30,10 @@ We aim to acknowledge reports within 72 hours and coordinate a fix before public
   - Refresh-token rotation with reuse detection revokes the entire token family, including issued access tokens.
   - Google OIDC verifies `id_token` signatures against Google JWKS (`iss`, `aud`, `exp`, `nonce`), enforces the Workspace `hd` claim for allowed domains, refuses silent email takeover of accounts bound to another provider or local password, and reconciles admin demotions.
   - Public authentication endpoints enforce rate limiting, RFC 8628 `slow_down` polling backoff, and `scrypt` hashing for configured admin passwords.
-  - Web sessions support server-side revocation on `/logout`, CSRF protection, `HttpOnly`/`SameSite=Lax`/`Secure` cookies, and `TrustedHostMiddleware` host validation across all HTTP routes.
+  - Web sessions support server-side revocation on `/logout`, CSRF protection, `HttpOnly`/`SameSite=Lax`/`Secure` cookies, and `PathAwareTrustedHostMiddleware` host validation across all HTTP routes except `GET /healthz` (exempt for Kubernetes `kubelet` pod-IP probes).
+  - Non-upload auth and OAuth form/JSON endpoints enforce bounded request body reads (`parse_request_params`, HTTP `413`), and authenticated/session HTML routes are excluded from HTTP GZip compression (`SelectiveGZipMiddleware`) to mitigate BREACH side-channels.
 - **Asset isolation & safe signed delivery:**
-  - Uploads are physically isolated per tenant under `assets_root/<owner_id>/<collection>/`. `asset_register` verifies ownership/collection alignment and recomputes `sha256` and `size_bytes` from disk.
+  - Uploads are physically isolated per tenant under `assets_root/<owner_id>/` (legacy nested paths remain readable). `asset_register` verifies ownership and recomputes `sha256` and `size_bytes` from disk.
   - Signed download URLs (`GET /assets/signed/{token}`) enforce an upper TTL cap (`<= 3600s`), revalidate access on non-public assets, serve `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, and use a strict inline allowlist (forcing SVG, SVGZ, HTML, XML/MathML/XSL, PDF, JS, and all other non-allowlisted types to `Content-Disposition: attachment` + `application/octet-stream`).
   - Bounded streaming uploads return HTTP `413` for both `Content-Length` and chunked requests exceeding `AGENT_VAULT_MAX_UPLOAD_BYTES` (default `50 MiB`) or `AGENT_VAULT_MAX_MCP_UPLOAD_BYTES` (default `10 MiB`).
 - **Audit logging & observability:**

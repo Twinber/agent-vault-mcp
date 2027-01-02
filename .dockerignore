@@ -2,6 +2,8 @@
 .github/
 .env*
 data/
+pgdata/
+deploy/
 addons/
 plan/
 tests/

@@ -18,8 +18,8 @@ This document designs the **deployment architecture and comparison of targets** 
 | **PaaS / Serverless** (Coolify, Dokploy, Cloud Run) | Minimal ops / managed TLS via webhook | Low–Medium | Variable | Managed volume or Cloud SQL + object storage | Triggered cleanly via `DEPLOY_TARGET=webhook`. Note: Cloud Run requires external DB + object storage because local disk is ephemeral. |
 
 **Recommendation:**  
-- **Now (`v0.4.0`–`v0.5.0`):** Stay with **Kubernetes manifests (`deploy/k3s/`)** as the default automated target on a single VPS (`k3s`), and keep **Docker Compose** as the zero-friction alternative for forks/local servers.  
-- **Later (`v0.6.0+` / multi-tenant or org scale):** Add a **Kustomize overlay for GKE** (and, only if needed, an object-storage backend for `assets/` such as GCS/S3) once multiple users/agents justify the managed cloud cost and complexity.
+- **Default (`v0.6.5`):** Run **Kubernetes manifests (`deploy/k8s/`)** on a single VPS (`k3s`), and keep **Docker Compose** as the zero-friction alternative for forks/local servers.  
+- **Managed cloud / HA:** Use the **Kustomize overlay for GKE** (and, if running stateless pods, Cloud SQL + an object-storage adapter for `assets/`).
 
 ---
 
@@ -46,7 +46,7 @@ deploy/
    - Add retention pruning in the backup `CronJob` (e.g., keep last 7–14 daily snapshots) to avoid gradual disk exhaustion.
 4. **Probes & rollout strategy:**
    - Keep `strategy: Recreate` while using `ReadWriteOnce` PVCs (prevents Multi-Attach deadlocks on single-node `k3s`).
-   - Use `/healthz` for both `readinessProbe` and `livenessProbe`.
+   - Prefer `/livez` (process liveness) for `livenessProbe` and `/healthz` (DB connectivity) for `readinessProbe` / `startupProbe`.
 5. **TLS & exposure:**
    - Public HTTPS Ingress with `cert-manager` (`letsencrypt-prod`) for remote/mobile MCP clients, **or** private mesh exposure (Tailscale / WireGuard) when all clients are inside the same VPN.
 
@@ -68,7 +68,9 @@ All deployment details come from **GitHub Environment (`production`) Variables a
 ### Target-Specific Variables & Secrets
 
 - **`DEPLOY_TARGET=k3s` (default VPS Kubernetes):**
-  - `KUBECONFIG_DATA` *(Secret)* — base64-encoded kubeconfig scoped to the target namespace (least privilege).
+  - `K8S_TRANSPORT` *(Variable, optional)* — `ssh` (default for closed `:6443`) or `kubeconfig`.
+  - `DEPLOY_SSH_HOST`, `DEPLOY_SSH_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_SSH_PORT` (optional), `DEPLOY_SSH_KNOWN_HOSTS` *(Secret — mandatory pinned host key for SSH transport; no TOFU `ssh-keyscan`)*.
+  - `KUBECONFIG_DATA` *(Secret, required when `K8S_TRANSPORT=kubeconfig`)* — base64-encoded kubeconfig scoped to the target namespace (least privilege).
   - `K8S_NAMESPACE` *(Variable)* — target namespace (e.g. `agent-vault`).
   - `K8S_DEPLOYMENT` *(Variable)* — deployment name (e.g. `agent-vault-mcp`).
   - `K8S_CONTAINER` *(Variable)* — container name (e.g. `agent-vault-mcp`).
@@ -99,7 +101,7 @@ All deployment details come from **GitHub Environment (`production`) Variables a
 
 1. **Before deploying:** run CI locally/on GitHub (`pytest` on SQLite + PG, addon checks, secret scan, Docker build).
 2. **Gate:** GitHub Environment `production` requires explicit approval (*required reviewers*) before executing `deploy.yml`.
-3. **Backup first:** take a snapshot before any schema migration (`v0.4.0` adds memory lifecycle columns, `memory_asset`, `tag_vocab`, `memory_tag`).
+3. **Backup first:** take a snapshot before any schema migration (see [UPGRADING.md](../UPGRADING.md) for irreversible migrations such as `v0.6.5`'s `DROP COLUMN collection`).
 4. **Rollback:** revert image tag with `kubectl rollout undo deployment/<name> -n <ns>` (or re-run `deploy.yml` with the previous release tag) and restore DB snapshot only if a migration was destructive.
 
 ---

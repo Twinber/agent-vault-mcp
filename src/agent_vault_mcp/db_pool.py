@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,13 +17,20 @@ from psycopg_pool import ConnectionPool
 
 logger = logging.getLogger("agent_vault_mcp.db_pool")
 
+_VECTOR_REGISTERED_CONNS: weakref.WeakSet[Any] = weakref.WeakSet()
 
-def _try_register_vector(conn: psycopg.Connection[Any]) -> None:
-    """Register pgvector adapters on conn; tolerate a fresh DB before CREATE EXTENSION."""
+
+def _try_register_vector(conn: psycopg.Connection[Any]) -> bool:
+    """Register pgvector adapters on conn once; tolerate a fresh DB before CREATE EXTENSION."""
+    if conn in _VECTOR_REGISTERED_CONNS:
+        return True
     try:
         register_vector(conn)
+        _VECTOR_REGISTERED_CONNS.add(conn)
+        return True
     except psycopg.ProgrammingError as exc:
         logger.debug("pgvector type not yet available during connection setup: %s", exc)
+        return False
 
 
 @contextmanager
@@ -101,7 +109,7 @@ def pg_conn(
                 if prev_autocommit != autocommit:
                     con.autocommit = autocommit
                     changed_autocommit = True
-                if register_pgvector:
+                if register_pgvector and con not in _VECTOR_REGISTERED_CONNS:
                     _try_register_vector(con)
                 yield con
                 if not autocommit and con.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:

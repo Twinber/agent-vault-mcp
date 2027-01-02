@@ -1406,7 +1406,14 @@ def build_app(settings: Settings) -> Starlette:
         )
     routes.append(Mount("/", app=mcp_app))
 
-    app = Starlette(routes=routes, lifespan=lifespan)
+    async def _payload_too_large_handler(_request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"error": "payload_too_large", "detail": str(exc)}, status_code=413)
+
+    app = Starlette(
+        routes=routes,
+        lifespan=lifespan,
+        exception_handlers={PayloadTooLargeError: _payload_too_large_handler},
+    )
     app.state.memory_store = memory
     app.state.asset_store = assets
     app.state.auth_store = auth_store

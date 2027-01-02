@@ -58,8 +58,11 @@ For Kustomize-based Kubernetes deployments (`k3s` on VPS or future `GKE`), see `
 
 ```bash
 cp .env.example .env
-uv sync --extra dev
+uv sync --extra dev          # add --extra fastembed for FastEmbed support
 set -a; source .env; set +a
+
+# Configure at least one authentication mechanism before starting:
+export AGENT_VAULT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 
 # Example with Ollama + bge-m3 on SQLite:
 export AGENT_VAULT_EMBEDDING_PROVIDER=openai
@@ -112,7 +115,7 @@ uv run agent-vault serve
 | Tool / Endpoint | Mode | Description |
 |---|---|---|
 | `asset_list(tag=None, kind=None, limit=20, offset=0)` | Read | Paginated asset list (`limit<=100`) returning filtered `total`, `kinds`, `top_tags`, and entries. |
-| `asset_search(query, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search over assets with optional `kind` and `tag` filters. |
+| `asset_search(query, kind=None, tag=None, limit=10)` | Read | Hybrid FTS + vector RRF search on PostgreSQL, or FTS5 lexical search on SQLite, with optional `kind` and `tag` filters. |
 | `asset_get(uid)` | Read | Full entry metadata, `kind`, `tags`, `media_id` descriptors, and linked `memories`. |
 | `asset_signed_url(media_id, public_only=False, ttl_seconds=None)` | Read | Generate an expiring HMAC-SHA256 download URL (capped at `<= 3600s`; `public_only=True` requires `visibility == "public"`). |
 | `asset_register(title, media_items, description="", tags=None, ts=None, kind=None, memory_uid=None, visibility="private")` | Write | Register files inside the caller's `assets/<owner_id>/` directory (recomputing `sha256`/`size_bytes` from disk, validating strict per-user tags), with optional explicit `memory_uid` link. |
@@ -153,17 +156,24 @@ uv run agent-vault purge-asset-origins --dry-run
 uv run agent-vault principal create <slug> --display-name "Alice" --role agent
 uv run agent-vault principal list
 uv run agent-vault principal set-password <slug>
-uv run agent-vault token create <slug> --label laptop --scopes read,write
+uv run agent-vault token create --principal <slug> --label laptop --scopes read,write
 uv run agent-vault token list
 uv run agent-vault token revoke <token-id-or-prefix>
-uv run agent-vault token pair <slug> --label phone --scopes read,write
+uv run agent-vault token pair --principal <slug> --label phone --scopes read,write
 uv run agent-vault auth prune
 uv run agent-vault transfer-owner --to <principal-slug> --from default --dry-run
 uv run agent-vault migrate-sqlite-to-pg --sqlite-dir ./data/db
 uv run agent-vault backup --out ./backups --include-assets
-uv run agent-vault restore --from ./backups/<timestamp>
+uv run agent-vault restore --from ./backups/<timestamp> --restore-assets
 uv run agent-vault verify
 ```
+
+### Backup & Restore Notes
+
+- **Stop `agent-vault serve` before running `restore`.** On SQLite, `restore` validates the backup with `PRAGMA integrity_check` before removing `-wal`/`-shm` sidecars and atomically replacing the database file. On PostgreSQL, `pg_restore` runs with `--clean --if-exists`.
+- **Pass `--restore-assets`** whenever you want to restore `assets.tar.gz`; omitting it skips restoring asset binaries (`"assets_archive_skipped": true`).
+- **JSON fallback restores on PostgreSQL** omit vector embeddings (`embedding`, `embedding_model`) and insert with `ON CONFLICT DO NOTHING`. Run `uv run agent-vault reindex` afterward to rebuild vectors.
+- **Retention & isolation:** Avoid keeping long-term backups on the same small PVC as live assets; prefer external object storage or pruned off-cluster snapshots. See [UPGRADING.md](UPGRADING.md) before upgrading from `<= v0.6.3`.
 
 ### Environment Variables
 
@@ -180,10 +190,12 @@ See [`.env.example`](.env.example) for a ready-to-edit template. Key variables:
 
 ### Remote Client CLI (`agent-vault remote`)
 
+Optional environment variables: `AGENT_VAULT_URL` (default server URL) and `AGENT_VAULT_PROFILES_FILE` (override profiles path).
+
 ```bash
-uv run agent-vault remote profile set prod --url https://mcp.example.com
-uv run agent-vault remote login --profile prod          # RFC 8628 Device Flow
-uv run agent-vault remote pair --code XXXX-XXXX         # One-time pairing code
+uv run agent-vault remote profile set prod --url https://mcp.example.com --token <api-token>
+uv run agent-vault remote login --url https://mcp.example.com --profile prod   # RFC 8628 Device Flow
+uv run agent-vault remote pair --url https://mcp.example.com --code XXXX-XXXX --profile prod
 uv run agent-vault remote health
 uv run agent-vault remote scopes
 uv run agent-vault remote tags
@@ -204,7 +216,7 @@ uv run agent-vault remote asset upload ./diagram.png
 
 ```bash
 uv run pytest -v
-uv run ruff check src tests addons/antigravity/agent-vault/mcp_server
+uv run ruff check src tests addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
 uv run mypy src
 ```
 

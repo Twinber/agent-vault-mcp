@@ -9,6 +9,7 @@ import re
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from typing import Any
+from urllib.parse import parse_qsl
 
 import anyio
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -193,26 +194,15 @@ def verify_login_csrf(request: Request, form_csrf: str, signing_secret: str) -> 
     return bool(expected) and hmac.compare_digest(form_csrf, expected)
 
 
-async def parse_request_params(request: Request) -> dict[str, Any]:
-    """Parse JSON or form request parameters, logging malformed payloads instead of silencing."""
-    ctype = (request.headers.get("content-type") or "").lower()
-    if "application/json" in ctype:
+async def _read_bytes_bounded(request: Request, max_bytes: int) -> bytes:
+    """Read a request body while aborting immediately if bytes exceed max_bytes."""
+    raw_len = (request.headers.get("content-length") or "").strip()
+    if raw_len:
         try:
-            data = await request.json()
-            return data if isinstance(data, dict) else {}
-        except Exception as exc:
-            logger.debug("Failed to parse JSON body on %s: %s", request.url.path, exc)
-            return {}
-    try:
-        form = await request.form()
-        return {k: str(v) for k, v in form.items()}
-    except Exception as exc:
-        logger.debug("Failed to parse form body on %s: %s", request.url.path, exc)
-        return {}
-
-
-async def read_json_bounded(request: Request, max_bytes: int) -> Any:
-    """Read and parse a JSON body while aborting immediately if bytes exceed max_bytes."""
+            if int(raw_len) > max_bytes:
+                raise PayloadTooLargeError(f"Request body exceeds {max_bytes} bytes")
+        except ValueError:
+            pass
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
@@ -220,7 +210,36 @@ async def read_json_bounded(request: Request, max_bytes: int) -> Any:
         if total > max_bytes:
             raise PayloadTooLargeError(f"Request body exceeds {max_bytes} bytes")
         chunks.append(chunk)
-    raw = b"".join(chunks)
+    return b"".join(chunks)
+
+
+async def parse_request_params(request: Request, *, max_bytes: int = 32_768) -> dict[str, Any]:
+    """Parse bounded JSON or URL-encoded form parameters (rejects oversized bodies with 413)."""
+    ctype = (request.headers.get("content-type") or "").lower()
+    raw = await _read_bytes_bounded(request, max_bytes)
+    if not raw:
+        return {}
+    if "application/json" in ctype:
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logger.debug("Failed to parse JSON body on %s: %s", request.url.path, exc)
+            return {}
+    if "multipart/form-data" in ctype:
+        logger.debug("Rejected multipart body on non-upload route %s", request.url.path)
+        return {}
+    try:
+        pairs = parse_qsl(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+        return dict(pairs)
+    except Exception as exc:
+        logger.debug("Failed to parse form body on %s: %s", request.url.path, exc)
+        return {}
+
+
+async def read_json_bounded(request: Request, max_bytes: int) -> Any:
+    """Read and parse a JSON body while aborting immediately if bytes exceed max_bytes."""
+    raw = await _read_bytes_bounded(request, max_bytes)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -427,13 +446,17 @@ class PathAwareTrustedHostMiddleware:
         await self._trusted(scope, receive, send)
 
 
+_AUTH_NO_GZIP_PATHS: frozenset[str] = frozenset(
+    {"/login", "/logout", "/device", "/devices", "/devices/token", "/devices/revoke"}
+)
+_DEFAULT_EXCLUDED_CONTENT_TYPES: tuple[str, ...] = (*DEFAULT_EXCLUDED_CONTENT_TYPES, "text/html")
 _MCP_POST_EXCLUDED_CONTENT_TYPES: tuple[str, ...] = tuple(
     ct for ct in DEFAULT_EXCLUDED_CONTENT_TYPES if ct != "text/event-stream"
 )
 
 
 class SelectiveGZipMiddleware:
-    """GZip large HTTP responses while skipping signed downloads and open GET /mcp SSE streams.
+    """GZip large HTTP responses while skipping signed downloads, auth HTML (BREACH), and GET /mcp SSE.
 
     Compresses large ``POST /mcp`` responses (including ``text/event-stream`` tool replies such as
     ``memory_graph``) using Starlette's ``Z_SYNC_FLUSH`` streaming gzip responder.
@@ -451,6 +474,7 @@ class SelectiveGZipMiddleware:
             app,
             minimum_size=minimum_size,
             compresslevel=compresslevel,
+            exclude_content_types=_DEFAULT_EXCLUDED_CONTENT_TYPES,
         )
         self._mcp_gzip = GZipMiddleware(
             app,
@@ -466,7 +490,12 @@ class SelectiveGZipMiddleware:
         path = scope.get("path", "")
         method = str(scope.get("method", "")).upper()
         norm_path = path.rstrip("/") or "/"
-        if path.startswith("/assets/signed/") or (method == "GET" and norm_path == "/mcp"):
+        if (
+            path.startswith("/assets/signed/")
+            or (method == "GET" and norm_path == "/mcp")
+            or norm_path in _AUTH_NO_GZIP_PATHS
+            or norm_path.startswith("/oauth/")
+        ):
             await self.app(scope, receive, send)
             return
         if method == "POST" and norm_path == "/mcp":

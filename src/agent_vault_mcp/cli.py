@@ -304,8 +304,6 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 def _restore_sqlite_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    for sidecar in (dst.with_name(dst.name + "-wal"), dst.with_name(dst.name + "-shm")):
-        sidecar.unlink(missing_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".restore-", suffix=".db")
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -315,6 +313,8 @@ def _restore_sqlite_file(src: Path, dst: Path) -> None:
             row = con.execute("PRAGMA integrity_check").fetchone()
             if not row or row[0] != "ok":
                 raise RuntimeError(f"Backup SQLite file failed integrity_check: {src}")
+        for sidecar in (dst.with_name(dst.name + "-wal"), dst.with_name(dst.name + "-shm")):
+            sidecar.unlink(missing_ok=True)
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

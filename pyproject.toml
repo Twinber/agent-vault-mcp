@@ -3,7 +3,8 @@ name = "agent-vault-mcp"
 version = "0.6.5"
 description = "Self-hosted Streamable HTTP MCP server providing hybrid episodic memory (PostgreSQL pgvector or SQLite FTS5) and a multimedia asset vault for AI agents."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "Twinber" },

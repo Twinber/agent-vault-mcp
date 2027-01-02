@@ -1947,8 +1947,13 @@ class PostgresAuthStore:
         self._init_schema()
 
     @contextmanager
-    def _connect(self) -> Iterator[psycopg.Connection[dict[str, Any]]]:
-        with pg_conn(self.database_url, pool=self._pool, register_pgvector=False) as con:
+    def _connect(self, *, autocommit: bool = False) -> Iterator[psycopg.Connection[dict[str, Any]]]:
+        with pg_conn(
+            self.database_url,
+            pool=self._pool,
+            register_pgvector=False,
+            autocommit=autocommit,
+        ) as con:
             yield con
 
     def _init_schema(self) -> None:
@@ -1958,7 +1963,7 @@ class PostgresAuthStore:
 
     def health_ping(self) -> bool:
         try:
-            with self._connect() as con:
+            with self._connect(autocommit=True) as con:
                 row = con.execute("SELECT 1 AS ok").fetchone()
                 return bool(row and row["ok"] == 1)
         except psycopg.Error as exc:
@@ -1967,7 +1972,7 @@ class PostgresAuthStore:
 
     def integrity_check(self) -> bool:
         try:
-            with self._connect() as con:
+            with self._connect(autocommit=True) as con:
                 row = con.execute("SELECT 1 AS ok").fetchone()
                 ok = bool(row and row["ok"] == 1)
                 if not ok:

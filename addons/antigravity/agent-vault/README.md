@@ -28,7 +28,7 @@ It bundles everything in a single installable unit:
   - **Strict inline MIME allowlist** on `LocalMediaServer` (raster images verified by magic bytes, audio, video, and plain text); `.svg`, `.svgz`, `.pdf`, HTML, XML, XSL, JS, and unknown types are forced to `Content-Disposition: attachment` + `application/octet-stream`.
   - `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, **no** `Access-Control-Allow-Origin: *`, and **no** `Cross-Origin-Resource-Policy: cross-origin`.
   - Strict hex sanitization + `is_relative_to()` containment before touching `MEDIA_CACHE_DIR` (`0o700` dirs, `0o600` files).
-  - `VaultMCPClient.download_signed()` enforces `http`/`https` scheme, exact same-origin check against `AGENT_VAULT_URL`, blocks cross-origin redirects, uses atomic `NamedTemporaryFile` + per-`media_id` lock, reuses persistent keep-alive HTTP connections, and sends `DELETE /mcp` cleanly on shutdown.
+  - `VaultMCPClient.download_signed()` enforces `http`/`https` scheme, exact same-origin check against the connected profile's base URL, blocks cross-origin redirects, uses atomic `NamedTemporaryFile` + per-`media_id` lock, reuses persistent keep-alive HTTP connections, and sends `DELETE /mcp` cleanly on shutdown.
   - Bounded LRU+TTL in-memory caches, disk quota LRU eviction, and bounded JS `BoundedMap` caches (all cleared on Refresh).
 - **Backward compatible** — works seamlessly with `agent-vault-mcp` `v0.6.x` (including single-query `memory_graph`, OAuth 2.1 / device tokens, and static Bearer tokens) and degrades gracefully on `v0.3.0+` servers.
 - **Zero local DB coupling** — talks exclusively to your Agent Vault MCP server over Streamable HTTP using Python 3 stdlib only.
@@ -47,7 +47,7 @@ It bundles everything in a single installable unit:
 
 No `AGENT_VAULT_URL` or `AGENT_VAULT_TOKEN` plugin variables are required. Open **Agent Vault** inside Antigravity and click **Connect a Vault** (or use the profile dropdown in the top bar) to add any number of servers or accounts via:
 - **Browser Sign-In (OAuth 2.1 Device Flow)** — works with Google OIDC or local scrypt passwords (`agent-vault-mcp >= v0.5.0`).
-- **One-time pairing code** (`agent-vault token pair <principal>`).
+- **One-time pairing code** (`agent-vault token pair --principal <slug> --label <label>`).
 - **Bearer API token** (`agent-vault token create` or static server token).
 
 ---
