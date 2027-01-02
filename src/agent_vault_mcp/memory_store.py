@@ -24,10 +24,23 @@ from .embeddings import (
     pack_vector,
 )
 from .hybrid import fuse_rrf
+from .memory_helpers import (
+    DUPLICATE_POLICIES,
+    SEARCH_MODES,
+    build_unknown_scope_error,
+    check_memory_read_access,
+    check_memory_write_access,
+    embedding_text,
+    escape_like,
+    merge_tag_list_counts,
+    safe_embed_one,
+    shape_digest_payload,
+    shape_graph_edges,
+    snippet,
+    validate_tags_against_allowed,
+)
 from .multiuser import (
     DEFAULT_OWNER_ID,
-    can_read,
-    can_write,
     normalize_permission,
     normalize_resource_type,
     normalize_visibility,
@@ -39,13 +52,13 @@ from .taxonomy import (
     normalize_tag,
     normalize_tags,
     normalize_ts_utc,
-    suggest_similar_tags,
 )
 
 logger = logging.getLogger(__name__)
 
-SEARCH_MODES = ("relevant", "recent", "lexical", "semantic", "hybrid")
-DUPLICATE_POLICIES = ("warn", "skip", "allow")
+_escape_like = escape_like
+_snippet = snippet
+_embedding_text = embedding_text
 
 MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory (
@@ -163,11 +176,6 @@ CREATE INDEX IF NOT EXISTS idx_resource_grant_resource ON resource_grant(resourc
 """
 
 
-def _escape_like(value: str) -> str:
-    """Escape SQL LIKE wildcards (%, _, \\) using backslash as the ESCAPE character."""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _sanitize_fts_query(raw: str) -> str:
     """Convert user search text into a safe FTS5 match expression."""
     tokens = re.findall(r"[^\W_]+", raw, flags=re.UNICODE)
@@ -182,17 +190,6 @@ def _sanitize_fts_query(raw: str) -> str:
     if parts and parts[-1] == "OR":
         parts.pop()
     return " ".join(parts)
-
-
-def _snippet(text: str, max_words: int = 28) -> str:
-    words = text.split()
-    if len(words) <= max_words:
-        return " ".join(words)
-    return " ".join(words[:max_words]) + "..."
-
-
-def _embedding_text(title: str, body: str) -> str:
-    return f"{title}\n\n{body}"
 
 
 class MemoryStore:
@@ -481,14 +478,7 @@ class MemoryStore:
         if is_admin or not principal_id:
             return
         grants = self._grants_for_resource(con, "memory", str(row["uid"]))
-        if not can_read(
-            str(row["owner_id"]),
-            str(row["visibility"]),
-            principal_id,
-            grants,
-            is_admin=is_admin,
-        ):
-            raise PermissionError("Access denied to memory")
+        check_memory_read_access(row, principal_id, grants, is_admin=is_admin)
 
     def _ensure_write_access(
         self,
@@ -500,14 +490,7 @@ class MemoryStore:
         if is_admin or not principal_id:
             return
         grants = self._grants_for_resource(con, "memory", str(row["uid"]))
-        if not can_write(
-            str(row["owner_id"]),
-            str(row["visibility"]),
-            principal_id,
-            grants,
-            is_admin=is_admin,
-        ):
-            raise PermissionError("Write access denied to memory")
+        check_memory_write_access(row, principal_id, grants, is_admin=is_admin)
 
     def _fetch_tags_map(self, con: sqlite3.Connection, uids: list[str]) -> dict[str, list[str]]:
         if not uids:
@@ -570,14 +553,7 @@ class MemoryStore:
             "SELECT name, description FROM user_scope WHERE owner_id = ? ORDER BY name ASC",
             (clean_owner,),
         ).fetchall()
-        allowed_desc = "; ".join(
-            f"{r['name']} ({r['description']})" if r["description"] else str(r["name"])
-            for r in rows
-        )
-        raise ValueError(
-            f"Unknown scope '{clean_scope}'. Allowed scopes for this account: {allowed_desc}. "
-            "Ask the user for confirmation before creating a new scope."
-        )
+        raise build_unknown_scope_error(clean_scope, rows)
 
     def _validate_tags_in_con(
         self,
@@ -593,23 +569,7 @@ class MemoryStore:
             "SELECT tag FROM user_tag WHERE owner_id = ? ORDER BY tag ASC",
             (clean_owner,),
         ).fetchall()
-        allowed_list = [str(r["tag"]) for r in rows]
-        allowed_set = set(allowed_list)
-        missing = [t for t in normalized if t not in allowed_set]
-        if missing:
-            details: list[str] = []
-            for t in missing:
-                sugg = suggest_similar_tags(t, allowed_list, limit=3)
-                if sugg:
-                    details.append(f"'{t}' (did you mean: {', '.join(sugg)}?)")
-                else:
-                    details.append(f"'{t}'")
-            sample = ", ".join(allowed_list[:20]) if allowed_list else "(none yet)"
-            raise ValueError(
-                f"Unknown tag(s): {'; '.join(details)}. "
-                f"Allowed tags for this account: {sample}. "
-                "Ask the user for confirmation before creating a new tag."
-            )
+        validate_tags_against_allowed(normalized, [str(r["tag"]) for r in rows])
         return normalized, truncated
 
     def validate_tags(
@@ -818,14 +778,7 @@ class MemoryStore:
         return row
 
     def _safe_embed_one(self, text: str) -> list[float] | None:
-        if self.embedder is None:
-            return None
-        try:
-            raw = self.embedder.embed_documents([text])[0]
-            return normalize_vector(raw)
-        except Exception as exc:
-            logger.warning("Embedding unavailable during memory write: %s", exc)
-            return None
+        return safe_embed_one(self.embedder, text, logger, "memory write")
 
     def _semantic_candidates_for_vec(
         self,
@@ -2177,42 +2130,12 @@ class MemoryStore:
                 ).fetchall()
 
         mem_counts = {str(r["tag"]): int(r["cnt"]) for r in mem_rows}
-        asset_counts: dict[str, int] = {}
-        for raw_t, cnt in (extra_tag_counts or {}).items():
-            nt = normalize_tag(raw_t)
-            if nt:
-                asset_counts[nt] = asset_counts.get(nt, 0) + int(cnt)
-
-        by_tag: dict[str, dict[str, Any]] = {}
-        for r in tag_rows:
-            t = str(r["tag"])
-            mc = mem_counts.get(t, 0)
-            ac = asset_counts.get(t, 0)
-            by_tag[t] = {
-                "tag": t,
-                "description": str(r["description"]),
-                "memory_count": mc,
-                "asset_count": ac,
-                "total_count": mc + ac,
-                "created_at": str(r["created_at"]),
-            }
-        for t in set(mem_counts.keys()) | set(asset_counts.keys()):
-            if t not in by_tag:
-                mc = mem_counts.get(t, 0)
-                ac = asset_counts.get(t, 0)
-                by_tag[t] = {
-                    "tag": t,
-                    "description": "",
-                    "memory_count": mc,
-                    "asset_count": ac,
-                    "total_count": mc + ac,
-                    "created_at": "",
-                }
-
-        items = list(by_tag.values())
-        items.sort(key=lambda item: (-int(item["total_count"]), str(item["tag"])))
-        items = items[:clamped_limit]
-        return {"count": len(items), "tags": items}
+        return merge_tag_list_counts(
+            tag_rows=tag_rows,
+            mem_counts=mem_counts,
+            extra_tag_counts=extra_tag_counts,
+            limit=clamped_limit,
+        )
 
     def create_tag(
         self,
@@ -2601,7 +2524,6 @@ class MemoryStore:
     ) -> dict[str, Any]:
         """Return 1 random older active memory (serendipity) + up to 3 recent active memories within budget."""
         clamped_budget = max(100, min(int(budget), 1500))
-        char_limit = clamped_budget * 4
 
         with self._connect() as con:
             vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="")
@@ -2629,34 +2551,12 @@ class MemoryStore:
                 tag_uids.append(str(serendipity["uid"]))
             tags_map = self._fetch_tags_map(con, tag_uids)
 
-        items: list[dict[str, Any]] = []
-        used_chars = 0
-
-        def _append_item(row: sqlite3.Row, role: str) -> None:
-            nonlocal used_chars
-            text = _snippet(row["body"], max_words=35)
-            entry = {
-                "role": role,
-                "uid": row["uid"],
-                "ts": row["ts"],
-                "scope": row["scope"],
-                "owner_id": row["owner_id"],
-                "visibility": row["visibility"],
-                "title": row["title"],
-                "snippet": text,
-                "tags": tags_map.get(str(row["uid"]), []),
-            }
-            cost = len(row["title"]) + len(text) + 32
-            if not items or used_chars + cost <= char_limit:
-                items.append(entry)
-                used_chars += cost
-
-        if serendipity is not None:
-            _append_item(serendipity, "serendipity")
-        for row in recent_rows:
-            _append_item(row, "recent")
-
-        return {"budget": clamped_budget, "count": len(items), "digest": items}
+        return shape_digest_payload(
+            recent_rows=recent_rows,
+            serendipity_row=serendipity,
+            tags_map=tags_map,
+            clamped_budget=clamped_budget,
+        )
 
     def graph(
         self,
@@ -2728,29 +2628,7 @@ class MemoryStore:
                     """,
                     [thresh, *ids, *ids],
                 ).fetchall()
-                per_src_count: dict[int, int] = {}
-                edge_map: dict[tuple[str, str], float] = {}
-                for lr in link_rows:
-                    src_id = int(lr["src_id"])
-                    dst_id = int(lr["dst_id"])
-                    if src_id == dst_id:
-                        continue
-                    cnt = per_src_count.get(src_id, 0)
-                    if cnt >= clamped_per_node:
-                        continue
-                    per_src_count[src_id] = cnt + 1
-                    u = uid_by_id.get(src_id)
-                    v = uid_by_id.get(dst_id)
-                    if not u or not v:
-                        continue
-                    pair = (u, v) if u < v else (v, u)
-                    sim = round(float(lr["similarity"] or 0.0), 4)
-                    if sim > edge_map.get(pair, 0.0):
-                        edge_map[pair] = sim
-                edges = [
-                    {"source": a, "target": b, "similarity": sim}
-                    for (a, b), sim in sorted(edge_map.items(), key=lambda kv: -kv[1])
-                ]
+                edges = shape_graph_edges(link_rows, uid_by_id, clamped_per_node)
 
         return {
             "nodes": nodes,

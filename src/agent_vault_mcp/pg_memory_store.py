@@ -17,11 +17,23 @@ from psycopg_pool import ConnectionPool
 from .db_pool import pg_conn, pg_repeatable_read_conn
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
-from .memory_store import DUPLICATE_POLICIES, SEARCH_MODES, _escape_like, _snippet
+from .memory_helpers import (
+    DUPLICATE_POLICIES,
+    SEARCH_MODES,
+    build_unknown_scope_error,
+    check_memory_read_access,
+    check_memory_write_access,
+    embedding_text,
+    merge_tag_list_counts,
+    safe_embed_one,
+    shape_digest_payload,
+    shape_graph_edges,
+    validate_tags_against_allowed,
+)
+from .memory_helpers import escape_like as _escape_like
+from .memory_helpers import snippet as _snippet
 from .multiuser import (
     DEFAULT_OWNER_ID,
-    can_read,
-    can_write,
     normalize_permission,
     normalize_resource_type,
     normalize_visibility,
@@ -33,7 +45,6 @@ from .taxonomy import (
     normalize_tag,
     normalize_tags,
     normalize_ts_utc,
-    suggest_similar_tags,
 )
 
 logger = logging.getLogger(__name__)
@@ -385,14 +396,7 @@ class PostgresMemoryStore:
         if is_admin or not principal_id:
             return
         grants = self._grants_for_resource(con, "memory", str(row["uid"]))
-        if not can_read(
-            str(row["owner_id"]),
-            str(row["visibility"]),
-            principal_id,
-            grants,
-            is_admin=is_admin,
-        ):
-            raise PermissionError("Access denied to memory")
+        check_memory_read_access(row, principal_id, grants, is_admin=is_admin)
 
     def _ensure_write_access(
         self,
@@ -404,14 +408,7 @@ class PostgresMemoryStore:
         if is_admin or not principal_id:
             return
         grants = self._grants_for_resource(con, "memory", str(row["uid"]))
-        if not can_write(
-            str(row["owner_id"]),
-            str(row["visibility"]),
-            principal_id,
-            grants,
-            is_admin=is_admin,
-        ):
-            raise PermissionError("Write access denied to memory")
+        check_memory_write_access(row, principal_id, grants, is_admin=is_admin)
 
     def _result_item(self, row: dict[str, Any], tags: list[str] | None = None) -> dict[str, Any]:
         return {
@@ -505,14 +502,7 @@ class PostgresMemoryStore:
             "SELECT name, description FROM user_scope WHERE owner_id = %s ORDER BY name ASC",
             (clean_owner,),
         ).fetchall()
-        allowed_desc = "; ".join(
-            f"{r['name']} ({r['description']})" if r["description"] else str(r["name"])
-            for r in rows
-        )
-        raise ValueError(
-            f"Unknown scope '{clean_scope}'. Allowed scopes for this account: {allowed_desc}. "
-            "Ask the user for confirmation before creating a new scope."
-        )
+        raise build_unknown_scope_error(clean_scope, rows)
 
     def _validate_tags_in_con(
         self,
@@ -528,23 +518,7 @@ class PostgresMemoryStore:
             "SELECT tag FROM user_tag WHERE owner_id = %s ORDER BY tag ASC",
             (clean_owner,),
         ).fetchall()
-        allowed_list = [str(r["tag"]) for r in rows]
-        allowed_set = set(allowed_list)
-        missing = [t for t in normalized if t not in allowed_set]
-        if missing:
-            details: list[str] = []
-            for t in missing:
-                sugg = suggest_similar_tags(t, allowed_list, limit=3)
-                if sugg:
-                    details.append(f"'{t}' (did you mean: {', '.join(sugg)}?)")
-                else:
-                    details.append(f"'{t}'")
-            sample = ", ".join(allowed_list[:20]) if allowed_list else "(none yet)"
-            raise ValueError(
-                f"Unknown tag(s): {'; '.join(details)}. "
-                f"Allowed tags for this account: {sample}. "
-                "Ask the user for confirmation before creating a new tag."
-            )
+        validate_tags_against_allowed(normalized, [str(r["tag"]) for r in rows])
         return normalized, truncated
 
     def validate_tags(
@@ -706,14 +680,7 @@ class PostgresMemoryStore:
         return {"deleted": True, "name": clean_name}
 
     def _safe_embed_one(self, title: str, body: str) -> list[float] | None:
-        if self.embedder is None:
-            return None
-        try:
-            raw = self.embedder.embed_documents([f"{title}\n\n{body}"])[0]
-            return normalize_vector(raw)
-        except Exception as exc:
-            logger.warning("Embedding unavailable during PostgreSQL write: %s", exc)
-            return None
+        return safe_embed_one(self.embedder, embedding_text(title, body), logger, "PostgreSQL write")
 
     def _resolve_uid_row(
         self,
@@ -1587,7 +1554,6 @@ class PostgresMemoryStore:
     ) -> dict[str, Any]:
         """Return 1 random older active memory (serendipity) + up to 3 recent active memories within char budget."""
         clamped_budget = max(100, min(int(budget), 1500))
-        char_limit = clamped_budget * 4
 
         vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="memory")
         with self._connect() as con:
@@ -1631,34 +1597,12 @@ class PostgresMemoryStore:
                 uids.append(serendipity["uid"])
             tag_map = self._tags_for_uids(con, uids)
 
-        items: list[dict[str, Any]] = []
-        used_chars = 0
-
-        def _append_item(row: dict[str, Any], role: str) -> None:
-            nonlocal used_chars
-            text = _snippet(row["body"], max_words=35)
-            entry = {
-                "role": role,
-                "uid": row["uid"],
-                "ts": row["ts"],
-                "scope": row["scope"],
-                "owner_id": row["owner_id"],
-                "visibility": row["visibility"],
-                "title": row["title"],
-                "snippet": text,
-                "tags": tag_map.get(row["uid"], []),
-            }
-            cost = len(row["title"]) + len(text) + 32
-            if not items or used_chars + cost <= char_limit:
-                items.append(entry)
-                used_chars += cost
-
-        if serendipity is not None:
-            _append_item(serendipity, "serendipity")
-        for row in recent_rows:
-            _append_item(row, "recent")
-
-        return {"budget": clamped_budget, "count": len(items), "digest": items}
+        return shape_digest_payload(
+            recent_rows=recent_rows,
+            serendipity_row=serendipity,
+            tags_map=tag_map,
+            clamped_budget=clamped_budget,
+        )
 
     def link_asset(
         self,
@@ -1927,42 +1871,12 @@ class PostgresMemoryStore:
                 ).fetchall()
 
         mem_counts = {str(r["tag"]): int(r["cnt"]) for r in mem_rows}
-        asset_counts: dict[str, int] = {}
-        for raw_t, cnt in (extra_tag_counts or {}).items():
-            nt = normalize_tag(raw_t)
-            if nt:
-                asset_counts[nt] = asset_counts.get(nt, 0) + int(cnt)
-
-        merged: dict[str, dict[str, Any]] = {}
-        for r in tag_rows:
-            t = str(r["tag"])
-            mc = mem_counts.get(t, 0)
-            ac = asset_counts.get(t, 0)
-            merged[t] = {
-                "tag": t,
-                "description": str(r["description"]),
-                "memory_count": mc,
-                "asset_count": ac,
-                "total_count": mc + ac,
-                "created_at": str(r["created_at"]),
-            }
-        for t in set(mem_counts.keys()) | set(asset_counts.keys()):
-            if t not in merged:
-                mc = mem_counts.get(t, 0)
-                ac = asset_counts.get(t, 0)
-                merged[t] = {
-                    "tag": t,
-                    "description": "",
-                    "memory_count": mc,
-                    "asset_count": ac,
-                    "total_count": mc + ac,
-                    "created_at": "",
-                }
-
-        items = list(merged.values())
-        items.sort(key=lambda item: (-int(item["total_count"]), str(item["tag"])))
-        items = items[:clamped_limit]
-        return {"count": len(items), "tags": items}
+        return merge_tag_list_counts(
+            tag_rows=tag_rows,
+            mem_counts=mem_counts,
+            extra_tag_counts=extra_tag_counts,
+            limit=clamped_limit,
+        )
 
     def create_tag(
         self,
@@ -2788,29 +2702,7 @@ class PostgresMemoryStore:
                     """,
                     (thresh, ids, ids),
                 ).fetchall()
-                per_src_count: dict[int, int] = {}
-                edge_map: dict[tuple[str, str], float] = {}
-                for lr in link_rows:
-                    src_id = int(lr["src_id"])
-                    dst_id = int(lr["dst_id"])
-                    if src_id == dst_id:
-                        continue
-                    cnt = per_src_count.get(src_id, 0)
-                    if cnt >= clamped_per_node:
-                        continue
-                    per_src_count[src_id] = cnt + 1
-                    u = uid_by_id.get(src_id)
-                    v = uid_by_id.get(dst_id)
-                    if not u or not v:
-                        continue
-                    pair = (u, v) if u < v else (v, u)
-                    sim = round(float(lr["similarity"] or 0.0), 4)
-                    if sim > edge_map.get(pair, 0.0):
-                        edge_map[pair] = sim
-                edges = [
-                    {"source": a, "target": b, "similarity": sim}
-                    for (a, b), sim in sorted(edge_map.items(), key=lambda kv: -kv[1])
-                ]
+                edges = shape_graph_edges(link_rows, uid_by_id, clamped_per_node)
 
         return {
             "nodes": nodes,
