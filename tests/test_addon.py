@@ -210,10 +210,7 @@ def test_local_media_server_hmac_per_file_and_headers(tmp_path: Path) -> None:
         assert "content-disposition" not in hdrs
 
         # Swapping `path` to another file with the same signature -> 403
-        tampered = pq.replace(
-            urllib.parse.quote(str(img), safe=""),
-            urllib.parse.quote(str(other), safe=""),
-        )
+        tampered = pq.replace("pic.png", "other.png")
         assert tampered != pq
         st, _, _ = _http_req(srv.origin, tampered)
         assert st == 403
@@ -939,7 +936,7 @@ def test_device_flow_pair_and_auto_refresh_on_401(
                     {
                         "device_code": "dev-123",
                         "user_code": "ABCD-EFGH",
-                        "verification_uri": "http://127.0.0.1/device",
+                        "verification_uri": f"http://{self.headers.get('Host', '127.0.0.1')}/device",
                         "interval": 1,
                         "expires_in": 600,
                     },

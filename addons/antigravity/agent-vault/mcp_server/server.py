@@ -26,7 +26,9 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -132,9 +134,10 @@ PROFILE_STORE = ProfileStore(DATA_DIR)
 
 _VAULT_TLS = threading.local()
 _VAULT_CLIENTS_LOCK = threading.Lock()
-_VAULT_CLIENTS: list[VaultMCPClient] = []
 _REFRESH_LOCK = threading.Lock()
 _ACTIVE_PROFILE_GEN = 0
+_PROFILE_GENS: dict[str, int] = {}
+_MEDIA_SERVER_REF: LocalMediaServer | None = None
 
 _VAULT_ENTRY_CACHE: LRUTTLCache[dict[str, Any]] = LRUTTLCache(max_size=256, ttl_seconds=300.0)
 _VAULT_THUMB_URI_CACHE: LRUTTLCache[str] = LRUTTLCache(max_size=256, ttl_seconds=600.0)
@@ -155,18 +158,26 @@ def clear_all_caches() -> None:
         _VAULT_GRAPH_CACHE["data"] = None
 
 
+def _invalidate_profile(profile_id: str | None) -> None:
+    """Bump generation for one profile without closing sockets held by other threads."""
+    with _VAULT_CLIENTS_LOCK:
+        if profile_id:
+            _PROFILE_GENS[profile_id] = _PROFILE_GENS.get(profile_id, 0) + 1
+
+
 def _reset_active_profile_state() -> None:
-    """Bump profile generation, close remote MCP clients, and clear all in-memory caches."""
+    """Bump profile generation, rotate media URL secret, and clear all in-memory caches.
+
+    Avoids closing thread-local HTTPConnection sockets owned by other worker threads; each
+    worker lazily closes and recreates its stale client on next checkout.
+    """
     global _ACTIVE_PROFILE_GEN
     with _VAULT_CLIENTS_LOCK:
         _ACTIVE_PROFILE_GEN += 1
-        clients = list(_VAULT_CLIENTS)
-        _VAULT_CLIENTS.clear()
-    for cli in clients:
-        try:
-            cli.close()
-        except Exception as exc:
-            logger.debug("Error closing vault client on profile switch: %s", exc)
+        _PROFILE_GENS.clear()
+    ms = _MEDIA_SERVER_REF
+    if ms is not None:
+        ms.rotate_secret()
     clear_all_caches()
 
 
@@ -214,22 +225,24 @@ def _get_vault_client(profile: str | None = None) -> VaultMCPClient | None:
     token = str(target["token"])
     with _VAULT_CLIENTS_LOCK:
         gen = _ACTIVE_PROFILE_GEN
-    clients: dict[str, VaultMCPClient] | None = getattr(_VAULT_TLS, "clients", None)
+        p_gen = _PROFILE_GENS.get(profile_id, 0)
+    clients: dict[str, tuple[VaultMCPClient, int]] | None = getattr(_VAULT_TLS, "clients", None)
     cli_gen = getattr(_VAULT_TLS, "gen", -1)
     if clients is None or cli_gen != gen:
         if clients:
-            for old in list(clients.values()):
+            for old_cli, _old_pg in list(clients.values()):
                 try:
-                    old.close()
+                    old_cli.close()
                 except Exception as exc:
                     logger.debug("Error closing stale thread-local vault client: %s", exc)
         clients = {}
         _VAULT_TLS.clients = clients
         _VAULT_TLS.gen = gen
-    cli = clients.get(profile_id)
-    if cli is not None and cli.token == token and cli.base_url == base_url:
-        return cli
-    if cli is not None:
+    existing = clients.get(profile_id)
+    if existing is not None:
+        cli, saved_pg = existing
+        if saved_pg == p_gen and cli.token == token and cli.base_url == base_url:
+            return cli
         try:
             cli.close()
         except Exception as exc:
@@ -237,22 +250,19 @@ def _get_vault_client(profile: str | None = None) -> VaultMCPClient | None:
         clients.pop(profile_id, None)
     cli = VaultMCPClient(base_url, token)
     cli._profile_id = profile_id  # type: ignore[attr-defined]
-    clients[profile_id] = cli
-    with _VAULT_CLIENTS_LOCK:
-        if gen == _ACTIVE_PROFILE_GEN:
-            _VAULT_CLIENTS.append(cli)
+    clients[profile_id] = (cli, p_gen)
     return cli
 
 
 def _close_all_vault_clients() -> None:
-    with _VAULT_CLIENTS_LOCK:
-        clients = list(_VAULT_CLIENTS)
-        _VAULT_CLIENTS.clear()
-    for cli in clients:
-        try:
-            cli.close()
-        except Exception as exc:
-            logger.debug("Error closing vault client: %s", exc)
+    clients: dict[str, tuple[VaultMCPClient, int]] | None = getattr(_VAULT_TLS, "clients", None)
+    if clients:
+        for cli, _pg in list(clients.values()):
+            try:
+                cli.close()
+            except Exception as exc:
+                logger.debug("Error closing vault client: %s", exc)
+        clients.clear()
 
 
 def _try_refresh_token(profile_id: str | None, failed_token: str) -> bool:
@@ -284,7 +294,11 @@ def _try_refresh_token(profile_id: str | None, failed_token: str) -> bool:
             str(refreshed["access_token"]),
             refresh_token=str(refreshed.get("refresh_token") or rt),
         )
-        _reset_active_profile_state()
+        active = PROFILE_STORE.get_active()
+        if active and str(active.get("id")) == pid:
+            _reset_active_profile_state()
+        else:
+            _invalidate_profile(pid)
         return True
 
 
@@ -1228,16 +1242,17 @@ def asset_media_data(
         return {"kind": "video", "url": stream_url, "poster": poster, "size_bytes": size, "mime_type": mime}
 
     if role == "audio" or is_audio_ext(resolved.name):
+        audio_mime = "audio/wav" if mime == "audio/x-wav" else mime
         if size <= 680 * 1024:
             b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
-            return {"kind": "audio", "data_uri": f"data:{mime};base64,{b64}", "size_bytes": size, "mime_type": mime}
+            return {"kind": "audio", "data_uri": f"data:{audio_mime};base64,{b64}", "size_bytes": size, "mime_type": audio_mime}
         preview_uri = transcode_audio_preview(resolved, _active_thumb_cache_dir(), THUMB_CACHE_MAX_BYTES)
         if preview_uri:
             return {"kind": "audio", "data_uri": preview_uri, "size_bytes": size, "mime_type": "audio/mpeg"}
         if media_server is None:
             raise RuntimeError("Local media server unavailable")
         stream_url = media_server.sign_url(resolved, download=False, ttl_seconds=600)
-        return {"kind": "audio", "url": stream_url, "size_bytes": size, "mime_type": mime}
+        return {"kind": "audio", "url": stream_url, "size_bytes": size, "mime_type": audio_mime}
 
     if not is_active and is_raster_image_ext(resolved.name):
         uri = _make_thumb_data_uri(str(resolved), max_w=1600, max_h=1200, quality=86)
@@ -1382,28 +1397,33 @@ def asset_download_local(
         ensure_private_dir(dl_dir)
         dest = (dl_dir / rel_name).resolve()
 
-    cli.download_signed(signed["url"], dest)
-
-    digest = hashlib.sha256()
-    with open(dest, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    actual_sha = digest.hexdigest().lower()
-    if expected_sha and actual_sha != expected_sha:
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise RuntimeError(
-            f"SHA-256 verification failed for '{clean_uid}': expected {expected_sha}, got {actual_sha}"
-        )
+    # Download to a temp file beside dest and verify SHA-256 before replacing any existing file.
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".avm-dl-", suffix=".part")
+    os.close(fd)
+    tmp_dest = Path(tmp_name)
+    try:
+        cli.download_signed(signed["url"], tmp_dest)
+        digest = hashlib.sha256()
+        with open(tmp_dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        actual_sha = digest.hexdigest().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise RuntimeError(
+                f"SHA-256 verification failed for '{clean_uid}': expected {expected_sha}, got {actual_sha}"
+            )
+        actual_size = tmp_dest.stat().st_size
+        os.replace(tmp_dest, dest)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
 
     return {
         "uid": str(entry.get("uid") or clean_uid),
         "visibility": str(entry.get("visibility") or "private"),
         "local_path": str(dest),
         "sha256": actual_sha,
-        "size_bytes": dest.stat().st_size,
+        "size_bytes": actual_size,
         "public_only": bool(public_only),
     }
 
@@ -1420,7 +1440,10 @@ def asset_upload_proxy(args: dict[str, Any], *, profile: str | None = None) -> d
         raise ValueError("Provide either file_path OR one of content_text/content_base64, not both")
 
     if not has_file:
-        res = _vault_call("asset_upload", args, profile=profile)
+        inline_args = {
+            k: v for k, v in args.items() if k not in ("file_path", "role", "label")
+        }
+        res = _vault_call("asset_upload", inline_args, profile=profile)
         clear_all_caches()
         return res
 
@@ -1456,7 +1479,15 @@ def asset_upload_proxy(args: dict[str, Any], *, profile: str | None = None) -> d
 
     reg = _vault_call("asset_register", reg_args, profile=profile)
     clear_all_caches()
-    return {**reg, "upload": up, "registered": reg}
+    return {
+        **reg,
+        "rel_path": up.get("rel_path"),
+        "mime_type": mime_type,
+        "sha256": up.get("sha256"),
+        "size_bytes": up.get("size_bytes"),
+        "upload": up,
+        "registered": reg,
+    }
 
 
 def _normalize_tag_filter(raw: str | None) -> str | None:
@@ -2132,7 +2163,7 @@ MCP_TOOLS = [
 ]
 
 
-_PROFILE_SCHEMA_PROP = {
+_PROFILE_SCHEMA_PROP: dict[str, Any] = {
     "type": "string",
     "description": (
         "Optional saved vault profile label or ID to route this call to "
@@ -2141,14 +2172,18 @@ _PROFILE_SCHEMA_PROP = {
 }
 for _tool in MCP_TOOLS:
     if _tool["name"] in _PROXIED_AGENT_TOOLS or _tool["name"] in ("asset_upload", "asset_download"):
-        _tool.setdefault("inputSchema", {}).setdefault("properties", {})["profile"] = dict(_PROFILE_SCHEMA_PROP)
+        _schema: dict[str, Any] = _tool.setdefault("inputSchema", {})  # type: ignore[assignment]
+        _props: dict[str, Any] = _schema.setdefault("properties", {})
+        _props["profile"] = dict(_PROFILE_SCHEMA_PROP)
 
 
 class AgentVaultMCPAppServer:
     def __init__(self) -> None:
+        global _MEDIA_SERVER_REF
         ensure_private_dir(MEDIA_CACHE_DIR)
         ensure_private_dir(THUMB_CACHE_DIR)
         self.media_server = LocalMediaServer([MEDIA_CACHE_DIR])
+        _MEDIA_SERVER_REF = self.media_server
         self._write_lock = threading.Lock()
         self._rpc_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="avm-rpc")
         self._io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="avm-io")
@@ -2495,7 +2530,16 @@ class AgentVaultMCPAppServer:
                 return json.dumps({"ok": True}), False, data
 
             if name == "agent_vault_profile_delete":
-                was_active, data = PROFILE_STORE.delete(str(args.get("profile_id") or ""))
+                del_pid = str(args.get("profile_id") or "").strip()
+                was_active, data = PROFILE_STORE.delete(del_pid)
+                if del_pid:
+                    try:
+                        safe_pid = validate_profile_id(del_pid)
+                        shutil.rmtree(MEDIA_CACHE_DIR / safe_pid, ignore_errors=True)
+                        shutil.rmtree(THUMB_CACHE_DIR / safe_pid, ignore_errors=True)
+                    except ValueError:
+                        pass
+                self.media_server.rotate_secret()
                 if was_active:
                     _reset_active_profile_state()
                 return json.dumps({"ok": True, "was_active": was_active}), False, {"was_active": was_active, "profiles": data}

@@ -17,7 +17,7 @@ from cache import enforce_dir_quota, ensure_private_dir, resolve_within, write_p
 try:
     from PIL import Image
 except ImportError:
-    Image = None  # type: ignore[assignment]
+    Image = None
 else:
     # Pre-initialize Pillow plugins on the main thread before worker pools call
     # Image.open() / im.save() concurrently.

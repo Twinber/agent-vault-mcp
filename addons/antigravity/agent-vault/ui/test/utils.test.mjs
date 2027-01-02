@@ -87,10 +87,11 @@ describe('formatting & markdown helpers', () => {
     assert.equal(extFromPath('Makefile'), '');
   });
 
-  it('escapes raw HTML inside markdown', () => {
-    const html = renderMarkdown('# Hello <script>x</script>\n\n- **bold** item\n\n```\n<b>raw</b>\n```');
+  it('escapes raw HTML inside markdown and preserves snake_case in inline code', () => {
+    const html = renderMarkdown('# Hello <script>x</script>\n\nCall `agent_vault_open` now.\n\n- **bold** item\n\n```\n<b>raw</b>\n```');
     assert.equal(html.includes('<script>'), false);
     assert.ok(html.includes('&lt;script&gt;'));
+    assert.ok(html.includes('<code>agent_vault_open</code>'));
     assert.ok(html.includes('<strong>bold</strong>'));
     assert.ok(html.includes('<pre><code>&lt;b&gt;raw&lt;/b&gt;</code></pre>'));
   });

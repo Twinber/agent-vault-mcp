@@ -199,9 +199,22 @@ export function closeProfileModal() {
 }
 
 function openExternalLink(url) {
+  let safeUrl = '';
+  try {
+    const parsed = new URL(String(url || '').trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      safeUrl = parsed.href;
+    }
+  } catch {
+    safeUrl = '';
+  }
+  if (!safeUrl) {
+    showToast('Blocked unsafe verification URL', 'error');
+    return;
+  }
   if (typeof app.openLink === 'function') {
-    Promise.resolve(app.openLink({ url })).catch(() => {
-      window.open(url, '_blank', 'noopener,noreferrer');
+    Promise.resolve(app.openLink({ url: safeUrl })).catch(() => {
+      window.open(safeUrl, '_blank', 'noopener,noreferrer');
     });
     return;
   }

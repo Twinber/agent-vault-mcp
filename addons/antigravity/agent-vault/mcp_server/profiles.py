@@ -83,6 +83,47 @@ def _public_profile_view(entry: dict[str, Any], active_id: str | None) -> dict[s
     }
 
 
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin redirects and https->http downgrades in OAuth/pairing POST requests."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        src = urllib.parse.urlsplit(req.full_url)
+        dst = urllib.parse.urlsplit(newurl)
+        if dst.scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"Refusing redirect to unsupported scheme: {dst.scheme!r}")
+        if src.scheme == "https" and dst.scheme != "https":
+            raise urllib.error.URLError("Refusing HTTPS to HTTP downgrade redirect")
+        if (src.scheme, src.netloc.lower()) != (dst.scheme, dst.netloc.lower()):
+            raise urllib.error.URLError(f"Refusing cross-origin redirect to {dst.scheme}://{dst.netloc}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OAUTH_OPENER = urllib.request.build_opener(_NoCrossOriginRedirectHandler())
+
+
+def _validate_device_uri(candidate: str, base_url: str, fallback: str) -> str:
+    raw = str(candidate or "").strip()
+    if not raw:
+        return fallback
+    src = urllib.parse.urlsplit(base_url)
+    dst = urllib.parse.urlsplit(raw)
+    if dst.scheme not in ("http", "https") or not dst.netloc:
+        return fallback
+    if (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower()):
+        raise RuntimeError(
+            f"Server returned cross-origin verification_uri ({dst.scheme}://{dst.netloc}); expected {src.scheme}://{src.netloc}."
+        )
+    return raw
+
+
 def _http_form_post(url: str, fields: dict[str, str], timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
     body = urllib.parse.urlencode(fields).encode("utf-8")
     req = urllib.request.Request(
@@ -95,7 +136,7 @@ def _http_form_post(url: str, fields: dict[str, str], timeout: float = 20.0) -> 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OAUTH_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
@@ -121,7 +162,7 @@ def _http_json_post(url: str, payload: dict[str, Any], timeout: float = 20.0) ->
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OAUTH_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
@@ -178,8 +219,9 @@ def start_device_flow(
     if status >= 400 or "device_code" not in data or "user_code" not in data:
         msg = data.get("error_description") or data.get("error") or f"HTTP {status}"
         raise RuntimeError(f"Failed to start browser sign-in: {msg}")
-    ver_uri = str(data.get("verification_uri") or f"{clean_url}/device")
-    ver_complete = str(data.get("verification_uri_complete") or ver_uri)
+    default_ver_uri = f"{clean_url}/device"
+    ver_uri = _validate_device_uri(str(data.get("verification_uri") or ""), clean_url, default_ver_uri)
+    ver_complete = _validate_device_uri(str(data.get("verification_uri_complete") or ""), clean_url, ver_uri)
     return {
         "url": clean_url,
         "client_id": resolved_client_id,
@@ -251,7 +293,7 @@ def redeem_pairing_code(
         payload["label"] = clean_label
     status, data = _http_json_post(f"{clean_url}/auth/pair", payload)
     if status >= 400 or not data.get("token"):
-        msg = data.get("error_description") or data.get("error") or f"HTTP {status}"
+        msg = data.get("error_description") or data.get("detail") or data.get("error") or f"HTTP {status}"
         raise RuntimeError(f"Pairing failed: {msg}")
     return {
         "token": str(data["token"]),
@@ -311,12 +353,14 @@ class ProfileStore:
         self.path = self.data_dir / "profiles.json"
         self._lock = threading.Lock()
 
-    def _load_unlocked(self) -> dict[str, Any]:
+    def _load_unlocked(self, *, strict: bool = False) -> dict[str, Any]:
         if not self.path.is_file():
             return {"version": _PROFILES_VERSION, "active_profile_id": None, "profiles": []}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
+            if strict:
+                raise RuntimeError(f"Refusing to overwrite unreadable profiles file {self.path}: {exc}") from exc
             logger.warning("Could not read %s: %s", self.path, exc)
             return {"version": _PROFILES_VERSION, "active_profile_id": None, "profiles": []}
         if not isinstance(raw, dict):

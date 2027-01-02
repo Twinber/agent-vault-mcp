@@ -323,15 +323,26 @@ async function loadThumbsInBatches(uids, gen, batchSize = 6) {
   }
 }
 
+const _SIGNED_MEDIA_CACHE_TTL_MS = 200_000;
+
 async function fetchFullMedia(descriptor, role = 'image') {
   const key = `${role}|${descriptor}`;
-  if (fullMediaCache.has(key)) return fullMediaCache.get(key);
+  const cached = fullMediaCache.get(key);
+  if (cached && cached.data) {
+    const isExpiredUrl = cached.data.url && (Date.now() - cached.ts) > _SIGNED_MEDIA_CACHE_TTL_MS;
+    if (!isExpiredUrl) return cached.data;
+    fullMediaCache.delete(key);
+  }
   const res = await app.callServerTool({
     name: 'agent_vault_asset_media',
     arguments: { descriptor, role },
   });
+  if (res?.isError) {
+    const msg = res?.content?.[0]?.text || 'Failed to load media';
+    throw new Error(msg);
+  }
   const data = res?.structuredContent || null;
-  if (data) fullMediaCache.set(key, data);
+  if (data) fullMediaCache.set(key, { data, ts: Date.now() });
   return data;
 }
 
@@ -347,6 +358,10 @@ async function fetchTextPreview(mediaItem) {
       max_bytes: 32768,
     },
   });
+  if (res?.isError) {
+    const msg = res?.content?.[0]?.text || 'Failed to load text preview';
+    throw new Error(msg);
+  }
   const data = res?.structuredContent || null;
   if (data) textPreviewCache.set(key, data);
   return data;

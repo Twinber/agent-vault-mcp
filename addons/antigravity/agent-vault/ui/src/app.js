@@ -10,6 +10,7 @@ import {
   renderUnconfiguredNotice,
   runSafe,
   runtime,
+  setDefaultConnectHandler,
   showToast,
   state,
   updateBadges,
@@ -166,9 +167,16 @@ function resetVaultViewState() {
   state.assets.detail = null;
   state.assets.activeMediaIdx = 0;
   stopConstellationOrbit();
+  constState.nodes = [];
+  constState.edges = [];
+  constState.layoutKey = '';
+  constState.selectedUid = null;
+  constState.hoverUid = null;
   closeAssetDetail();
   clearCaches();
 }
+
+setDefaultConnectHandler(() => openProfileModal('device'));
 
 configureProfilesView({
   onProfileChanged: async () => {

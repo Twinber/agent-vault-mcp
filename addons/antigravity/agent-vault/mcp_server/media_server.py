@@ -111,6 +111,7 @@ class LocalMediaServer:
     """Thread-safe loopback HTTP server with per-file short-TTL HMAC signed URLs."""
 
     def __init__(self, allowed_roots: list[Path], default_ttl_seconds: int = 300) -> None:
+        self._secret_lock = threading.Lock()
         self._secret = secrets.token_bytes(32)
         self.default_ttl_seconds = max(30, min(int(default_ttl_seconds), 900))
         self.allowed_roots = [Path(r).resolve() for r in allowed_roots]
@@ -120,6 +121,11 @@ class LocalMediaServer:
         self.origin = ""
         self._start()
 
+    def rotate_secret(self) -> None:
+        """Rotate HMAC signing secret to immediately invalidate previously issued loopback URLs."""
+        with self._secret_lock:
+            self._secret = secrets.token_bytes(32)
+
     def _resolve_allowed(self, target: Path) -> Path | None:
         for root in self.allowed_roots:
             resolved = resolve_within(root, target)
@@ -127,9 +133,36 @@ class LocalMediaServer:
                 return resolved
         return None
 
-    def _sign_payload(self, resolved: Path, exp: int, dl_flag: str) -> str:
-        msg = f"{resolved}|{exp}|{dl_flag}".encode()
-        return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()
+    def _encode_rel(self, resolved: Path) -> str:
+        for idx, root in enumerate(self.allowed_roots):
+            try:
+                rel = resolved.relative_to(root).as_posix()
+                return f"{idx}:{rel}"
+            except ValueError:
+                continue
+        raise FileNotFoundError("File is outside allowed media roots")
+
+    def _decode_rel(self, token_path: str) -> Path | None:
+        if ":" not in token_path or "\x00" in token_path:
+            return None
+        idx_s, rel = token_path.split(":", 1)
+        try:
+            idx = int(idx_s)
+        except ValueError:
+            return None
+        if idx < 0 or idx >= len(self.allowed_roots) or not rel or rel.startswith("/"):
+            return None
+        root = self.allowed_roots[idx]
+        resolved = resolve_within(root, root / rel)
+        if resolved is not None and resolved.is_file():
+            return resolved
+        return None
+
+    def _sign_payload(self, path_token: str, exp: int, dl_flag: str) -> str:
+        msg = f"{path_token}|{exp}|{dl_flag}".encode()
+        with self._secret_lock:
+            secret = self._secret
+        return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
     def sign_url(
         self,
@@ -142,12 +175,13 @@ class LocalMediaServer:
         resolved = self._resolve_allowed(Path(file_path))
         if resolved is None:
             raise FileNotFoundError("File is outside allowed media roots")
+        path_token = self._encode_rel(resolved)
         ttl = self.default_ttl_seconds if ttl_seconds is None else max(30, min(int(ttl_seconds), 900))
         exp = int(time.time()) + ttl
         dl_flag = "1" if download else "0"
-        sig = self._sign_payload(resolved, exp, dl_flag)
+        sig = self._sign_payload(path_token, exp, dl_flag)
         query = urllib.parse.urlencode(
-            {"path": str(resolved), "exp": str(exp), "dl": dl_flag, "sig": sig}
+            {"path": path_token, "exp": str(exp), "dl": dl_flag, "sig": sig}
         )
         return f"{self.origin}/media?{query}"
 
@@ -158,23 +192,22 @@ class LocalMediaServer:
         dl_str: str,
         sig: str,
     ) -> tuple[Path | None, bool, int]:
-        """Return ``(resolved_path, force_download, http_error_code)``."""
+        """Return ``(resolved_path, force_download, http_error_code)`` (MAC verified before FS access)."""
         if not raw_path or "\x00" in raw_path or not exp_str or not sig:
             return None, False, 403
         try:
             exp = int(exp_str)
         except ValueError:
             return None, False, 403
-        if exp < int(time.time()):
-            return None, False, 403
         dl_flag = "1" if dl_str == "1" else "0"
-        resolved = self._resolve_allowed(Path(raw_path))
-        if resolved is None:
-            # Verify signature against raw target doesn't matter; reject without leaking existence.
-            return None, False, 403
-        expected = self._sign_payload(resolved, exp, dl_flag)
+        expected = self._sign_payload(raw_path, exp, dl_flag)
         if not hmac.compare_digest(sig, expected):
             return None, False, 403
+        if exp < int(time.time()):
+            return None, False, 403
+        resolved = self._decode_rel(raw_path)
+        if resolved is None:
+            return None, False, 404
         return resolved, dl_flag == "1", 200
 
     def _start(self) -> None:
@@ -182,9 +215,22 @@ class LocalMediaServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 15
 
             def log_message(self, format: str, *args: Any) -> None:
                 logger.debug("LocalMediaServer: " + format, *args)
+
+            def _send_plain_error(self, code: int, msg: str) -> None:
+                body = msg.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Security-Policy", _CSP_HEADER)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers()
+                self.wfile.write(body)
 
             def _common(self, ctype: str, length: int, extra: dict[str, str] | None = None) -> None:
                 self.send_header("Content-Type", ctype)
@@ -193,7 +239,7 @@ class LocalMediaServer:
                 self.send_header("Content-Security-Policy", _CSP_HEADER)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Cache-Control", "private, max-age=60")
+                self.send_header("Cache-Control", "private, no-store")
                 if extra:
                     for k, v in extra.items():
                         self.send_header(k, v)
@@ -215,7 +261,7 @@ class LocalMediaServer:
             def _serve(self, send_body: bool = True) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path != "/media":
-                    self.send_error(404, "Not found")
+                    self._send_plain_error(404, "Not found")
                     return
                 qs = urllib.parse.parse_qs(parsed.query)
                 raw_path = (qs.get("path") or [""])[0]
@@ -227,13 +273,13 @@ class LocalMediaServer:
                     raw_path, exp_str, dl_str, sig
                 )
                 if resolved is None:
-                    self.send_error(err_code, "Forbidden" if err_code == 403 else "Not found")
+                    self._send_plain_error(err_code, "Forbidden" if err_code == 403 else "Not found")
                     return
 
                 try:
                     size = resolved.stat().st_size
                 except OSError:
-                    self.send_error(404, "Not found")
+                    self._send_plain_error(404, "Not found")
                     return
 
                 ctype, as_attachment = resolve_serve_policy(resolved, force_dl_param=force_dl_param)
@@ -288,6 +334,7 @@ class LocalMediaServer:
                         while rem > 0:
                             chunk = f.read(min(65536, rem))
                             if not chunk:
+                                self.close_connection = True
                                 break
                             self.wfile.write(chunk)
                             rem -= len(chunk)

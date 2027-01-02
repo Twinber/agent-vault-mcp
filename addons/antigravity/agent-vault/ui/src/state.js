@@ -196,7 +196,13 @@ export function updateBadges() {
   el.badgeAssets.textContent = String(runtime.overview.assets?.total ?? 0);
 }
 
+let _defaultConnectHandler = null;
+export function setDefaultConnectHandler(fn) {
+  _defaultConnectHandler = typeof fn === 'function' ? fn : null;
+}
+
 export function renderUnconfiguredNotice(msg, onConnect) {
+  const handler = typeof onConnect === 'function' ? onConnect : _defaultConnectHandler;
   const html = `
     <div class="reader-empty">
       <div class="empty-glyph">🔌</div>
@@ -210,9 +216,9 @@ export function renderUnconfiguredNotice(msg, onConnect) {
   el.readerContent.innerHTML = html;
   el.galleryMeta.textContent = 'No vault connected';
   el.galleryGrid.innerHTML = html;
-  if (typeof onConnect === 'function') {
-    el.readerContent.querySelector('[data-open-connect]')?.addEventListener('click', onConnect);
-    el.galleryGrid.querySelector('[data-open-connect]')?.addEventListener('click', onConnect);
+  if (typeof handler === 'function') {
+    el.readerContent.querySelector('[data-open-connect]')?.addEventListener('click', handler);
+    el.galleryGrid.querySelector('[data-open-connect]')?.addEventListener('click', handler);
   }
 }
 

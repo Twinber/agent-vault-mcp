@@ -389,6 +389,11 @@ export function bindTaxonomyEvents() {
   el.taxonomyModal?.addEventListener('click', (e) => {
     if (e.target === el.taxonomyModal) closeTaxonomyModal();
   });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && el.taxonomyModal && !el.taxonomyModal.classList.contains('hidden')) {
+      closeTaxonomyModal();
+    }
+  });
   el.taxonomyModal?.querySelectorAll('[data-tax-tab]').forEach((btn) => {
     btn.addEventListener('click', () => switchTaxTab(btn.dataset.taxTab));
   });

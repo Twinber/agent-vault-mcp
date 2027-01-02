@@ -32,7 +32,7 @@ export function escapeAttr(str) {
 export function safeMediaSrc(raw) {
   const s = String(raw ?? '').trim();
   if (!s) return '';
-  if (/^data:(image\/(png|jpeg|jpg|webp|gif|bmp|tiff|avif|x-icon)|audio\/(mpeg|mp3|wav|flac|ogg|opus|mp4|aac));base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
+  if (/^data:(image\/(png|jpeg|jpg|webp|gif|bmp|tiff|avif|x-icon)|audio\/(mpeg|mp3|wav|x-wav|flac|ogg|opus|mp4|aac));base64,[A-Za-z0-9+/=\s]+$/i.test(s)) {
     return s;
   }
   try {
@@ -116,10 +116,15 @@ export function renderMarkdown(md) {
   };
   function inlineMd(text) {
     let s = escapeHtml(text);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    const codeSpans = [];
+    s = s.replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    s = s.replace(/_([^_]+)_/g, '<em>$1</em>');
+    s = s.replace(/(?<![A-Za-z0-9_])_([^_]+)_(?![A-Za-z0-9_])/g, '<em>$1</em>');
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeSpans[Number(idx)] || '');
     return s;
   }
 

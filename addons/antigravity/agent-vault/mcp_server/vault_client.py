@@ -82,13 +82,52 @@ def _request_path(parsed: urllib.parse.SplitResult | urllib.parse.ParseResult) -
     return path
 
 
-def _parse_mcp_payload(raw_bytes: bytes, content_type: str) -> dict[str, Any]:
+def _parse_mcp_payload(
+    raw_bytes: bytes,
+    content_type: str,
+    *,
+    expected_id: int | str | None = None,
+) -> dict[str, Any]:
     text = raw_bytes.decode("utf-8", errors="replace")
-    if "application/json" in content_type:
+    if "application/json" in content_type.lower():
         return json.loads(text)
+    events: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        if not data_lines:
+            return
+        raw_ev = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not raw_ev:
+            return
+        try:
+            obj = json.loads(raw_ev)
+        except ValueError:
+            return
+        if isinstance(obj, dict):
+            events.append(obj)
+
     for line in text.splitlines():
-        if line.startswith("data: "):
-            return json.loads(line[6:])
+        if line == "":
+            _flush()
+            continue
+        if line.startswith("data:"):
+            val = line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
+    _flush()
+
+    if expected_id is not None:
+        for ev in events:
+            if ev.get("id") == expected_id:
+                return ev
+    for ev in reversed(events):
+        if "result" in ev or "error" in ev:
+            return ev
+    if events:
+        return events[-1]
     raise RuntimeError(f"Unparseable MCP response ({content_type}): {text[:300]}")
 
 
@@ -167,6 +206,25 @@ class VaultMCPClient:
             headers["mcp-session-id"] = self.session_id
         data = json.dumps(payload).encode("utf-8")
         path = self._mcp_path()
+        req_method = str(payload.get("method") or "")
+        params_obj = payload.get("params")
+        tool_name = str(params_obj.get("name") or "") if isinstance(params_obj, dict) else ""
+        is_safe_retry = req_method in ("initialize", "notifications/initialized") or tool_name in (
+            "memory_index",
+            "memory_digest",
+            "memory_search",
+            "memory_get",
+            "memory_around",
+            "memory_related",
+            "memory_graph",
+            "vault_scopes",
+            "vault_tags",
+            "asset_list",
+            "asset_search",
+            "asset_get",
+            "asset_signed_url",
+            "resource_grants",
+        )
 
         for attempt in range(2):
             conn = self._get_conn()
@@ -181,7 +239,7 @@ class VaultMCPClient:
                 break
             except _RETRYABLE_CONN_ERRORS as exc:
                 self._reset_conn()
-                if attempt == 0:
+                if attempt == 0 and is_safe_retry:
                     continue
                 raise TransportError(f"Connection failed talking to MCP endpoint: {exc}") from exc
             except (OSError, http.client.HTTPException) as exc:
@@ -328,7 +386,14 @@ class VaultMCPClient:
                 resp = dl_conn.getresponse()
                 if resp.status in (301, 302, 303, 307, 308):
                     location = resp.getheader("Location")
+                    conn_hdr = (resp.getheader("Connection") or "").lower()
                     resp.read()
+                    if conn_hdr == "close":
+                        try:
+                            dl_conn.close()
+                        except OSError:
+                            pass
+                        dl_conn = None
                     if not location or hop >= _MAX_REDIRECTS:
                         raise RuntimeError(f"Invalid redirect downloading asset (HTTP {resp.status})")
                     next_url = urllib.parse.urljoin(current_url, location)
