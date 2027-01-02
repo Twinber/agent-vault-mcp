@@ -210,7 +210,7 @@ uv run mypy src
 
 ## Addons
 
-- **Antigravity All-in-One Plugin (`addons/antigravity/agent-vault/` v0.4.1):** client-agnostic IDE plugin bundling the interactive viewer (zero-env multi-profile switcher, episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with kind filters & clickable tag ribbon, and visual **Taxonomy Manager** modal), 26 model-visible MCP agent tools (including local `asset_upload(file_path=...)` and SHA-256 verified `asset_download`), and the official `skills/agent-vault/SKILL.md` skill. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
+- **Antigravity All-in-One Plugin (`addons/antigravity/agent-vault/` v0.4.2):** client-agnostic IDE plugin bundling the interactive viewer (zero-env multi-profile switcher with optional per-call `profile` routing, episodic memory with history/supersede chains & linked assets, 3D semantic constellation graph, unified asset gallery with kind filters & clickable tag ribbon, and visual **Taxonomy Manager** modal), 26 model-visible MCP agent tools (including local `asset_upload(file_path=...)` and SHA-256 verified `asset_download`), and the official `skills/agent-vault/SKILL.md` skill. See [addons/antigravity/agent-vault/README.md](addons/antigravity/agent-vault/README.md) for installation and usage.
 
 ## Security
 

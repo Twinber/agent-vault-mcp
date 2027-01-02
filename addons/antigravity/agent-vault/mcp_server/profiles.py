@@ -371,6 +371,47 @@ class ProfileStore:
                     return dict(p)
             return None
 
+    def get_by_id(self, profile_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            data = self._load_unlocked()
+            for p in data["profiles"]:
+                if p.get("id") == profile_id:
+                    return dict(p)
+            return None
+
+    def resolve(self, profile: str | None = None) -> dict[str, Any] | None:
+        """Resolve an optional profile label or ID to a saved profile dict (fail-closed)."""
+        if profile is None or not str(profile).strip():
+            return self.get_active()
+        needle = str(profile).strip()
+        needle_low = needle.lower()
+        with self._lock:
+            profiles = self._load_unlocked()["profiles"]
+            for p in profiles:
+                if p.get("id") == needle:
+                    return dict(p)
+            matches = [
+                p
+                for p in profiles
+                if str(p.get("label") or "").strip().lower() == needle_low
+            ]
+            if len(matches) == 1:
+                return dict(matches[0])
+            if len(matches) > 1:
+                ids = ", ".join(str(p.get("id")) for p in matches)
+                raise ValueError(
+                    f"Ambiguous vault profile label '{needle}' matches multiple profiles ({ids}). "
+                    "Pass the exact profile ID instead."
+                )
+            available = (
+                ", ".join(f"{p.get('label') or p.get('id')} ({p.get('id')})" for p in profiles)
+                if profiles
+                else "(none)"
+            )
+            raise ValueError(
+                f"Unknown vault profile '{needle}'. Available profiles: {available}."
+            )
+
     def upsert_profile(
         self,
         label: str,

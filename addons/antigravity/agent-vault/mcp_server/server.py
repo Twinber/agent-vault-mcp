@@ -80,7 +80,7 @@ logger = logging.getLogger("agent_vault_app")
 
 APP_URI = "ui://agent-vault/app.html"
 APP_MIME = "text/html;profile=mcp-app"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 
 
 def _configure_stdio_utf8() -> None:
@@ -203,30 +203,41 @@ def _get_vault_config_status() -> tuple[bool, str]:
     return True, ""
 
 
-def _get_vault_client() -> VaultMCPClient | None:
-    active = PROFILE_STORE.get_active()
-    if not active:
+def _get_vault_client(profile: str | None = None) -> VaultMCPClient | None:
+    target = PROFILE_STORE.resolve(profile)
+    if not target:
         return None
-    profile_id = str(active["id"])
-    base_url = str(active["url"])
-    token = str(active["token"])
+    profile_id = str(target["id"])
+    base_url = str(target["url"]).rstrip("/")
+    if base_url.endswith("/mcp"):
+        base_url = base_url[:-4]
+    token = str(target["token"])
     with _VAULT_CLIENTS_LOCK:
         gen = _ACTIVE_PROFILE_GEN
-    cli = getattr(_VAULT_TLS, "client", None)
+    clients: dict[str, VaultMCPClient] | None = getattr(_VAULT_TLS, "clients", None)
     cli_gen = getattr(_VAULT_TLS, "gen", -1)
-    cli_pid = getattr(_VAULT_TLS, "profile_id", None)
-    if cli is not None and cli_gen == gen and cli_pid == profile_id and cli.token == token:
+    if clients is None or cli_gen != gen:
+        if clients:
+            for old in list(clients.values()):
+                try:
+                    old.close()
+                except Exception as exc:
+                    logger.debug("Error closing stale thread-local vault client: %s", exc)
+        clients = {}
+        _VAULT_TLS.clients = clients
+        _VAULT_TLS.gen = gen
+    cli = clients.get(profile_id)
+    if cli is not None and cli.token == token and cli.base_url == base_url:
         return cli
     if cli is not None:
         try:
             cli.close()
         except Exception as exc:
-            logger.debug("Error closing stale thread-local vault client: %s", exc)
-        _VAULT_TLS.client = None
+            logger.debug("Error closing stale vault client for profile %s: %s", profile_id, exc)
+        clients.pop(profile_id, None)
     cli = VaultMCPClient(base_url, token)
-    _VAULT_TLS.client = cli
-    _VAULT_TLS.gen = gen
-    _VAULT_TLS.profile_id = profile_id
+    cli._profile_id = profile_id  # type: ignore[attr-defined]
+    clients[profile_id] = cli
     with _VAULT_CLIENTS_LOCK:
         if gen == _ACTIVE_PROFILE_GEN:
             _VAULT_CLIENTS.append(cli)
@@ -244,21 +255,25 @@ def _close_all_vault_clients() -> None:
             logger.debug("Error closing vault client: %s", exc)
 
 
-def _try_refresh_active_token(failed_token: str) -> bool:
+def _try_refresh_token(profile_id: str | None, failed_token: str) -> bool:
     with _REFRESH_LOCK:
-        active = PROFILE_STORE.get_active()
-        if not active:
+        target = (
+            PROFILE_STORE.get_by_id(profile_id)
+            if profile_id
+            else PROFILE_STORE.get_active()
+        )
+        if not target:
             return False
-        current_token = str(active.get("token") or "").strip()
+        current_token = str(target.get("token") or "").strip()
         if current_token and current_token != failed_token:
             # Another thread already rotated the token while we waited on _REFRESH_LOCK.
             return True
-        rt = str(active.get("refresh_token") or "").strip()
+        rt = str(target.get("refresh_token") or "").strip()
         if not rt:
             return False
-        pid = str(active["id"])
-        base_url = str(active["url"])
-        client_id = str(active.get("client_id") or DEFAULT_CLIENT_ID).strip() or DEFAULT_CLIENT_ID
+        pid = str(target["id"])
+        base_url = str(target["url"])
+        client_id = str(target.get("client_id") or DEFAULT_CLIENT_ID).strip() or DEFAULT_CLIENT_ID
         try:
             refreshed = refresh_access_token(base_url, rt, client_id=client_id)
         except Exception as exc:
@@ -273,18 +288,28 @@ def _try_refresh_active_token(failed_token: str) -> bool:
         return True
 
 
-def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    cli = _get_vault_client()
+def _try_refresh_active_token(failed_token: str) -> bool:
+    return _try_refresh_token(None, failed_token)
+
+
+def _vault_call(
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    profile: str | None = None,
+) -> dict[str, Any]:
+    cli = _get_vault_client(profile=profile)
     if cli is None:
         raise RuntimeError(
             "No vault profile is connected yet. Connect a vault in Agent Vault first."
         )
     failed_token = str(getattr(cli, "token", "") or "")
+    target_pid: str | None = getattr(cli, "_profile_id", None)
     try:
         return cli.call_tool(tool_name, arguments or {})
     except UnauthorizedError as exc:
-        if _try_refresh_active_token(failed_token):
-            refreshed_cli = _get_vault_client()
+        if _try_refresh_token(target_pid, failed_token):
+            refreshed_cli = _get_vault_client(profile=profile)
             if refreshed_cli is not None:
                 return refreshed_cli.call_tool(tool_name, arguments or {})
         raise RuntimeError(
@@ -296,18 +321,19 @@ def _vault_call(tool_name: str, arguments: dict[str, Any] | None = None) -> dict
         return cli.call_tool(tool_name, arguments or {})
 
 
-def _vault_upload_file(file_path: Path) -> dict[str, Any]:
-    cli = _get_vault_client()
+def _vault_upload_file(file_path: Path, *, profile: str | None = None) -> dict[str, Any]:
+    cli = _get_vault_client(profile=profile)
     if cli is None:
         raise RuntimeError(
             "No vault profile is connected yet. Connect a vault in Agent Vault first."
         )
     failed_token = str(getattr(cli, "token", "") or "")
+    target_pid: str | None = getattr(cli, "_profile_id", None)
     try:
         return cli.upload_file(file_path)
     except UnauthorizedError as exc:
-        if _try_refresh_active_token(failed_token):
-            refreshed_cli = _get_vault_client()
+        if _try_refresh_token(target_pid, failed_token):
+            refreshed_cli = _get_vault_client(profile=profile)
             if refreshed_cli is not None:
                 return refreshed_cli.upload_file(file_path)
         raise RuntimeError(
@@ -1321,12 +1347,14 @@ def asset_download_local(
     dest_path: str | None = None,
     media_index: int = 0,
     public_only: bool = False,
+    *,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     """Download a cataloged asset file locally with SHA-256 verification."""
     clean_uid = str(uid or "").strip()
     if not clean_uid:
         raise ValueError("uid is required")
-    entry = _vault_call("asset_get", {"uid": clean_uid})
+    entry = _vault_call("asset_get", {"uid": clean_uid}, profile=profile)
     media_list = entry.get("media") or []
     if not media_list:
         raise RuntimeError(f"No media files attached to asset '{clean_uid}'")
@@ -1341,8 +1369,9 @@ def asset_download_local(
     signed = _vault_call(
         "asset_signed_url",
         {"media_id": media_id, "public_only": bool(public_only)},
+        profile=profile,
     )
-    cli = _get_vault_client()
+    cli = _get_vault_client(profile=profile)
     if cli is None:
         raise RuntimeError("Agent Vault client unavailable")
 
@@ -1379,7 +1408,7 @@ def asset_download_local(
     }
 
 
-def asset_upload_proxy(args: dict[str, Any]) -> dict[str, Any]:
+def asset_upload_proxy(args: dict[str, Any], *, profile: str | None = None) -> dict[str, Any]:
     """Upload an asset via local file_path (HTTP multipart + asset_register) or inline MCP args."""
     file_path_raw = args.get("file_path")
     content_text = args.get("content_text")
@@ -1391,14 +1420,14 @@ def asset_upload_proxy(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Provide either file_path OR one of content_text/content_base64, not both")
 
     if not has_file:
-        res = _vault_call("asset_upload", args)
+        res = _vault_call("asset_upload", args, profile=profile)
         clear_all_caches()
         return res
 
     src = Path(str(file_path_raw)).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"File not found: {src}")
-    up = _vault_upload_file(src)
+    up = _vault_upload_file(src, profile=profile)
 
     reg_title = str(args.get("title") or "").strip() or src.name
     role = str(args.get("role") or "file").strip() or "file"
@@ -1425,7 +1454,7 @@ def asset_upload_proxy(args: dict[str, Any]) -> dict[str, Any]:
     if args.get("memory_uid") is not None:
         reg_args["memory_uid"] = args["memory_uid"]
 
-    reg = _vault_call("asset_register", reg_args)
+    reg = _vault_call("asset_register", reg_args, profile=profile)
     clear_all_caches()
     return {**reg, "upload": up, "registered": reg}
 
@@ -2103,6 +2132,18 @@ MCP_TOOLS = [
 ]
 
 
+_PROFILE_SCHEMA_PROP = {
+    "type": "string",
+    "description": (
+        "Optional saved vault profile label or ID to route this call to "
+        "without switching the viewer's active profile (omit to use the active profile)."
+    ),
+}
+for _tool in MCP_TOOLS:
+    if _tool["name"] in _PROXIED_AGENT_TOOLS or _tool["name"] in ("asset_upload", "asset_download"):
+        _tool.setdefault("inputSchema", {}).setdefault("properties", {})["profile"] = dict(_PROFILE_SCHEMA_PROP)
+
+
 class AgentVaultMCPAppServer:
     def __init__(self) -> None:
         ensure_private_dir(MEDIA_CACHE_DIR)
@@ -2482,20 +2523,32 @@ class AgentVaultMCPAppServer:
                 return json.dumps({"ok": True}), False, data
 
             if name == "asset_upload":
-                data = asset_upload_proxy(args)
+                raw_profile = args.get("profile")
+                if raw_profile is not None and not isinstance(raw_profile, str):
+                    raise ValueError("profile must be a string")
+                remote_args = {k: v for k, v in args.items() if k != "profile"}
+                data = asset_upload_proxy(remote_args, profile=raw_profile)
                 return json.dumps(data, ensure_ascii=False), False, data
 
             if name == "asset_download":
+                raw_profile = args.get("profile")
+                if raw_profile is not None and not isinstance(raw_profile, str):
+                    raise ValueError("profile must be a string")
                 data = asset_download_local(
                     uid=str(args.get("uid") or ""),
                     dest_path=args.get("dest_path"),
                     media_index=int(args.get("media_index") or 0),
                     public_only=bool(args.get("public_only", False)),
+                    profile=raw_profile,
                 )
                 return json.dumps(data, ensure_ascii=False), False, data
 
             if name in _PROXIED_AGENT_TOOLS:
-                data = _vault_call(name, args)
+                raw_profile = args.get("profile")
+                if raw_profile is not None and not isinstance(raw_profile, str):
+                    raise ValueError("profile must be a string")
+                remote_args = {k: v for k, v in args.items() if k != "profile"}
+                data = _vault_call(name, remote_args, profile=raw_profile)
                 if name in _MUTATING_AGENT_TOOLS:
                     clear_all_caches()
                 return json.dumps(data, ensure_ascii=False), False, data

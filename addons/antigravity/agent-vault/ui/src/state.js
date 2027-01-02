@@ -1,7 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { BoundedMap, escapeHtml } from './utils.js';
 
-export const APP_VERSION = '0.4.1';
+export const APP_VERSION = '0.4.2';
 export const app = new App({ name: 'Agent Vault', version: APP_VERSION }, {});
 
 export const thumbCache = new BoundedMap(200);

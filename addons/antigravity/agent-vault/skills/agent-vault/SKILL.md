@@ -5,7 +5,7 @@ description: Persistent episodic memory, per-user strict scopes and tags, visibi
 
 # Agent Vault
 
-Use the **Agent Vault** MCP tools exposed by this plugin for all long-term episodic memory and cataloged asset workflows. All calls route through the currently active connection profile managed inside the Agent Vault viewer.
+Use the **Agent Vault** MCP tools exposed by this plugin for all long-term episodic memory and cataloged asset workflows. By default, calls route through the active connection profile in the Agent Vault viewer. In multi-profile installations, pass optional `profile="<label or id>"` on any memory, taxonomy, grant, or asset tool to target a specific saved vault without switching the viewer's active profile (unknown or ambiguous labels fail closed).
 
 ## 1. Token-Efficient Reading
 

@@ -1,14 +1,15 @@
-# Agent Vault — Antigravity All-in-One Plugin (`v0.4.1`)
+# Agent Vault — Antigravity All-in-One Plugin (`v0.4.2`)
 
 A **client-agnostic Antigravity plugin** for [Antigravity](https://antigravity.google) that connects to any self-hosted [`agent-vault-mcp`](https://github.com/Twinber/agent-vault-mcp) server (remote HTTPS or local HTTP).
 
 It bundles everything in a single installable unit:
 - **Interactive MCP App Viewer** inside the IDE (episodic memory, 3D semantic constellation, unified asset gallery, and visual **Taxonomy Manager** modal for scopes and tags).
-- **26 model-visible agent tools** (`agent_vault_open` + full memory, taxonomy, grant, and asset toolset routed through the active profile, including local-file `asset_upload(file_path=...)` and SHA-256 verified `asset_download(...)`) plus **20 app-only UI tools** (`_meta.ui.visibility = ["app"]`).
+- **26 model-visible agent tools** (`agent_vault_open` + full memory, taxonomy, grant, and asset toolset routed through the active profile — or a specific saved profile via the optional `profile` parameter — including local-file `asset_upload(file_path=...)` and SHA-256 verified `asset_download(...)`) plus **20 app-only UI tools** (`_meta.ui.visibility = ["app"]`).
 - **Official `skills/agent-vault/SKILL.md` skill** teaching agents token-efficient reading, strict per-user scopes & tags (with mandatory human confirmation before mutating), visibility privacy rules, and explicit N:M asset linking.
 
 ## Features
 
+- **Optional Per-Call `profile` Routing (`v0.4.2`)** — all 25 agent tools accept an optional `profile` parameter (saved profile label, case-insensitive, or exact ID) to route a call to a specific vault without switching the viewer's active profile. Unknown or ambiguous profiles fail closed. Omitting `profile` keeps using the active profile.
 - **In-App Multi-Profile Vault Switcher (`v0.3.0+`)** — zero required plugin settings or `.env` files! Manage and switch between multiple Agent Vault servers or accounts directly from the viewer header dropdown:
   - **Browser Sign-In (RFC 8628 Device Flow)** with optional RFC 7591 client registration and automatic `refresh_token` rotation on `HTTP 401`.
   - **One-Time Pairing Code** (`POST /auth/pair`).
@@ -65,12 +66,12 @@ Once published to the Antigravity Agent Marketplace:
 
 Each addon release (`addon-v*`) and server release (`v*`) attaches a prebuilt, deterministic `agent-vault-antigravity-v<version>.zip` archive (plus `.sha256` checksum) with no Git clone or Node.js required:
 
-1. Download `agent-vault-antigravity-v0.4.1.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
+1. Download `agent-vault-antigravity-v0.4.2.zip` (and optional `.sha256`) from [GitHub Releases](https://github.com/Twinber/agent-vault-mcp/releases).
 2. If upgrading from an older version, uninstall the previous **Agent Vault** plugin in Antigravity (or run `agy plugin uninstall agent-vault`).
 3. Extract and install:
    - **With `agy` CLI:**
      ```bash
-     unzip agent-vault-antigravity-v0.4.1.zip
+     unzip agent-vault-antigravity-v0.4.2.zip
      agy plugin install ./agent-vault
      ```
    - **Without CLI:** extract the `agent-vault/` folder directly into `~/.gemini/config/plugins/` (Linux/macOS) or `%USERPROFILE%\.gemini\config\plugins\` (Windows) and restart Antigravity.
@@ -121,7 +122,7 @@ For fast UI iteration without restarting the host, set `AGENT_VAULT_APP_HTML=/ab
 
 ```text
 addons/antigravity/agent-vault/
-├── plugin.json                # Marketplace manifest (v0.4.1)
+├── plugin.json                # Marketplace manifest (v0.4.2)
 ├── mcp_config.json            # Stdio MCP server (zero required env variables)
 ├── README.md                  # This guide
 ├── assets/
@@ -138,7 +139,7 @@ addons/antigravity/agent-vault/
 │   ├── vault_client.py        # Persistent keep-alive Streamable HTTP MCP + multipart upload client
 │   └── server.py              # All-in-one MCP server (26 model-visible + 20 app-only tools)
 └── ui/
-    ├── package.json           # v0.4.1 + test script
+    ├── package.json           # v0.4.2 + test script
     ├── build.mjs              # esbuild single-file bundler
     ├── src/
     │   ├── template.html

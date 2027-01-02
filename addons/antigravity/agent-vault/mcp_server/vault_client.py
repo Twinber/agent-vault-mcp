@@ -20,7 +20,7 @@ from cache import chmod_private_fd, ensure_private_dir
 
 logger = logging.getLogger("agent_vault_app.vault_client")
 
-CLIENT_VERSION = "0.4.1"
+CLIENT_VERSION = "0.4.2"
 _MAX_REDIRECTS = 3
 _RETRYABLE_CONN_ERRORS = (
     http.client.RemoteDisconnected,

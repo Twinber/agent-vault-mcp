@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Antigravity plugin (`addons/antigravity/agent-vault/` → `v0.4.2`):**
+  - Added optional per-call `profile` parameter (saved profile label, case-insensitive, or exact ID) across all 25 model-visible agent tools (`memory_*`, `vault_*`, `resource_*`, `asset_*`), routing each call with isolated per-profile HTTP sessions and fail-closed validation without switching the viewer's active profile.
+  - Added `ProfileStore.get_by_id()` / `ProfileStore.resolve()` and per-profile HTTP 401 token refresh (`_try_refresh_token`) that leaves the active profile untouched.
+
 ## [0.6.5] - 2027-01-02
 
 ### Added

@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.1)."""
+"""Unit & integration tests for the Antigravity Agent Vault plugin (v0.4.2)."""
 
 from __future__ import annotations
 
@@ -729,12 +729,12 @@ def test_addon_versions_synced() -> None:
     state_js = (ADDON_ROOT / "ui" / "src" / "state.js").read_text(encoding="utf-8")
     app_js = (ADDON_ROOT / "ui" / "src" / "app.js").read_text(encoding="utf-8")
 
-    assert plugin_json["version"] == "0.4.1"
-    assert addon_server.APP_VERSION == "0.4.1"
-    assert addon_client.CLIENT_VERSION == "0.4.1"
-    assert pkg_json["version"] == "0.4.1"
-    assert "'0.4.1'" in state_js
-    assert "'0.4.1'" in app_js
+    assert plugin_json["version"] == "0.4.2"
+    assert addon_server.APP_VERSION == "0.4.2"
+    assert addon_client.CLIENT_VERSION == "0.4.2"
+    assert pkg_json["version"] == "0.4.2"
+    assert "'0.4.2'" in state_js
+    assert "'0.4.2'" in app_js
 
 
 def test_write_private_file_and_download_without_os_fchmod(
@@ -1193,7 +1193,12 @@ def test_agent_tool_proxy_and_cache_invalidation(
     try:
         calls: list[tuple[str, dict[str, object]]] = []
 
-        def _fake_call(name: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+        def _fake_call(
+            name: str,
+            arguments: dict[str, object] | None = None,
+            *,
+            profile: str | None = None,
+        ) -> dict[str, object]:
             args_dict = dict(arguments or {})
             calls.append((name, args_dict))
             if name == "vault_scopes":
@@ -1317,7 +1322,12 @@ def test_asset_upload_file_path_and_download_sha256(
         signed_flags: list[bool] = []
         reg_captured: list[dict[str, object]] = []
 
-        def _fake_vault_call(name: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
+        def _fake_vault_call(
+            name: str,
+            arguments: dict[str, object] | None = None,
+            *,
+            profile: str | None = None,
+        ) -> dict[str, object]:
             args_dict = dict(arguments or {})
             if name == "asset_register":
                 reg_captured.append(args_dict)
@@ -1375,3 +1385,250 @@ def test_asset_upload_file_path_and_download_sha256(
         http_srv.shutdown()
         http_srv.server_close()
         thread.join(timeout=2)
+
+
+def test_profile_store_resolve_rules(tmp_path: Path) -> None:
+    store = addon_profiles.ProfileStore(tmp_path)
+    assert store.resolve(None) is None
+    assert store.resolve("   ") is None
+    with pytest.raises(ValueError, match="Unknown vault profile"):
+        store.resolve("ghost")
+
+    p_alpha, _ = store.upsert_profile("Alpha", "https://alpha.example.com", secrets.token_urlsafe(16), activate=True)
+    p_beta, _ = store.upsert_profile("Beta", "https://beta.example.com", secrets.token_urlsafe(16), activate=False)
+
+    assert store.resolve(None)["id"] == p_alpha["id"]  # type: ignore[index]
+    assert store.resolve("  ")["id"] == p_alpha["id"]  # type: ignore[index]
+    assert store.resolve("beta")["id"] == p_beta["id"]  # type: ignore[index]
+    assert store.resolve("BETA")["id"] == p_beta["id"]  # type: ignore[index]
+    assert store.resolve(p_beta["id"])["id"] == p_beta["id"]  # type: ignore[index]
+
+    with pytest.raises(ValueError, match=r"Alpha.*Beta|Beta.*Alpha"):
+        store.resolve("nonexistent")
+
+    # Duplicate label across two servers fails closed and instructs using exact ID.
+    p_beta2, _ = store.upsert_profile("Beta", "https://beta2.example.com", secrets.token_urlsafe(16), activate=False)
+    with pytest.raises(ValueError, match="Ambiguous vault profile label"):
+        store.resolve("beta")
+    assert store.resolve(p_beta2["id"])["id"] == p_beta2["id"]  # type: ignore[index]
+
+
+def test_mcp_tools_expose_optional_profile_without_extra_tools() -> None:
+    model_visible = [
+        t for t in addon_server.MCP_TOOLS
+        if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
+    ]
+    app_only = [
+        t for t in addon_server.MCP_TOOLS
+        if (t.get("_meta") or {}).get("ui", {}).get("visibility") == ["app"]
+    ]
+    assert len(model_visible) == 26
+    assert len(app_only) == 20
+    for tool in model_visible:
+        props = (tool.get("inputSchema") or {}).get("properties") or {}
+        if tool["name"] == "agent_vault_open":
+            assert "profile" not in props
+        else:
+            assert "profile" in props
+            assert "profile" not in ((tool.get("inputSchema") or {}).get("required") or [])
+
+
+def test_execute_tool_per_profile_routing_and_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    store = addon_profiles.ProfileStore(tmp_path)
+    monkeypatch.setattr(addon_server, "PROFILE_STORE", store)
+    monkeypatch.setattr(addon_server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(addon_server, "MEDIA_CACHE_DIR", tmp_path / "media")
+    monkeypatch.setattr(addon_server, "THUMB_CACHE_DIR", tmp_path / "thumbs")
+    addon_server._reset_active_profile_state()
+
+    tok_a = secrets.token_urlsafe(18)
+    tok_b_old = secrets.token_urlsafe(18)
+    tok_b_new = secrets.token_urlsafe(18)
+    rt_b = secrets.token_urlsafe(18)
+    payload = b"beta-file-bytes"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+
+    seen: dict[str, list[dict[str, object]]] = {"alpha": [], "beta": []}
+
+    def _make_handler(tag: str, valid_tokens: set[str], refresh_target: tuple[str, str] | None = None):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, code: int, obj: dict[str, object], extra_headers: dict[str, str] | None = None) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_DELETE(self) -> None:
+                self.send_response(204)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path == "/assets/signed/beta":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length)
+                if self.path == "/oauth/token" and refresh_target is not None:
+                    old_rt, new_tok = refresh_target
+                    if old_rt.encode("utf-8") in raw_body:
+                        valid_tokens.add(new_tok)
+                        self._send_json(200, {"access_token": new_tok, "refresh_token": old_rt})
+                        return
+                    self._send_json(400, {"error": "invalid_grant"})
+                    return
+                auth = self.headers.get("Authorization", "")
+                if auth not in {f"Bearer {t}" for t in valid_tokens}:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                if self.path == "/assets/upload":
+                    seen[tag].append({"kind": "upload", "has_payload": payload in raw_body})
+                    self._send_json(
+                        201,
+                        {
+                            "rel_path": f"{tag}/item.bin",
+                            "mime_type": "application/octet-stream",
+                            "sha256": payload_sha,
+                            "size_bytes": len(payload),
+                        },
+                    )
+                    return
+                if self.path == "/mcp":
+                    req = json.loads(raw_body.decode("utf-8"))
+                    method = req.get("method")
+                    if method == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    if method == "initialize":
+                        self._send_json(
+                            200,
+                            {"jsonrpc": "2.0", "id": req.get("id"), "result": {"capabilities": {"tools": {}}}},
+                            {"mcp-session-id": f"sess-{tag}"},
+                        )
+                        return
+                    if method == "tools/call":
+                        params = req.get("params") or {}
+                        tname = str(params.get("name") or "")
+                        targs = dict(params.get("arguments") or {})
+                        seen[tag].append({"tool": tname, "args": targs, "token": auth})
+                        if tname == "memory_digest":
+                            body_obj = {"owner": tag, "has_profile_arg": "profile" in targs}
+                        elif tname == "asset_register":
+                            body_obj = {"uid": f"{tag}-ast-1", "owner": tag}
+                        elif tname == "asset_get":
+                            body_obj = {
+                                "uid": targs.get("uid"),
+                                "visibility": "private",
+                                "media": [{"media_id": 9, "rel_path": f"{tag}/item.bin", "sha256": payload_sha}],
+                            }
+                        elif tname == "asset_signed_url":
+                            origin = f"http://127.0.0.1:{self.server.server_address[1]}"  # type: ignore[attr-defined]
+                            body_obj = {"url": f"{origin}/assets/signed/{tag}"}
+                        else:
+                            body_obj = {"ok": True, "owner": tag}
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req.get("id"),
+                                "result": {"content": [{"type": "text", "text": json.dumps(body_obj)}]},
+                            },
+                        )
+                        return
+                self.send_response(404)
+                self.end_headers()
+
+        return _Handler
+
+    alpha_tokens = {tok_a}
+    beta_tokens = {tok_b_old}
+    srv_a = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("alpha", alpha_tokens))
+    srv_b = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("beta", beta_tokens, refresh_target=(rt_b, tok_b_new)))
+    url_a = f"http://127.0.0.1:{srv_a.server_address[1]}"
+    url_b = f"http://127.0.0.1:{srv_b.server_address[1]}"
+    th_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    th_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    th_a.start()
+    th_b.start()
+
+    p_alpha, _ = store.upsert_profile("Alpha", url_a, tok_a, activate=True)
+    p_beta, _ = store.upsert_profile("Beta", url_b, tok_b_old, refresh_token=rt_b, auth_type="device", activate=False)
+    app_srv = addon_server.AgentVaultMCPAppServer()
+    try:
+        # 1. Explicit profile="Beta" routes to Beta and strips `profile` arg; Alpha stays active.
+        _txt, is_err, res_b = app_srv.execute_tool("memory_digest", {"budget": 400, "profile": "Beta"})
+        assert is_err is False and res_b is not None
+        assert res_b["owner"] == "beta"
+        assert res_b["has_profile_arg"] is False
+        assert store.get_active()["id"] == p_alpha["id"]  # type: ignore[index]
+
+        # 2. Omitting profile still routes to active profile (Alpha).
+        _txt, is_err, res_a = app_srv.execute_tool("memory_digest", {"budget": 400})
+        assert is_err is False and res_a is not None
+        assert res_a["owner"] == "alpha"
+
+        # 3. Unknown profile fails closed.
+        txt_g, is_err_g, _res_g = app_srv.execute_tool("memory_digest", {"profile": "Ghost"})
+        assert is_err_g is True
+        assert "Unknown vault profile" in txt_g
+        assert "Alpha" in txt_g and "Beta" in txt_g
+
+        # 4. Non-string profile fails closed.
+        txt_t, is_err_t, _res_t = app_srv.execute_tool("memory_digest", {"profile": 123})
+        assert is_err_t is True and "string" in txt_t
+
+        # 5. asset_upload & asset_download route to Beta when profile="beta".
+        src_file = tmp_path / "beta.bin"
+        src_file.write_bytes(payload)
+        _txt, is_err, up_res = app_srv.execute_tool(
+            "asset_upload",
+            {"file_path": str(src_file), "title": "Beta File", "profile": "beta"},
+        )
+        assert is_err is False and up_res is not None
+        assert up_res["owner"] == "beta"
+        assert any(c.get("kind") == "upload" and c.get("has_payload") for c in seen["beta"])
+
+        dl_path = tmp_path / "beta_dl.bin"
+        _txt, is_err, dl_res = app_srv.execute_tool(
+            "asset_download",
+            {"uid": "beta-ast-1", "dest_path": str(dl_path), "profile": "Beta"},
+        )
+        assert is_err is False and dl_res is not None
+        assert dl_path.read_bytes() == payload
+
+        # 6. 401 refresh for profile="Beta" rotates Beta's token only; Alpha stays untouched and active.
+        beta_tokens.discard(tok_b_old)
+        _txt, is_err, res_b2 = app_srv.execute_tool("memory_digest", {"budget": 200, "profile": "Beta"})
+        assert is_err is False and res_b2 is not None
+        assert res_b2["owner"] == "beta"
+        assert store.get_by_id(p_beta["id"])["token"] == tok_b_new  # type: ignore[index]
+        assert store.get_by_id(p_alpha["id"])["token"] == tok_a  # type: ignore[index]
+        assert store.get_active()["id"] == p_alpha["id"]  # type: ignore[index]
+    finally:
+        app_srv.close()
+        srv_a.shutdown()
+        srv_b.shutdown()
+        srv_a.server_close()
+        srv_b.server_close()
+        th_a.join(timeout=2)
+        th_b.join(timeout=2)
