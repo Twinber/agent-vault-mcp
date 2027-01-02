@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Remote CLI full 24-tool parity (`remote_client.py`, `remote_cli.py`):**
+  - Extracted reusable stdlib HTTP/SSE/profile transport into `remote_client.py` (keeping backward-compatible re-exports in `remote_cli.py`).
+  - Added subcommands for `memory around|related|graph|link-asset|unlink-asset`, `asset register|signed-url|download` (with same-origin redirect blocking and atomic SHA-256 verified temp-file replacement), `scopes [list]|create|update|merge|delete`, `tags [list]|create|update|merge|delete`, and `grants list|grant|revoke`.
+- **Expanded Antigravity UI test suite (`ui/test/state.test.mjs`, `ui/test/views.test.mjs`):** Added pure Node ESM `node:test` coverage for `state.js`, `profilesView.js`, `taxonomyView.js`, `memoryView.js`, and `assetsView.js` (21 tests total, zero new npm dependencies).
+
+### Changed
+- **Auth store consolidation (`auth_store_base.py`, `pg_auth_store.py`, `auth_store.py`):** Extracted shared dialect-neutral `_BaseAuthStore` and PostgreSQL `PostgresAuthStore` into dedicated modules, cutting 1,269 net lines of duplicated code while preserving `FOR UPDATE`, `pg_advisory_xact_lock`, `RETURNING`, `BEGIN IMMEDIATE`, fast `slow_down` pre-checks, and backward-compatible re-exports from `auth_store.py`.
+- **HTTP route modularization (`src/agent_vault_mcp/routes/`):** Split `server.py:build_app()` (1,483 → 228 lines) into `routes/{deps,health,auth_web,oauth,assets}.py` with unchanged route paths, middleware ordering, `app.state` attributes, exception handlers, and lifespan management.
+- **Shared memory store helpers (`memory_helpers.py`):** Extracted dialect-neutral scope/tag validation, access checks, digest shaping, graph edge deduplication, tag merging, and non-blocking embedding helpers shared by `memory_store.py` and `pg_memory_store.py` (eliminating private cross-module imports).
+- **Antigravity addon hardening & hygiene (`profiles.py`, `styles.css`):** Added cross-process advisory file locking (`fcntl.flock` / `msvcrt.locking` on `.profiles.lock`) around `profiles.json` read-modify-write operations, and pruned 24 confirmed-unused legacy CSS selectors (rebuilding `ui/dist/agent-vault.html` from 648.3 to 645.6 KiB).
+- **Release CI supply-chain hardening (`.github/workflows/release.yml`):** Added commit-SHA-pinned `docker/setup-qemu-action` (`v4.4.0`) and a pre-push single-arch Trivy CRITICAL/HIGH scan gate (`ghcr.io/aquasecurity/trivy:0.77.0`) ahead of multi-arch GHCR pushes.
+
 ## [0.6.6] - 2027-01-02
 
 ### Added
