@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import logging
 import os
-import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .crypto import hash_password
+
 logger = logging.getLogger("agent_vault_mcp.config")
-
-
-def _derive_scrypt_hash(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
-    b64_salt = base64.urlsafe_b64encode(salt).decode("ascii").rstrip("=")
-    b64_dk = base64.urlsafe_b64encode(dk).decode("ascii").rstrip("=")
-    return f"scrypt${b64_salt}${b64_dk}"
 
 
 @dataclass(frozen=True)
@@ -97,7 +89,7 @@ class Settings:
             ).hexdigest()
             object.__setattr__(self, "signing_secret", derived)
         if self.admin_password and not self.admin_password_hash:
-            object.__setattr__(self, "admin_password_hash", _derive_scrypt_hash(self.admin_password))
+            object.__setattr__(self, "admin_password_hash", hash_password(self.admin_password))
         max_ttl = max(30, int(self.max_signed_url_ttl))
         object.__setattr__(self, "max_signed_url_ttl", max_ttl)
         object.__setattr__(self, "signed_url_ttl", max(30, min(int(self.signed_url_ttl), max_ttl)))

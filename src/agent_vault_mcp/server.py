@@ -24,6 +24,7 @@ from .audit_log import audit_event
 from .auth import AuthContext, normalize_scopes
 from .auth_store import AuthStore, PostgresAuthStore
 from .config import Settings
+from .crypto import verify_password
 from .db_pool import create_pg_pool
 from .embeddings import build_embedding_provider
 from .http_security import (
@@ -58,22 +59,23 @@ from .oauth import (
     authorization_server_metadata,
     is_google_email_allowed,
     protected_resource_metadata,
-    render_consent_page,
-    render_device_page,
-    render_devices_page,
-    render_login_page,
-    render_status_page,
     sanitize_next_path,
     sign_oidc_state,
     sign_session_payload,
     verify_oidc_state,
-    verify_password,
     verify_session_payload,
 )
 from .pg_asset_store import PostgresAssetStore
 from .pg_memory_store import PostgresMemoryStore
 from .protocols import AssetStoreProtocol, AuthStoreProtocol, MemoryStoreProtocol
 from .taxonomy import is_safe_inline_mime
+from .ui_templates import (
+    render_consent_page,
+    render_device_page,
+    render_devices_page,
+    render_login_page,
+    render_status_page,
+)
 
 logger = logging.getLogger(__name__)
 

@@ -15,20 +15,19 @@ from typing import Any
 import psycopg
 from psycopg_pool import ConnectionPool
 
-from .asset_store import (
-    _GENERIC_ASSET_PATH_ERROR,
-    DEFAULT_MAX_SIGNED_URL_TTL,
-    _atomic_save_upload,
-    _check_token_scope_access,
-    _compute_token_scope,
-    _dedupe_media_items,
-    _escape_like_prefix,
-    _is_within_owner_dir,
-    _parse_signed_token,
-    _sanitize_segment,
-    _sha256_file,
-    _sign_media_token,
-)
+from .asset_helpers import DEFAULT_MAX_SIGNED_URL_TTL
+from .asset_helpers import GENERIC_ASSET_PATH_ERROR as _GENERIC_ASSET_PATH_ERROR
+from .asset_helpers import atomic_save_upload as _atomic_save_upload
+from .asset_helpers import check_token_scope_access as _check_token_scope_access
+from .asset_helpers import compute_token_scope as _compute_token_scope
+from .asset_helpers import dedupe_media_items as _dedupe_media_items
+from .asset_helpers import escape_like_prefix as _escape_like_prefix
+from .asset_helpers import is_within_owner_dir as _is_within_owner_dir
+from .asset_helpers import parse_signed_token as _parse_signed_token
+from .asset_helpers import sanitize_segment as _sanitize_segment
+from .asset_helpers import sha256_file as _sha256_file
+from .asset_helpers import sign_media_token as _sign_media_token
+from .crypto import derive_subkey
 from .db_pool import pg_conn, pg_repeatable_read_conn
 from .embeddings import EmbeddingError, EmbeddingProvider, normalize_vector
 from .hybrid import fuse_rrf
@@ -39,7 +38,6 @@ from .multiuser import (
     normalize_resource_type,
     normalize_visibility,
 )
-from .oauth import derive_subkey
 from .taxonomy import ASSET_KINDS, classify_asset_kind, normalize_tag, normalize_tags, normalize_ts_utc
 
 logger = logging.getLogger(__name__)

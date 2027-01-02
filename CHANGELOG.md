@@ -13,11 +13,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `ProfileStore.get_by_id()` / `ProfileStore.resolve()` and per-profile HTTP 401 token refresh (`_try_refresh_token`) that leaves the active profile untouched.
 
 ### Changed
+- **Structural refactor & strict typing (Wave 4):**
+  - Extracted shared cryptographic primitives to `crypto.py` (removing duplicated scrypt/base64url helpers and inverted imports into `oauth.py`).
+  - Extracted server-rendered auth/devices HTML & CSS to `ui_templates.py` (halving `oauth.py` size from 830 to 460 lines).
+  - Extracted shared asset/signed-URL helpers to `asset_helpers.py` (removing 12 private cross-module imports from `pg_asset_store.py` to `asset_store.py`).
+  - Replaced all `*args: Any, **kwargs: Any` signatures in `MemoryStoreProtocol` and `AssetStoreProtocol` with explicit typed signatures and enabled `check_untyped_defs = true` in `pyproject.toml`.
+- **SRE, Kubernetes, CI/CD & dead-code cleanup (Wave 3):**
+  - Added dedicated `GET /livez` process liveness probe (exempt from auth and host check) and updated K8s/k3s `livenessProbe` to `/livez` (keeping `/healthz` for startup/readiness).
+  - Hardened `backup-cronjob.yaml` (`backoffLimit: 1`, `podAffinity`, prune on failure), `networkpolicy.yaml` (Postgres default-deny egress), `mcp.yaml` (`optional: true` on `AGENT_VAULT_TOKEN`), Compose (`cap_drop: [ALL]`, `read_only: true`, `tmpfs`, `required: false`), and `Dockerfile` (layer caching, removed runtime `chmod -R`, dynamic port healthcheck).
+  - Hardened `.github/workflows/release.yml` (least-privilege `permissions`, tag-vs-`pyproject.toml` check, `mypy` on addons, `pip-audit`), `deploy.yml` (updates backup CronJob and scopes Compose rollout to `agent-vault-mcp --no-deps`), and `ci.yml` (`mypy` on addons + stronger doc-sync checks).
+  - Hardened `addons/antigravity/package_addon.py` (slug validation, symlink/escape rejection, temp-file filtering, `ui/package.json` version check) and pruned dead code (`redeem_authorization_code`, `unpack_vector`, `dot_product`, `MEMORY_STATUSES`, `ACTIVE_DOWNLOAD_MIMES`, `_try_refresh_active_token`, `_normalize_tag_filter`).
+  - Preserved all DSN query parameters (e.g. `sslrootcert`) in `_pg_subprocess_env_and_target()` while scrubbing passwords into `PGPASSWORD`.
 - **PostgreSQL pool performance (`db_pool.py`, `pg_memory_store.py`, `pg_asset_store.py`, `auth_store.py`):** Tracked pgvector adapter registration per connection via `WeakSet` to eliminate 4 redundant `pg_catalog.pg_type` round-trips per pool checkout, and switched `health_ping()` / `integrity_check()` to `autocommit=True` with `register_pgvector=False`.
 - **Repository & docs sync:** Updated `AGENTS.md`, `SECURITY.md`, `README.md`, `addons/antigravity/agent-vault/README.md`, `.env.example`, `plan/ROADMAP.md`, `plan/DEPLOYMENT.md`, `pyproject.toml` (PEP 639 license metadata), and `ui/package-lock.json` (`0.4.2`); added `pgdata/` to `.gitignore`/`.dockerignore` (and `deploy/` to `.dockerignore`); removed obsolete `plan/EXECUTION_PLAN.md`.
 
 ### Fixed
+- **Antigravity addon & UI (Wave 2B):** Validated same-origin `http`/`https` `verification_uri*` in Device Flow and blocked cross-origin redirects; replaced cross-thread socket closing with per-profile generation invalidation (`_PROFILE_GENS`); rotated `LocalMediaServer` HMAC secret (relative path tokens + MAC-first + `no-store` + timeout + short-EOF close) and cleared profile disk caches on delete; fixed `asset_upload` inline/file_path contract, SSE framing, `.wav` (`audio/x-wav`) playback on Linux, `fullMediaCache` TTL, `snake_case` in inline markdown code spans, and `Escape`/default connect CTA wiring.
+- **Backend parity & reliability (Wave 2A):** Fixed `Model2VecProvider._tokenize_batch()` LRU `KeyError`, `reassign_owner()` `idempotency_key` collision detection and lock-free `dry_run`, transactional `PostgresMemoryStore.weave()`, SQLite `supersede()` TOCTOU and empty `ts` parity, `memory_au` trigger scope (`AFTER UPDATE OF title, body`), `config.py` OpenAI+PG default model and redacted `Settings` repr, `remote_cli.py` atomic `profiles.json` writes, `/mcp` URL normalization, SSE parser, and DCR registration.
 - **SQLite restore safety (`cli.py`):** `_restore_sqlite_file()` now copies and runs `PRAGMA integrity_check` before removing `-wal`/`-shm` sidecars of the active database.
+
+### Security
+- **Multi-tenancy, OAuth 2.1 & DoS hardening (Wave 2A):** Made `_caller_context()`, `can_read()`, `can_write()`, and `AuthContext.has_scope()` fail-closed; prevented cross-tenant `user_tag` leak in `list_tags(owner_id=None)`, `asset_links`/`asset_uids` leaks, and owner taxonomy leaks in `supersede()`; serialized PostgreSQL refresh-token family rotation/revocation via `pg_advisory_xact_lock`; added `redirect_uri` origin + `client_id` to consent screen; blocked `client_name` spoofing and confidential client bypass in Device Flow; added RFC 8707 `resource` validation, `oauth_clients` pruning, dummy `scrypt` timing equalization, LRU `RateLimiter`, `AGENT_VAULT_TRUSTED_PROXIES` support, tightened HTML CSP + optional HSTS, and MAC-first signed token verification.
 
 ### Security
 - **Bounded request parsing (`http_security.py`, `server.py`):** `parse_request_params()` now streams and caps request bodies at `32 KiB` (returning HTTP `413` via `PayloadTooLargeError` handler) and rejects multipart payloads on non-upload routes.

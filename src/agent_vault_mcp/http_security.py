@@ -22,8 +22,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .audit_log import audit_event, reset_request_id, set_request_id
 from .auth import AuthContext, static_token_auth_context
+from .crypto import derive_subkey, sign_payload, verify_signed_payload
 from .multiuser import reset_active_auth, set_active_auth
-from .oauth import derive_subkey, sign_payload, verify_signed_payload
 from .protocols import AuthStoreProtocol
 from .rate_limit import RateLimiter
 

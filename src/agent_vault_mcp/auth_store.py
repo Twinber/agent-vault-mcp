@@ -32,13 +32,12 @@ from .auth import (
     parse_iso_utc,
     utc_now_iso,
 )
+from .crypto import hash_password, verify_password
 from .db_pool import pg_conn, sqlite_conn
 from .oauth import (
     DEVICE_GRANT_TYPE,
     derive_slug_from_email,
-    hash_password,
     validate_redirect_uri,
-    verify_password,
     verify_pkce_s256,
 )
 

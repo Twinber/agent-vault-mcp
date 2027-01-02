@@ -7,35 +7,168 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .auth import AuthContext
+from .multiuser import DEFAULT_OWNER_ID
 
 
 @runtime_checkable
 class MemoryStoreProtocol(Protocol):
     """Contract satisfied by MemoryStore (SQLite) and PostgresMemoryStore."""
 
-    def append(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def supersede(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def search(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def get(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def index(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def around(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def digest(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def related(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def graph(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def link_asset(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def unlink_asset(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def get_asset_links(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]: ...
-    def get_memory_links_for_asset(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]: ...
+    def append(
+        self,
+        title: str,
+        body: str,
+        scope: str = "journal",
+        ts: str | None = None,
+        idempotency_key: str | None = None,
+        src: str = "mcp",
+        dedup_threshold: float | None = None,
+        on_duplicate: str = "warn",
+        tags: list[str] | None = None,
+        owner_id: str = DEFAULT_OWNER_ID,
+        visibility: str = "private",
+    ) -> dict[str, Any]: ...
+    def supersede(
+        self,
+        target_uid: str,
+        title: str | None = None,
+        body: str | None = None,
+        scope: str | None = None,
+        ts: str | None = None,
+        tags: list[str] | None = None,
+        attach_asset_uids: list[str] | None = None,
+        detach_asset_uids: list[str] | None = None,
+        replace_assets: bool = False,
+        src: str = "mcp",
+        visibility: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def search(
+        self,
+        query: str,
+        limit: int = 8,
+        mode: str = "relevant",
+        scope: str | None = None,
+        include_superseded: bool = False,
+        tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def index(
+        self,
+        limit: int = 30,
+        offset: int = 0,
+        scope: str | None = None,
+        include_superseded: bool = False,
+        tag: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        include_facets: bool = True,
+    ) -> dict[str, Any]: ...
+    def around(
+        self,
+        uid: str,
+        window: int = 2,
+        include_superseded: bool = False,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def digest(
+        self,
+        budget: int = 400,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def related(
+        self,
+        uid: str,
+        limit: int = 5,
+        min_similarity: float = 0.35,
+        include_superseded: bool = False,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def graph(
+        self,
+        *,
+        scope: str | None = None,
+        limit: int = 300,
+        min_similarity: float = 0.45,
+        max_edges_per_node: int = 4,
+        include_superseded: bool = False,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def link_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        role: str = "attachment",
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def unlink_asset(
+        self,
+        memory_uid: str,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def get_asset_links(
+        self,
+        memory_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]: ...
+    def get_memory_links_for_asset(
+        self,
+        asset_uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]: ...
     def get_linked_asset_uids(self) -> set[str]: ...
-    def grant_access(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def revoke_access(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def grant_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+        permission: str = "read",
+    ) -> dict[str, Any]: ...
+    def revoke_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+    ) -> dict[str, Any]: ...
     def list_grants(self, resource_type: str, resource_uid: str) -> list[dict[str, Any]]: ...
-    def list_scopes(self, owner_id: str = ...) -> dict[str, Any]: ...
+    def list_scopes(self, owner_id: str = DEFAULT_OWNER_ID) -> dict[str, Any]: ...
     def create_scope(self, owner_id: str, name: str, description: str = "") -> dict[str, Any]: ...
     def update_scope(self, owner_id: str, name: str, description: str) -> dict[str, Any]: ...
     def merge_scope(self, owner_id: str, source_name: str, target_name: str) -> dict[str, Any]: ...
     def delete_scope(self, owner_id: str, name: str) -> dict[str, Any]: ...
-    def list_tags(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def list_tags(
+        self,
+        limit: int = 50,
+        *,
+        owner_id: str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        extra_tag_counts: dict[str, int] | None = None,
+    ) -> dict[str, Any]: ...
     def create_tag(self, owner_id: str, tag: str, description: str = "") -> dict[str, Any]: ...
     def update_tag(self, owner_id: str, tag: str, description: str) -> dict[str, Any]: ...
     def merge_tag(self, owner_id: str, old_tag: str, new_tag: str) -> dict[str, Any]: ...
@@ -44,15 +177,26 @@ class MemoryStoreProtocol(Protocol):
         self,
         raw_tags: list[str] | None,
         *,
-        owner_id: str = ...,
+        owner_id: str = DEFAULT_OWNER_ID,
     ) -> list[str]: ...
     def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]: ...
     def purge_asset_origin_memories(self, *, dry_run: bool = False) -> dict[str, int]: ...
     def stats(self) -> dict[str, Any]: ...
     def pending_embeddings(self) -> int: ...
-    def reindex(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def reindex(
+        self,
+        batch_size: int = 32,
+        limit: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]: ...
     def weave(self, top_k: int = 5, min_similarity: float = 0.45) -> dict[str, Any]: ...
-    def reassign_owner(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, int]: ...
     def health_ping(self) -> bool: ...
     def integrity_check(self) -> bool: ...
 
@@ -64,11 +208,56 @@ class AssetStoreProtocol(Protocol):
     assets_root: Path
 
     def resolve_safe_path(self, rel_path: str) -> Path: ...
-    def save_upload(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def register(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def list_entries(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def search(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def get(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def delete_file_if_unreferenced(self, rel_path: str) -> bool: ...
+    def save_upload(
+        self,
+        filename: str,
+        data: bytes,
+        mime_type: str | None = None,
+        *,
+        owner_id: str = DEFAULT_OWNER_ID,
+    ) -> dict[str, Any]: ...
+    def register(
+        self,
+        title: str,
+        media_items: list[dict[str, Any]],
+        description: str = "",
+        tags: list[str] | None = None,
+        ts: str | None = None,
+        kind: str | None = None,
+        owner_id: str = DEFAULT_OWNER_ID,
+        visibility: str = "private",
+        *,
+        is_admin: bool = False,
+        cleanup_on_error: bool = False,
+    ) -> dict[str, Any]: ...
+    def list_entries(
+        self,
+        tag: str | None = None,
+        kind: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        *,
+        include_facets: bool = True,
+    ) -> dict[str, Any]: ...
+    def search(
+        self,
+        query: str,
+        kind: str | None = None,
+        tag: str | None = None,
+        limit: int = 10,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
+    def get(
+        self,
+        uid: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
     def get_summaries_by_uids(
         self,
         uids: list[str],
@@ -87,13 +276,38 @@ class AssetStoreProtocol(Protocol):
     def rename_tag(self, old_tag: str, new_tag: str, *, owner_id: str | None = None) -> int: ...
     def delete_tag(self, tag: str, *, owner_id: str | None = None) -> int: ...
     def normalize_timestamps(self, *, dry_run: bool = False) -> dict[str, int]: ...
-    def grant_access(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
-    def revoke_access(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def grant_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+        permission: str = "read",
+    ) -> dict[str, Any]: ...
+    def revoke_access(
+        self,
+        resource_type: str,
+        resource_uid: str,
+        grantee_principal_id: str,
+    ) -> dict[str, Any]: ...
     def list_grants(self, resource_type: str, resource_uid: str) -> list[dict[str, Any]]: ...
-    def create_signed_token(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def create_signed_token(
+        self,
+        media_id: int,
+        public_only: bool = False,
+        ttl: int | None = None,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]: ...
     def verify_signed_token(self, token: str) -> tuple[Path, str]: ...
     def verify_files(self) -> dict[str, Any]: ...
-    def reassign_owner(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+    def reassign_owner(
+        self,
+        from_owner_id: str,
+        to_owner_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]: ...
     def health_ping(self) -> bool: ...
     def integrity_check(self) -> bool: ...
 
