@@ -145,6 +145,11 @@ class PostgresAssetStore:
         self.signed_url_ttl = max(30, min(int(signed_url_ttl), self.max_signed_url_ttl))
         self.embedder = embedder
         self.embedding_dim = int(embedder.dim if embedder else embedding_dim)
+        if self.embedding_dim <= 0:
+            raise ValueError(
+                f"embedding_dim must be positive (got {self.embedding_dim}). "
+                "Set AGENT_VAULT_EMBEDDING_DIM when using an OpenAI-compatible provider."
+            )
 
         with self._connect(register_pgvector=False, autocommit=True) as con:
             con.execute("CREATE EXTENSION IF NOT EXISTS vector")
@@ -228,8 +233,12 @@ class PostgresAssetStore:
         is_admin: bool = False,
         alias: str = "e",
     ) -> tuple[str, list[Any]]:
-        if is_admin or not principal_id:
+        if is_admin:
             return "", []
+        if principal_id is None:
+            return "", []
+        if not str(principal_id).strip():
+            return " AND 1 = 0", []
         prefix = f"{alias}." if alias else ""
         sql = (
             f" AND ({prefix}owner_id = %s OR {prefix}visibility = 'public'"
@@ -346,6 +355,8 @@ class PostgresAssetStore:
 
     def _cleanup_media_files(self, media_items: Iterable[dict[str, Any]]) -> None:
         for item in media_items:
+            if item.get("deduplicated") is True or item.get("created") is False:
+                continue
             rel = str(item.get("rel_path", "")).strip()
             if rel:
                 self.delete_file_if_unreferenced(rel)
@@ -1413,12 +1424,12 @@ class PostgresAssetStore:
                 break
 
             with self._connect() as con:
-                for row, vec in zip(chunk, vectors, strict=True):
-                    con.execute(
+                with con.cursor() as cur:
+                    cur.executemany(
                         "UPDATE asset_entry SET embedding = %s, embedding_model = %s WHERE id = %s",
-                        (vec, self.embedder.model_name, row["id"]),
+                        [(vec, self.embedder.model_name, row["id"]) for row, vec in zip(chunk, vectors, strict=True)],
                     )
-                    embedded += 1
+                embedded += len(chunk)
                 con.commit()
 
         report: dict[str, Any] = {

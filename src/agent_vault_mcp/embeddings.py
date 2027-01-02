@@ -222,6 +222,7 @@ class Model2VecProvider:
         assert self._con is not None
         tokenized_words: list[list[str]] = []
         missing: set[str] = set()
+        batch_tokens: dict[str, tuple[int, ...]] = {}
 
         for text in texts:
             clipped = text[: self.max_chars] if self.max_chars > 0 else text
@@ -229,8 +230,10 @@ class Model2VecProvider:
             words = [w for w in spaced.split() if w]
             tokenized_words.append(words)
             for w in words:
-                if w in self._word_cache:
+                cached = self._word_cache.get(w)
+                if cached is not None:
                     self._word_cache.move_to_end(w)
+                    batch_tokens[w] = cached
                 else:
                     missing.add(w)
 
@@ -257,7 +260,9 @@ class Model2VecProvider:
                     hits[piece] = (int(tid), float(sc))
 
             for w, s in prepared.items():
-                self._word_cache[w] = self._viterbi_word(s, hits, self._unk_id, self._max_len)
+                toks = self._viterbi_word(s, hits, self._unk_id, self._max_len)
+                batch_tokens[w] = toks
+                self._word_cache[w] = toks
                 self._word_cache.move_to_end(w)
                 while len(self._word_cache) > self._word_cache_size:
                     self._word_cache.popitem(last=False)
@@ -266,7 +271,7 @@ class Model2VecProvider:
         for words in tokenized_words:
             ids: list[int] = []
             for w in words:
-                ids.extend(self._word_cache[w])
+                ids.extend(batch_tokens[w])
             result.append(ids)
         return result
 

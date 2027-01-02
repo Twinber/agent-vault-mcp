@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -87,18 +88,76 @@ def normalize_trusted_hosts(allowed_hosts: list[str]) -> list[str]:
     return normalized or ["127.0.0.1", "localhost"]
 
 
-def client_ip(request: Request) -> str:
-    """Extract client IP address safely from a Starlette Request."""
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+def _parse_trusted_networks(
+    trusted_proxies: Iterable[str] | None,
+) -> tuple[bool, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
+    allow_all = False
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in trusted_proxies or ():
+        item = str(raw).strip()
+        if not item:
+            continue
+        if item == "*":
+            allow_all = True
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid AGENT_VAULT_TRUSTED_PROXIES entry: %r", item)
+    return allow_all, nets
 
 
-def _scope_client_ip(scope: Scope) -> str:
+def _is_trusted_ip(
+    host: str,
+    allow_all: bool,
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    if allow_all:
+        return True
+    if not nets:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
+
+
+def client_ip(request: Request, trusted_proxies: Iterable[str] | None = None) -> str:
+    """Extract client IP safely, trusting X-Forwarded-For only from configured trusted proxies."""
+    peer = request.client.host if (request.client and request.client.host) else ""
+    if not peer:
+        return "unknown"
+    allow_all, nets = _parse_trusted_networks(trusted_proxies)
+    if allow_all or nets:
+        if _is_trusted_ip(peer, allow_all, nets):
+            xff = request.headers.get("x-forwarded-for", "")
+            if xff:
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                for candidate in reversed(parts):
+                    if not _is_trusted_ip(candidate, allow_all, nets):
+                        return candidate
+                if parts:
+                    return parts[0]
+    return peer
+
+
+def _scope_client_ip(scope: Scope, trusted_proxies: Iterable[str] | None = None) -> str:
     client = scope.get("client")
-    if client and len(client) >= 1 and client[0]:
-        return str(client[0])
-    return "unknown"
+    peer = str(client[0]) if (client and len(client) >= 1 and client[0]) else ""
+    if not peer:
+        return "unknown"
+    allow_all, nets = _parse_trusted_networks(trusted_proxies)
+    if (allow_all or nets) and _is_trusted_ip(peer, allow_all, nets):
+        xff = _header_value(list(scope.get("headers") or []), b"x-forwarded-for")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for candidate in reversed(parts):
+                if not _is_trusted_ip(candidate, allow_all, nets):
+                    return candidate
+            if parts:
+                return parts[0]
+    return peer
 
 
 def _extract_request_id(headers: list[tuple[bytes, bytes]]) -> str:
@@ -144,6 +203,9 @@ def build_rate_limiters() -> dict[str, RateLimiter]:
         "oauth_token_ip": RateLimiter(max_requests=120, window_seconds=60.0),
         "oauth_register_ip": RateLimiter(max_requests=30, window_seconds=60.0),
         "oauth_device_code_ip": RateLimiter(max_requests=30, window_seconds=60.0),
+        "oauth_revoke_ip": RateLimiter(max_requests=60, window_seconds=60.0),
+        "google_oauth_ip": RateLimiter(max_requests=30, window_seconds=60.0),
+        "asset_upload_ip": RateLimiter(max_requests=60, window_seconds=60.0),
     }
 
 
@@ -396,10 +458,11 @@ class BearerAuthMiddleware:
 
 
 class SecurityHeadersMiddleware:
-    """Pure ASGI middleware adding clickjacking and referrer hardening headers."""
+    """Pure ASGI middleware adding CSP, HSTS (when HTTPS), clickjacking, and referrer headers."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, enable_hsts: bool = False) -> None:
         self.app = app
+        self._enable_hsts = enable_hsts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -415,11 +478,18 @@ class SecurityHeadersMiddleware:
                 ctype = _header_value(headers, b"content-type").lower()
                 if not _has_header(headers, b"x-content-type-options"):
                     headers.append((b"x-content-type-options", b"nosniff"))
+                if self._enable_hsts and not _has_header(headers, b"strict-transport-security"):
+                    headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
                 if is_html_route or "text/html" in ctype:
                     if not _has_header(headers, b"x-frame-options"):
                         headers.append((b"x-frame-options", b"DENY"))
                     if not _has_header(headers, b"content-security-policy"):
-                        headers.append((b"content-security-policy", b"frame-ancestors 'none'"))
+                        headers.append(
+                            (
+                                b"content-security-policy",
+                                b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                            )
+                        )
                     if not _has_header(headers, b"referrer-policy"):
                         headers.append((b"referrer-policy", b"no-referrer"))
                 message["headers"] = headers

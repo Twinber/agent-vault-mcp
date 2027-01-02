@@ -105,7 +105,15 @@ def build_stores(
     """Instantiate configured storage backend ('postgres' or 'sqlite') and embedder."""
     embedder = build_embedding_provider(settings)
     if settings.database_url:
-        pg_pool = pool if pool is not None else create_pg_pool(settings.database_url, min_size=2, max_size=12)
+        pg_pool = (
+            pool
+            if pool is not None
+            else create_pg_pool(
+                settings.database_url,
+                min_size=settings.pg_pool_min_size,
+                max_size=settings.pg_pool_max_size,
+            )
+        )
         memory: MemoryStoreProtocol = PostgresMemoryStore(
             database_url=settings.database_url,
             embedder=embedder,
@@ -388,6 +396,12 @@ def build_app(settings: Settings) -> Starlette:
             scopes = _parse_oauth_scopes(params.get("scope"))
         except ValueError as exc:
             return None, str(exc)
+        resource = (params.get("resource") or "").strip()
+        if resource:
+            norm_res = resource.rstrip("/")
+            pub_base = settings.public_url.rstrip("/")
+            if norm_res not in (pub_base, f"{pub_base}/mcp"):
+                return None, "invalid_target: resource does not match this MCP server."
         return {
             "client": client,
             "client_id": client_id,
@@ -396,7 +410,7 @@ def build_app(settings: Settings) -> Starlette:
             "code_challenge_method": "S256",
             "scopes": scopes,
             "state": params.get("state") or "",
-            "resource": (params.get("resource") or "").strip(),
+            "resource": resource,
         }, ""
 
     async def healthz(_request: Request) -> JSONResponse:
@@ -445,6 +459,9 @@ def build_app(settings: Settings) -> Starlette:
         return JSONResponse(issued, status_code=201, headers=no_store)
 
     async def upload_asset(request: Request) -> JSONResponse:
+        ip = client_ip(request, settings.trusted_proxies)
+        if (limited := check_rate_limit(rate_limiters["asset_upload_ip"], ip, event="asset.upload_rate_limited", ip=ip)) is not None:
+            return limited
         auth_ctx: AuthContext | None = getattr(request.state, "auth", None)
         if auth_ctx is None or not auth_ctx.has_scope("write"):
             audit_event(
@@ -606,7 +623,7 @@ def build_app(settings: Settings) -> Starlette:
         username = str(form.get("username") or "").strip().lower()
         password = str(form.get("password") or "")
         if username:
-            if (limited := check_rate_limit(rate_limiters["login_user"], username, event="auth.login_rate_limited", ip=ip)) is not None:
+            if (limited := check_rate_limit(rate_limiters["login_user"], f"{ip}:{username}", event="auth.login_rate_limited", ip=ip)) is not None:
                 return limited
         principal = await anyio.to_thread.run_sync(
             _check_login_credentials,
@@ -640,6 +657,9 @@ def build_app(settings: Settings) -> Starlette:
         return resp
 
     async def google_start(request: Request) -> Any:
+        ip = client_ip(request, settings.trusted_proxies)
+        if (limited := check_rate_limit(rate_limiters["google_oauth_ip"], ip, event="auth.google_rate_limited", ip=ip)) is not None:
+            return limited
         if not settings.google_oidc_configured:
             return HTMLResponse(
                 render_status_page("Google Sign-In Unavailable", "Google OIDC is not configured on this server.", is_error=True),
@@ -672,6 +692,9 @@ def build_app(settings: Settings) -> Starlette:
         return resp
 
     async def google_callback(request: Request) -> Any:
+        ip = client_ip(request, settings.trusted_proxies)
+        if (limited := check_rate_limit(rate_limiters["google_oauth_ip"], ip, event="auth.google_rate_limited", ip=ip)) is not None:
+            return limited
         if not settings.google_oidc_configured:
             return HTMLResponse(
                 render_status_page("Google Sign-In Unavailable", "Google OIDC is not configured.", is_error=True),
@@ -863,13 +886,31 @@ def build_app(settings: Settings) -> Starlette:
         if not client_id or len(client_id) > _MAX_CLIENT_ID_LEN:
             return JSONResponse({"error": "invalid_request", "error_description": "Invalid client_id."}, status_code=400, headers=no_store)
         client = await anyio.to_thread.run_sync(auth_store.get_oauth_client, client_id)
-        if client is not None and DEVICE_GRANT_TYPE not in (client.get("grant_types") or []):
-            return JSONResponse(
-                {"error": "unauthorized_client", "error_description": "Client is not authorized for device flow."},
-                status_code=400,
-                headers=no_store,
-            )
-        raw_name = str(params.get("client_name") or (client["client_name"] if client else "CLI Device")).strip()
+        if client is not None:
+            if DEVICE_GRANT_TYPE not in (client.get("grant_types") or []):
+                return JSONResponse(
+                    {"error": "unauthorized_client", "error_description": "Client is not authorized for device flow."},
+                    status_code=400,
+                    headers=no_store,
+                )
+            if client.get("token_endpoint_auth_method") == "client_secret_post":
+                secret = params.get("client_secret")
+                ok = await anyio.to_thread.run_sync(
+                    auth_store.verify_oauth_client_secret,
+                    client_id,
+                    str(secret) if secret is not None else None,
+                )
+                if not ok:
+                    return JSONResponse(
+                        {"error": "invalid_client", "error_description": "Client authentication failed."},
+                        status_code=401,
+                        headers=no_store,
+                    )
+        raw_name = (
+            str(client["client_name"])
+            if client is not None
+            else str(params.get("client_name") or "CLI Device").strip()
+        )
         if len(raw_name) > _MAX_CLIENT_NAME_LEN:
             return JSONResponse(
                 {"error": "invalid_request", "error_description": "client_name is too long."},
@@ -1041,7 +1082,10 @@ def build_app(settings: Settings) -> Starlette:
                     )
                 )
             except PermissionError as exc:
-                return JSONResponse({"error": "invalid_scope", "error_description": str(exc)}, status_code=403, headers=no_store)
+                low_msg = str(exc).lower()
+                if "admin" in low_msg or "scope" in low_msg:
+                    return JSONResponse({"error": "invalid_scope", "error_description": str(exc)}, status_code=403, headers=no_store)
+                return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=no_store)
             except ValueError as exc:
                 return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=no_store)
             return JSONResponse(
@@ -1074,16 +1118,13 @@ def build_app(settings: Settings) -> Starlette:
                         refresh_ttl_seconds=settings.oauth_refresh_ttl,
                     )
                 )
-            except (ValueError, PermissionError) as exc:
+            except PermissionError as exc:
+                low_msg = str(exc).lower()
+                if "admin" in low_msg or "scope" in low_msg:
+                    return JSONResponse({"error": "invalid_scope", "error_description": str(exc)}, status_code=403, headers=no_store)
                 return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=no_store)
-            if not is_admin_scope_allowed(rotated.get("scopes") or [], str(rotated.get("role") or "")):
-                await anyio.to_thread.run_sync(auth_store.revoke_token, str(rotated["access_token_id"]))
-                await anyio.to_thread.run_sync(auth_store.revoke_refresh_token, str(rotated["id"]))
-                return JSONResponse(
-                    {"error": "invalid_scope", "error_description": "Only admin principals may hold the admin scope."},
-                    status_code=403,
-                    headers=no_store,
-                )
+            except ValueError as exc:
+                return JSONResponse({"error": "invalid_grant", "error_description": str(exc)}, status_code=400, headers=no_store)
             return JSONResponse(
                 {
                     "access_token": rotated["access_token"],
@@ -1130,6 +1171,9 @@ def build_app(settings: Settings) -> Starlette:
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400, headers=no_store)
 
     async def oauth_revoke(request: Request) -> JSONResponse:
+        ip = client_ip(request, settings.trusted_proxies)
+        if (limited := check_rate_limit(rate_limiters["oauth_revoke_ip"], ip, event="oauth.revoke_rate_limited", ip=ip)) is not None:
+            return limited
         params = await parse_request_params(request)
         client_id = str(params.get("client_id") or "").strip()
         if client_id:
@@ -1317,22 +1361,19 @@ def build_app(settings: Settings) -> Starlette:
         tid = str(form.get("id") or "").strip()
         is_admin = sess.get("role") == "admin"
         if kind == "access":
-            allowed = True
-            if not is_admin:
-                mine = await anyio.to_thread.run_sync(
-                    lambda: auth_store.list_tokens(
-                        principal_slug_or_id=str(sess["principal_id"]),
-                        include_expired=True,
-                        limit=500,
+            try:
+                await anyio.to_thread.run_sync(
+                    lambda: auth_store.revoke_token(
+                        tid,
+                        principal_id=None if is_admin else str(sess["principal_id"]),
                     )
                 )
-                allowed = any(t["id"] == tid for t in mine)
-            if not allowed:
-                return HTMLResponse(render_status_page("Forbidden", "Cannot revoke another user's token.", is_error=True), status_code=403)
-            try:
-                await anyio.to_thread.run_sync(auth_store.revoke_token, tid)
             except KeyError:
                 pass
+            except PermissionError:
+                return HTMLResponse(render_status_page("Forbidden", "Cannot revoke another user's token.", is_error=True), status_code=403)
+            except ValueError as exc:
+                return HTMLResponse(render_status_page("Invalid Request", str(exc), is_error=True), status_code=400)
         elif kind == "refresh":
             ok = await anyio.to_thread.run_sync(
                 lambda: auth_store.revoke_refresh_token(tid, principal_id=None if is_admin else str(sess["principal_id"]))
@@ -1365,12 +1406,12 @@ def build_app(settings: Settings) -> Starlette:
             close_emb = getattr(embedder, "close", None)
             if callable(close_emb):
                 try:
-                    close_emb()
+                    await anyio.to_thread.run_sync(close_emb)
                 except Exception as exc:
                     logger.debug("Embedder close error: %s", exc)
             if pg_pool is not None:
                 try:
-                    pg_pool.close()
+                    await anyio.to_thread.run_sync(pg_pool.close)
                 except Exception as exc:
                     logger.debug("PostgreSQL pool close error: %s", exc)
 
@@ -1429,7 +1470,10 @@ def build_app(settings: Settings) -> Starlette:
         oauth_enabled=settings.oauth_enabled,
     )
     app.add_middleware(SelectiveGZipMiddleware, minimum_size=1024, compresslevel=6)
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        enable_hsts=settings.public_url.lower().startswith("https://"),
+    )
     app.add_middleware(
         PathAwareTrustedHostMiddleware,
         allowed_hosts=normalize_trusted_hosts(settings.allowed_hosts),

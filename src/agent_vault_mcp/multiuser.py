@@ -101,8 +101,10 @@ def can_read(
     - an iterable of permission strings granted to ``caller_id`` (e.g. ``["read"]``), or
     - an iterable of grantee principal IDs (read implied).
     """
-    if is_admin or caller_id is None:
+    if is_admin:
         return True
+    if caller_id is None or not str(caller_id).strip():
+        return (visibility or "private").strip().lower() == "public"
     if owner_id == caller_id:
         return True
     vis = (visibility or "private").strip().lower()
@@ -121,8 +123,10 @@ def can_write(
     is_admin: bool = False,
 ) -> bool:
     """Return True if caller_id is allowed to modify/supersede a resource."""
-    if is_admin or caller_id is None:
+    if is_admin:
         return True
+    if caller_id is None or not str(caller_id).strip():
+        return False
     if owner_id == caller_id:
         return True
     vis = (visibility or "private").strip().lower()

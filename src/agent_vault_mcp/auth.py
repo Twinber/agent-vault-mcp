@@ -154,8 +154,8 @@ class AuthContext:
     is_static_token: bool = False
 
     def has_scope(self, scope: str) -> bool:
-        """Return True if this context holds the requested scope (or 'admin')."""
-        return "admin" in self.scopes or scope in self.scopes
+        """Return True if this context holds the requested scope (or role='admin' with 'admin' scope)."""
+        return (self.role == "admin" and "admin" in self.scopes) or scope in self.scopes
 
 
 def static_token_auth_context() -> AuthContext:

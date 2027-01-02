@@ -227,10 +227,13 @@ def test_multiuser_helpers() -> None:
     assert can_read("alice", "private", "alice", []) is True
     assert can_write("alice", "private", "alice", []) is True
 
-    # Admin / None caller always has read/write.
+    # Admin always has read/write; missing caller fails closed (read public only).
     assert can_read("bob", "private", "alice", [], is_admin=True) is True
     assert can_write("bob", "private", "alice", [], is_admin=True) is True
-    assert can_read("bob", "private", None, []) is True
+    assert can_read("bob", "private", None, [], is_admin=False) is False
+    assert can_read("bob", "public", None, [], is_admin=False) is True
+    assert can_write("bob", "private", None, [], is_admin=False) is False
+    assert can_read("bob", "private", None, [], is_admin=True) is True
 
     # Private blocks non-owners even with grants.
     assert can_read("bob", "private", "alice", {"alice": "write"}) is False

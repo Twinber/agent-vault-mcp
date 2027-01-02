@@ -26,23 +26,26 @@ def _derive_scrypt_hash(password: str) -> str:
 class Settings:
     """Immutable configuration for an Agent Vault MCP server instance."""
 
-    token: str
+    token: str = field(repr=False)
     data_dir: Path = Path("./data")
     public_url: str = "http://127.0.0.1:8765"
     allowed_hosts: list[str] = field(default_factory=lambda: ["127.0.0.1:*", "localhost:*"])
-    signing_secret: str = ""
+    signing_secret: str = field(default="", repr=False)
     signed_url_ttl: int = 300
     max_signed_url_ttl: int = 3600
     host: str = "0.0.0.0"
     port: int = 8765
+    trusted_proxies: tuple[str, ...] = ()
 
     # Storage & vector embedding backend
-    database_url: str = ""
+    database_url: str = field(default="", repr=False)
+    pg_pool_min_size: int = 2
+    pg_pool_max_size: int = 12
     embedding_provider: str = "none"
     embedding_model: str = "minishlab/potion-multilingual-128M"
     embedding_dim: int = 256
     embedding_base_url: str = ""
-    embedding_api_key: str = ""
+    embedding_api_key: str = field(default="", repr=False)
     embedding_timeout: float = 30.0
     model_cache_dir: Path | None = None
     dedup_threshold: float = 0.85
@@ -58,10 +61,10 @@ class Settings:
     oauth_refresh_ttl: int = 30 * 24 * 3600
     oauth_device_ttl: int = 600
     admin_username: str = "admin"
-    admin_password: str = ""
-    admin_password_hash: str = ""
+    admin_password: str = field(default="", repr=False)
+    admin_password_hash: str = field(default="", repr=False)
     google_client_id: str = ""
-    google_client_secret: str = ""
+    google_client_secret: str = field(default="", repr=False)
     google_allowed_emails: set[str] = field(default_factory=set)
     google_allowed_domains: set[str] = field(default_factory=set)
     google_admin_emails: set[str] = field(default_factory=set)
@@ -194,7 +197,11 @@ class Settings:
         else:
             embedding_provider = "none"
 
-        default_model = "" if (embedding_provider == "openai" and not database_url) else "minishlab/potion-multilingual-128M"
+        default_model = "" if embedding_provider == "openai" else "minishlab/potion-multilingual-128M"
+        trusted_proxies_raw = os.environ.get("AGENT_VAULT_TRUSTED_PROXIES", "")
+        trusted_proxies = tuple(p.strip() for p in trusted_proxies_raw.split(",") if p.strip())
+        pg_pool_min_size = max(1, int(os.environ.get("AGENT_VAULT_PG_POOL_MIN", "2")))
+        pg_pool_max_size = max(pg_pool_min_size, int(os.environ.get("AGENT_VAULT_PG_POOL_MAX", "12")))
         embedding_model = (
             os.environ.get("AGENT_VAULT_EMBEDDING_MODEL", "").strip()
             or os.environ.get("AGENT_VAULT_EMBEDDINGS_MODEL", "").strip()
@@ -263,7 +270,10 @@ class Settings:
             max_signed_url_ttl=max_signed_url_ttl,
             host=host,
             port=port,
+            trusted_proxies=trusted_proxies,
             database_url=database_url,
+            pg_pool_min_size=pg_pool_min_size,
+            pg_pool_max_size=pg_pool_max_size,
             embedding_provider=embedding_provider,
             embedding_model=embedding_model,
             embedding_dim=embedding_dim,

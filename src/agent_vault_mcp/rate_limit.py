@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 
 class RateLimiter:
@@ -28,7 +28,7 @@ class RateLimiter:
         self.cleanup_interval = max(1.0, float(cleanup_interval))
         self.max_keys = max(64, int(max_keys))
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
         self._last_cleanup = time.monotonic()
 
     def _prune_stale(self, now: float) -> None:
@@ -40,27 +40,27 @@ class RateLimiter:
         ]
         for key in expired_keys:
             self._buckets.pop(key, None)
-        # Hard cap safeguard against high-cardinality flood attacks.
-        if len(self._buckets) > self.max_keys:
-            overflow = len(self._buckets) - self.max_keys
-            for key in list(self._buckets.keys())[:overflow]:
-                self._buckets.pop(key, None)
         self._last_cleanup = now
 
     def allow(self, key: str) -> tuple[bool, int]:
         """Return ``(allowed, retry_after_seconds)`` for ``key``."""
-        bucket_key = key or "unknown"
+        raw_key = key or "unknown"
+        bucket_key = raw_key if len(raw_key) <= 128 else raw_key[:128]
         now = time.monotonic()
         cutoff = now - self.window_seconds
 
         with self._lock:
-            if (now - self._last_cleanup) >= self.cleanup_interval or len(self._buckets) > self.max_keys:
+            if (now - self._last_cleanup) >= self.cleanup_interval:
                 self._prune_stale(now)
 
             dq = self._buckets.get(bucket_key)
             if dq is None:
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
                 dq = deque()
                 self._buckets[bucket_key] = dq
+            else:
+                self._buckets.move_to_end(bucket_key)
 
             while dq and dq[0] <= cutoff:
                 dq.popleft()

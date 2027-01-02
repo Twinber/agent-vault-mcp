@@ -261,18 +261,25 @@ def clear_jwks_cache() -> None:
         _JWKS_CACHE.clear()
 
 
+_JWKS_FORCE_REFRESH_COOLDOWN_SECONDS = 60.0
+
+
 def fetch_google_jwks(
     jwks_url: str = "https://www.googleapis.com/oauth2/v3/certs",
     *,
     timeout: float = 10.0,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Fetch and cache Google's OIDC JWKS JSON document with TTL."""
+    """Fetch and cache Google's OIDC JWKS JSON document with TTL and force-refresh cooldown."""
     now = time.monotonic()
     with _JWKS_LOCK:
         cached = _JWKS_CACHE.get(jwks_url)
-        if not force_refresh and cached is not None and (now - cached[0]) < _JWKS_CACHE_TTL_SECONDS:
-            return cached[1]
+        if cached is not None:
+            age = now - cached[0]
+            if (not force_refresh and age < _JWKS_CACHE_TTL_SECONDS) or (
+                force_refresh and age < _JWKS_FORCE_REFRESH_COOLDOWN_SECONDS
+            ):
+                return cached[1]
     with httpx.Client(timeout=timeout) as client:
         resp = client.get(jwks_url, headers={"Accept": "application/json"})
         resp.raise_for_status()
@@ -624,9 +631,19 @@ def render_consent_page(
         f"<input type='hidden' name='{_esc(k)}' value='{_esc(v)}'>"
         for k, v in hidden_fields.items()
     )
+    redirect_uri = str(hidden_fields.get("redirect_uri") or "").strip()
+    client_id = str(hidden_fields.get("client_id") or "").strip()
+    origin_html = ""
+    if redirect_uri:
+        parsed_cb = urllib.parse.urlsplit(redirect_uri)
+        cb_origin = f"{parsed_cb.scheme}://{parsed_cb.netloc}" if parsed_cb.scheme and parsed_cb.netloc else redirect_uri
+        origin_html += f"<p class='meta'>Redirecting to: <strong>{_esc(cb_origin)}</strong></p>"
+    if client_id:
+        origin_html += f"<p class='meta'>Client ID: <code>{_esc(client_id)}</code></p>"
     body = (
         f"<h1>Authorize {_esc(client_name)}</h1>"
         f"<p>Signed in as <strong>{_esc(principal_label)}</strong>.</p>"
+        f"{origin_html}"
         f"<p>Requested access scopes: {pills}</p>"
         "<form method='post' action='/oauth/authorize'>"
         f"{inputs}"

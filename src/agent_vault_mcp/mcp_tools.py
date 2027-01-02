@@ -92,14 +92,14 @@ class _ScopeEnforcementMiddleware:
                 reset_active_auth(ctx_tok)
 
 
-def _caller_context() -> tuple[str | None, bool, str]:
+def _caller_context() -> tuple[str, bool, str]:
     """Return (principal_id_for_read, is_admin, owner_id_for_write) fail-closed from active context."""
     auth_ctx = get_active_auth()
-    if auth_ctx is None:
-        return None, False, DEFAULT_OWNER_ID
+    if auth_ctx is None or not (auth_ctx.principal_id or "").strip():
+        raise PermissionError("Authentication required: missing active caller context")
     admin = is_admin_context(auth_ctx)
-    owner = auth_ctx.principal_id or DEFAULT_OWNER_ID
-    return auth_ctx.principal_id, admin, owner
+    pid = auth_ctx.principal_id.strip()
+    return pid, admin, pid
 
 
 def _strip_untrusted_media_metadata(media_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -121,7 +121,7 @@ def create_mcp_server(
 ) -> MCPServer:
     """Create and configure the MCPServer instance with all memory and asset tools."""
 
-    def _resolve_principal_id(principal_slug: str) -> tuple[str, str]:
+    def _resolve_principal_id(principal_slug: str, *, reject_disabled: bool = False) -> tuple[str, str]:
         if auth_store is None:
             raise RuntimeError("Auth store is not configured for principal lookup")
         slug = (principal_slug or "").strip().lower()
@@ -130,6 +130,8 @@ def create_mcp_server(
         principal = auth_store.get_principal_by_slug(slug)
         if principal is None:
             raise ValueError(f"Principal not found: '{principal_slug}'")
+        if reject_disabled and principal.get("disabled_at"):
+            raise ValueError(f"Cannot grant access to disabled principal: '{principal_slug}'")
         return str(principal["id"]), str(principal["slug"])
 
     def _require_owner_or_admin(resource_type: str, resource_uid: str) -> tuple[str, dict[str, Any], Any]:
@@ -244,6 +246,7 @@ def create_mcp_server(
             else {}
         )
         enriched_assets: list[dict[str, Any]] = []
+        visible_links: list[dict[str, Any]] = []
         for link in links:
             if not isinstance(link, dict):
                 continue
@@ -251,6 +254,7 @@ def create_mcp_server(
             summary = summaries.get(a_uid)
             if summary is None:
                 continue
+            visible_links.append(link)
             enriched_assets.append(
                 {
                     **summary,
@@ -258,6 +262,7 @@ def create_mcp_server(
                     "linked_at": link.get("created_at"),
                 }
             )
+        mem["asset_links"] = visible_links
         mem["assets"] = enriched_assets
         return mem
 
@@ -370,21 +375,32 @@ def create_mcp_server(
                 asset = assets.get(a_uid, principal_id=principal_id, is_admin=is_admin)
                 validated_attach.append(str(asset["uid"]))
 
-        return memory.supersede(
-            target_uid=target_uid,
-            title=title,
-            body=body,
-            scope=scope,
-            ts=ts,
-            tags=tags,
-            attach_asset_uids=validated_attach,
-            detach_asset_uids=detach_asset_uids,
-            replace_assets=replace_assets,
-            src="mcp",
-            visibility=visibility,
-            principal_id=principal_id,
-            is_admin=is_admin,
+        res = dict(
+            memory.supersede(
+                target_uid=target_uid,
+                title=title,
+                body=body,
+                scope=scope,
+                ts=ts,
+                tags=tags,
+                attach_asset_uids=validated_attach,
+                detach_asset_uids=detach_asset_uids,
+                replace_assets=replace_assets,
+                src="mcp",
+                visibility=visibility,
+                principal_id=principal_id,
+                is_admin=is_admin,
+            )
         )
+        raw_asset_uids = res.get("asset_uids")
+        if raw_asset_uids and not is_admin:
+            visible = assets.get_summaries_by_uids(
+                [str(u) for u in raw_asset_uids if u],
+                principal_id=principal_id,
+                is_admin=False,
+            )
+            res["asset_uids"] = [u for u in raw_asset_uids if str(u) in visible]
+        return res
 
     @mcp.tool()
     def memory_link_asset(
@@ -494,7 +510,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Grant explicit read or write access on a memory or asset to a principal (owner or admin only)."""
         rtype, resource, store = _require_owner_or_admin(resource_type, resource_uid)
-        grantee_id, resolved_slug = _resolve_principal_id(principal_slug)
+        grantee_id, resolved_slug = _resolve_principal_id(principal_slug, reject_disabled=True)
         res = store.grant_access(rtype, resource["uid"], grantee_id, permission=permission)
         return {**res, "principal_slug": resolved_slug}
 
@@ -506,7 +522,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Revoke explicit access on a memory or asset from a principal (owner or admin only)."""
         rtype, resource, store = _require_owner_or_admin(resource_type, resource_uid)
-        grantee_id, resolved_slug = _resolve_principal_id(principal_slug)
+        grantee_id, resolved_slug = _resolve_principal_id(principal_slug, reject_disabled=False)
         res = store.revoke_access(rtype, resource["uid"], grantee_id)
         return {**res, "principal_slug": resolved_slug}
 

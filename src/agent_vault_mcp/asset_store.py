@@ -210,7 +210,15 @@ def _atomic_save_upload(
             except FileExistsError:
                 continue
             except OSError:
-                os.replace(tmp_path, candidate)
+                try:
+                    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "wb") as out_fh:
+                    out_fh.write(data)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+                tmp_path.unlink(missing_ok=True)
                 dest = candidate
                 created = True
                 deduplicated = False
@@ -281,9 +289,6 @@ def _parse_signed_token(signing_key: bytes, token: str) -> tuple[int, int, str |
     except ValueError as exc:
         raise ValueError("Malformed token numbers") from exc
 
-    if time.time() > expires_at:
-        raise ValueError("Signed token has expired")
-
     payload = (
         f"{media_id}.{expires_at}.{scope_b64}"
         if scope_b64 is not None
@@ -292,6 +297,9 @@ def _parse_signed_token(signing_key: bytes, token: str) -> tuple[int, int, str |
     expected_sig = hmac.new(signing_key, payload.encode("utf-8"), hashlib.sha256).digest()
     if not hmac.compare_digest(sig_str, _b64u_encode(expected_sig)):
         raise ValueError("Invalid token signature")
+
+    if time.time() > expires_at:
+        raise ValueError("Signed token has expired")
 
     scope: str | None = None
     if scope_b64 is not None:
@@ -474,8 +482,12 @@ class AssetStore:
         is_admin: bool = False,
         alias: str = "e",
     ) -> tuple[str, list[Any]]:
-        if is_admin or not principal_id:
+        if is_admin:
             return "", []
+        if principal_id is None:
+            return "", []
+        if not str(principal_id).strip():
+            return " AND 1 = 0", []
         prefix = f"{alias}." if alias else ""
         sql = (
             f" AND ({prefix}owner_id = ? OR {prefix}visibility = 'public'"
@@ -589,6 +601,8 @@ class AssetStore:
 
     def _cleanup_media_files(self, media_items: Iterable[dict[str, Any]]) -> None:
         for item in media_items:
+            if item.get("deduplicated") is True or item.get("created") is False:
+                continue
             rel = str(item.get("rel_path", "")).strip()
             if rel:
                 self.delete_file_if_unreferenced(rel)

@@ -184,6 +184,9 @@ def _cmd_serve(_args: argparse.Namespace) -> int:
     raw_ka = os.environ.get("AGENT_VAULT_UVICORN_TIMEOUT_KEEP_ALIVE", "").strip()
     if raw_ka:
         kwargs["timeout_keep_alive"] = max(1, int(raw_ka))
+    if settings.trusted_proxies:
+        kwargs["proxy_headers"] = True
+        kwargs["forwarded_allow_ips"] = ",".join(settings.trusted_proxies)
 
     uvicorn.run(app, **kwargs)
     return 0

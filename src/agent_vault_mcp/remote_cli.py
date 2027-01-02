@@ -10,6 +10,7 @@ import json
 import os
 import ssl
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -61,13 +62,23 @@ def _save_profiles(data: dict[str, Any]) -> Path:
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".profiles-", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -76,10 +87,13 @@ def _save_profiles(data: dict[str, Any]) -> Path:
 
 
 def _validate_http_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
+    parsed = urllib.parse.urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Server URL must use http:// or https:// scheme (got {url!r})")
-    return url.rstrip("/")
+    clean = url.strip().rstrip("/")
+    if clean.endswith("/mcp"):
+        clean = clean[:-4].rstrip("/")
+    return clean
 
 
 def _mask_token(token: str) -> str:
@@ -199,6 +213,9 @@ class _KeepAliveHTTPClient:
         if payload is not None:
             req_headers.setdefault("Content-Type", "application/json")
         target_path = self._resolve_path(path)
+        allow_retry = method.upper() in ("GET", "HEAD", "DELETE", "OPTIONS") or (
+            isinstance(payload, dict) and payload.get("method") in ("initialize", "notifications/initialized")
+        )
 
         for attempt in range(2):
             conn = self._get_conn()
@@ -213,7 +230,7 @@ class _KeepAliveHTTPClient:
                 return status, resp_headers, _decode_response_bytes(raw, resp_headers)
             except _RETRYABLE_CONN_ERRORS:
                 self.close()
-                if attempt == 0:
+                if attempt == 0 and allow_retry:
                     continue
                 raise
         raise RuntimeError("Unreachable retry state")
@@ -244,18 +261,55 @@ def _http_json(
         return int(exc.code), resp_headers, raw_text
 
 
-def _parse_sse_or_json(content_type: str, text: str) -> dict[str, Any]:
+def _parse_sse_or_json(
+    content_type: str,
+    text: str,
+    *,
+    expected_id: int | str | None = None,
+) -> dict[str, Any]:
     if "application/json" in content_type.lower():
         parsed = json.loads(text)
         if isinstance(parsed, dict):
             return parsed
         return {"result": parsed}
+    # Parse SSE event blocks delimited by blank lines, accumulating multi-line data: fields.
+    events: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def _flush_event() -> None:
+        if not data_lines:
+            return
+        raw_ev = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not raw_ev:
+            return
+        try:
+            obj = json.loads(raw_ev)
+        except ValueError:
+            return
+        if isinstance(obj, dict):
+            events.append(obj)
+
     for line in text.splitlines():
-        if line.startswith("data: "):
-            parsed = json.loads(line[6:])
-            if isinstance(parsed, dict):
-                return parsed
-            return {"result": parsed}
+        if line == "":
+            _flush_event()
+            continue
+        if line.startswith("data:"):
+            val = line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
+    _flush_event()
+
+    if expected_id is not None:
+        for ev in events:
+            if ev.get("id") == expected_id:
+                return ev
+    for ev in reversed(events):
+        if "result" in ev or "error" in ev:
+            return ev
+    if events:
+        return events[-1]
     stripped = text.strip()
     if stripped.startswith("{"):
         parsed = json.loads(stripped)
@@ -319,8 +373,8 @@ def mcp_call_tool(
             },
             headers=base_headers,
         )
-        if status >= 400:
-            return True, {"http_status": status, "detail": text}
+        if status >= 300:
+            return True, {"http_status": status, "detail": text, "location": headers.get("location")}
 
         session_id = headers.get("mcp-session-id")
         session_headers = dict(base_headers)
@@ -334,8 +388,8 @@ def mcp_call_tool(
                 payload={"jsonrpc": "2.0", "method": "notifications/initialized"},
                 headers=session_headers,
             )
-            if init_status >= 400:
-                return True, {"http_status": init_status, "detail": init_text}
+            if init_status >= 300:
+                return True, {"http_status": init_status, "detail": init_text, "location": _init_headers.get("location")}
             call_status, call_headers, call_text = client.request(
                 "POST",
                 "/mcp",
@@ -347,9 +401,9 @@ def mcp_call_tool(
                 },
                 headers=session_headers,
             )
-            if call_status >= 400:
-                return True, {"http_status": call_status, "detail": call_text}
-            parsed = _parse_sse_or_json(call_headers.get("content-type", ""), call_text)
+            if call_status >= 300:
+                return True, {"http_status": call_status, "detail": call_text, "location": call_headers.get("location")}
+            parsed = _parse_sse_or_json(call_headers.get("content-type", ""), call_text, expected_id=2)
             return _extract_tool_output(parsed)
         finally:
             if session_id:
@@ -455,9 +509,33 @@ def _cmd_login(args: argparse.Namespace) -> int:
     if not url:
         raise ValueError("--url (or AGENT_VAULT_URL) is required for login")
     url = _validate_http_url(url)
-    client_id = (args.client_id or "agent-vault-remote-cli").strip()
+    client_id = (args.client_id or "").strip()
     client_name = (args.client_name or "Agent Vault Remote CLI").strip()
     scope = (args.scope or "read write").strip()
+
+    # Register a public OAuth client via DCR when no explicit client_id is supplied so
+    # issued refresh tokens can be rotated via /oauth/token.
+    if not client_id:
+        reg_status, _reg_hdrs, reg_text = _http_json(
+            "POST",
+            f"{url}/oauth/register",
+            payload={
+                "client_name": client_name,
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
+                "response_types": [],
+                "redirect_uris": ["http://127.0.0.1/callback"],
+            },
+            timeout=20.0,
+        )
+        if 200 <= reg_status < 300:
+            try:
+                reg_data = json.loads(reg_text)
+                client_id = str(reg_data.get("client_id") or "").strip()
+            except ValueError:
+                pass
+        if not client_id:
+            client_id = "agent-vault-remote-cli"
 
     form = urllib.parse.urlencode(
         {"client_id": client_id, "client_name": client_name, "scope": scope}
@@ -519,6 +597,9 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 continue
             return _print_result(err_obj, is_error=True)
 
+        except (urllib.error.URLError, TimeoutError, OSError):
+            continue
+
         access_token = str(tok_data["access_token"])
         profile_name = (getattr(args, "profile", None) or "default").strip() or "default"
         data = _load_profiles()
@@ -526,6 +607,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
             "url": url,
             "token": access_token,
             "refresh_token": str(tok_data.get("refresh_token") or ""),
+            "client_id": client_id,
         }
         if not data.get("default_profile") or getattr(args, "profile", None):
             data["default_profile"] = profile_name

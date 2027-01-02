@@ -6,6 +6,7 @@ import contextlib
 import hmac
 import json
 import logging
+import secrets
 import sqlite3
 import uuid
 from collections.abc import Iterable, Iterator
@@ -35,6 +36,7 @@ from .db_pool import pg_conn, sqlite_conn
 from .oauth import (
     DEVICE_GRANT_TYPE,
     derive_slug_from_email,
+    hash_password,
     validate_redirect_uri,
     verify_password,
     verify_pkce_s256,
@@ -43,6 +45,7 @@ from .oauth import (
 logger = logging.getLogger("agent_vault_mcp.auth_store")
 
 _LAST_USED_THROTTLE_SECONDS = 300
+_DUMMY_SCRYPT_HASH = hash_password(secrets.token_urlsafe(24))
 _ALLOWED_OAUTH_GRANTS = frozenset({"authorization_code", "refresh_token", DEVICE_GRANT_TYPE})
 
 AUTH_SCHEMA = """
@@ -638,7 +641,7 @@ class AuthStore:
             ).fetchall()
             return [_token_public_dict(dict(r)) for r in rows]
 
-    def revoke_token(self, token_id: str) -> dict[str, Any]:
+    def revoke_token(self, token_id: str, *, principal_id: str | None = None) -> dict[str, Any]:
         key = (token_id or "").strip()
         if not key:
             raise KeyError("Token ID must not be empty")
@@ -673,6 +676,8 @@ class AuthStore:
             if len(rows) > 1:
                 raise ValueError(f"Ambiguous token prefix '{key}' ({len(rows)} matches)")
             row = dict(rows[0])
+            if principal_id is not None and str(row["principal_id"]) != principal_id:
+                raise PermissionError("Cannot revoke another user's token")
             revoked_at = row["revoked_at"] or now
             con.execute(
                 "UPDATE api_tokens SET revoked_at = ? WHERE id = ?",
@@ -887,6 +892,7 @@ class AuthStore:
         with self._connect() as con:
             row = con.execute("SELECT * FROM principals WHERE slug = ?", (norm_slug,)).fetchone()
         if row is None or row["disabled_at"] is not None or not row["password_hash"]:
+            verify_password(password, _DUMMY_SCRYPT_HASH)
             return None
         if not verify_password(password, str(row["password_hash"])):
             return None
@@ -936,18 +942,37 @@ class AuthStore:
                 new_role = _compute_oidc_role(
                     row_d, norm_provider, norm_role, sync_admin_role=sync_admin_role
                 )
+                prev_role = str(row_d["role"])
+                demoted = prev_role == "admin" and new_role != "admin"
                 con.execute(
                     """
                     UPDATE principals
-                    SET email = ?, external_provider = ?, external_subject = ?, display_name = ?, role = ?
+                    SET email = ?, external_provider = ?, external_subject = ?, display_name = ?, role = ?,
+                        session_version = session_version + ?
                     WHERE id = ?
                     """,
-                    (norm_email, norm_provider, norm_subject, norm_name or row_d["display_name"], new_role, row_d["id"]),
+                    (
+                        norm_email,
+                        norm_provider,
+                        norm_subject,
+                        norm_name or row_d["display_name"],
+                        new_role,
+                        1 if demoted else 0,
+                        row_d["id"],
+                    ),
                 )
+                if demoted:
+                    con.execute(
+                        "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE principal_id = ? AND scopes LIKE '%admin%'",
+                        (now, row_d["id"]),
+                    )
+                    con.execute(
+                        "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE principal_id = ? AND scopes LIKE '%admin%'",
+                        (now, row_d["id"]),
+                    )
                 updated = con.execute("SELECT * FROM principals WHERE id = ?", (row_d["id"],)).fetchone()
                 assert updated is not None
                 result = _principal_dict(dict(updated))
-                prev_role = str(row_d["role"])
             else:
                 if not auto_provision:
                     audit_event(
@@ -1921,12 +1946,27 @@ class AuthStore:
                 """,
                 (retention_iso, retention_iso),
             ).rowcount
+            client_cutoff = format_iso_utc(
+                datetime.fromtimestamp(now if now is not None else datetime.now(UTC).timestamp(), UTC)
+                - timedelta(days=30)
+            )
+            c_clients = con.execute(
+                """
+                DELETE FROM oauth_clients
+                WHERE created_at <= ?
+                  AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id)
+                  AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens r WHERE r.client_id = oauth_clients.client_id)
+                  AND NOT EXISTS (SELECT 1 FROM oauth_device_codes d WHERE d.client_id = oauth_clients.client_id)
+                """,
+                (client_cutoff,),
+            ).rowcount
         counts = {
             "oauth_codes": max(0, int(c_codes)),
             "pairing_codes": max(0, int(c_pair)),
             "oauth_device_codes": max(0, int(c_dev)),
             "api_tokens": max(0, int(c_tok)),
             "oauth_refresh_tokens": max(0, int(c_ref)),
+            "oauth_clients": max(0, int(c_clients)),
         }
         if any(counts.values()):
             audit_event("auth.prune_expired", detail=counts)
@@ -2174,7 +2214,7 @@ class PostgresAuthStore:
             ).fetchall()
             return [_token_public_dict(dict(r)) for r in rows]
 
-    def revoke_token(self, token_id: str) -> dict[str, Any]:
+    def revoke_token(self, token_id: str, *, principal_id: str | None = None) -> dict[str, Any]:
         key = (token_id or "").strip()
         if not key:
             raise KeyError("Token ID must not be empty")
@@ -2209,6 +2249,8 @@ class PostgresAuthStore:
             if len(rows) > 1:
                 raise ValueError(f"Ambiguous token prefix '{key}' ({len(rows)} matches)")
             row = dict(rows[0])
+            if principal_id is not None and str(row["principal_id"]) != principal_id:
+                raise PermissionError("Cannot revoke another user's token")
             revoked_at = row["revoked_at"] or now
             con.execute(
                 "UPDATE api_tokens SET revoked_at = %s WHERE id = %s",
@@ -2423,6 +2465,7 @@ class PostgresAuthStore:
         with self._connect() as con:
             row = con.execute("SELECT * FROM principals WHERE slug = %s", (norm_slug,)).fetchone()
         if row is None or row["disabled_at"] is not None or not row["password_hash"]:
+            verify_password(password, _DUMMY_SCRYPT_HASH)
             return None
         if not verify_password(password, str(row["password_hash"])):
             return None
@@ -2471,18 +2514,37 @@ class PostgresAuthStore:
                 new_role = _compute_oidc_role(
                     row_d, norm_provider, norm_role, sync_admin_role=sync_admin_role
                 )
+                prev_role = str(row_d["role"])
+                demoted = prev_role == "admin" and new_role != "admin"
                 con.execute(
                     """
                     UPDATE principals
-                    SET email = %s, external_provider = %s, external_subject = %s, display_name = %s, role = %s
+                    SET email = %s, external_provider = %s, external_subject = %s, display_name = %s, role = %s,
+                        session_version = session_version + %s
                     WHERE id = %s
                     """,
-                    (norm_email, norm_provider, norm_subject, norm_name or row_d["display_name"], new_role, row_d["id"]),
+                    (
+                        norm_email,
+                        norm_provider,
+                        norm_subject,
+                        norm_name or row_d["display_name"],
+                        new_role,
+                        1 if demoted else 0,
+                        row_d["id"],
+                    ),
                 )
+                if demoted:
+                    con.execute(
+                        "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, %s) WHERE principal_id = %s AND scopes LIKE '%%admin%%'",
+                        (now, row_d["id"]),
+                    )
+                    con.execute(
+                        "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, %s) WHERE principal_id = %s AND scopes LIKE '%%admin%%'",
+                        (now, row_d["id"]),
+                    )
                 updated = con.execute("SELECT * FROM principals WHERE id = %s", (row_d["id"],)).fetchone()
                 assert updated is not None
                 result = _principal_dict(dict(updated))
-                prev_role = str(row_d["role"])
             else:
                 if not auto_provision:
                     audit_event(
@@ -2830,6 +2892,7 @@ class PostgresAuthStore:
         }
 
     def _revoke_family_pg(self, con: psycopg.Connection[dict[str, Any]], family_id: str, now: str) -> None:
+        con.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (family_id,))
         con.execute(
             "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, %s) WHERE family_id = %s",
             (now, family_id),
@@ -2874,6 +2937,14 @@ class PostgresAuthStore:
             ).fetchone()
             if row is None:
                 raise ValueError("Invalid refresh token")
+            # Serialize all rotations and revocations on the same token family under READ COMMITTED.
+            con.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(row["family_id"]),))
+            refreshed = con.execute(
+                "SELECT revoked_at FROM oauth_refresh_tokens WHERE id = %s",
+                (row["id"],),
+            ).fetchone()
+            if refreshed is not None:
+                row = {**dict(row), "revoked_at": refreshed["revoked_at"]}
             if row["client_id"] != clean_client_id:
                 raise ValueError("Refresh token client mismatch")
             if row["oauth_grant_types"] and "refresh_token" not in _decode_str_list(str(row["oauth_grant_types"])):
@@ -2973,6 +3044,14 @@ class PostgresAuthStore:
             ).fetchone()
             if row is None:
                 raise ValueError("Invalid refresh token")
+            # Serialize all rotations and revocations on the same token family under READ COMMITTED.
+            con.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(row["family_id"]),))
+            refreshed = con.execute(
+                "SELECT revoked_at FROM oauth_refresh_tokens WHERE id = %s",
+                (row["id"],),
+            ).fetchone()
+            if refreshed is not None:
+                row = {**dict(row), "revoked_at": refreshed["revoked_at"]}
             if row["client_id"] != clean_client_id:
                 raise ValueError("Refresh token client mismatch")
             if row["oauth_grant_types"] and "refresh_token" not in _decode_str_list(str(row["oauth_grant_types"])):
@@ -3422,12 +3501,27 @@ class PostgresAuthStore:
                 """,
                 (retention_iso, retention_iso),
             ).rowcount
+            client_cutoff = format_iso_utc(
+                datetime.fromtimestamp(now if now is not None else datetime.now(UTC).timestamp(), UTC)
+                - timedelta(days=30)
+            )
+            c_clients = con.execute(
+                """
+                DELETE FROM oauth_clients
+                WHERE created_at <= %s
+                  AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id)
+                  AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens r WHERE r.client_id = oauth_clients.client_id)
+                  AND NOT EXISTS (SELECT 1 FROM oauth_device_codes d WHERE d.client_id = oauth_clients.client_id)
+                """,
+                (client_cutoff,),
+            ).rowcount
         counts = {
             "oauth_codes": max(0, int(c_codes)),
             "pairing_codes": max(0, int(c_pair)),
             "oauth_device_codes": max(0, int(c_dev)),
             "api_tokens": max(0, int(c_tok)),
             "oauth_refresh_tokens": max(0, int(c_ref)),
+            "oauth_clients": max(0, int(c_clients)),
         }
         if any(counts.values()):
             audit_event("auth.prune_expired", detail=counts)

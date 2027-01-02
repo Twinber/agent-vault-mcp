@@ -341,8 +341,12 @@ class PostgresMemoryStore:
         is_admin: bool = False,
         alias: str = "",
     ) -> tuple[str, list[Any]]:
-        if is_admin or not principal_id:
+        if is_admin:
             return "", []
+        if principal_id is None:
+            return "", []
+        if not str(principal_id).strip():
+            return " AND 1 = 0", []
         prefix = f"{alias}." if alias else ""
         sql = (
             f" AND ({prefix}owner_id = %s OR {prefix}visibility = 'public'"
@@ -1073,14 +1077,24 @@ class PostgresMemoryStore:
             if scope is None:
                 clean_scope = str(target["scope"])
             else:
-                clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                try:
+                    clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid scope for target memory owner") from None
+                    raise
             entry_ts = normalize_ts_utc(str(target["ts"]) if (ts is None or not ts.strip()) else ts.strip())
 
             if tags is None:
                 final_tags = self._tags_for_uids(con, [target["uid"]]).get(target["uid"], [])
                 tags_truncated = False
             else:
-                final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                try:
+                    final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid tags for target memory owner") from None
+                    raise
 
             digest_hex = hashlib.sha256(
                 f"{clean_scope}\n{new_title}\n{new_body}".encode()
@@ -1887,13 +1901,19 @@ class PostgresMemoryStore:
                     (eff_owner,),
                 ).fetchall()
             else:
-                tag_rows = con.execute(
-                    """
-                    SELECT tag, MAX(description) AS description, MIN(created_at) AS created_at
-                    FROM user_tag
-                    GROUP BY tag
-                    """
-                ).fetchall()
+                if principal_id is not None and not is_admin:
+                    tag_rows = con.execute(
+                        "SELECT tag, description, created_at FROM user_tag WHERE owner_id = %s",
+                        (principal_id,),
+                    ).fetchall()
+                else:
+                    tag_rows = con.execute(
+                        """
+                        SELECT tag, MAX(description) AS description, MIN(created_at) AS created_at
+                        FROM user_tag
+                        GROUP BY tag
+                        """
+                    ).fetchall()
                 vis_sql, vis_params = self._visibility_sql(principal_id, is_admin, alias="m")
                 mem_rows = con.execute(
                     f"""
@@ -2036,16 +2056,6 @@ class PostgresMemoryStore:
             ).fetchone()
             memories_updated = int(cnt_row["c"]) if cnt_row else 0
             if memories_updated > 0:
-                con.execute(
-                    """
-                    UPDATE memory
-                    SET embedding = NULL, embedding_model = NULL
-                    WHERE owner_id = %s AND uid IN (
-                        SELECT memory_uid FROM memory_tag WHERE tag = %s
-                    )
-                    """,
-                    (clean_owner, old),
-                )
                 con.execute(
                     """
                     INSERT INTO memory_tag (memory_uid, tag)
@@ -2425,7 +2435,6 @@ class PostgresMemoryStore:
                 model_params,
             ).fetchall()
             con.execute("DELETE FROM memory_link WHERE kind = 'semantic'")
-            con.commit()
 
             by_owner: dict[str, list[dict[str, Any]]] = {}
             for r in rows:
@@ -2823,14 +2832,14 @@ class PostgresMemoryStore:
         dst = (to_owner_id or "").strip()
         if not src or not dst:
             raise ValueError("from_owner_id and to_owner_id must not be empty")
+        lock_sql = "" if (dry_run or src == dst) else " FOR UPDATE"
         with self._connect() as con:
             rows = con.execute(
-                """
-                SELECT id, uid, sha256, supersedes_uid, superseded_by_uid
+                f"""
+                SELECT id, uid, sha256, idempotency_key, supersedes_uid, superseded_by_uid
                 FROM memory
                 WHERE owner_id = %s
-                ORDER BY id ASC
-                FOR UPDATE
+                ORDER BY id ASC{lock_sql}
                 """,
                 (src,),
             ).fetchall()
@@ -2846,6 +2855,16 @@ class PostgresMemoryStore:
                     (dst, src_hashes),
                 ).fetchall()
             }
+            src_idemp = list({str(r["idempotency_key"]) for r in rows if r["idempotency_key"]})
+            existing_dst_idemp: set[str] = set()
+            if src_idemp:
+                existing_dst_idemp = {
+                    str(dr["idempotency_key"])
+                    for dr in con.execute(
+                        "SELECT idempotency_key FROM memory WHERE owner_id = %s AND idempotency_key = ANY(%s)",
+                        (dst, src_idemp),
+                    ).fetchall()
+                }
 
             neighbors: dict[str, set[str]] = {}
             by_uid: dict[str, dict[str, Any]] = {}
@@ -2854,6 +2873,8 @@ class PostgresMemoryStore:
                 uid = str(r["uid"])
                 by_uid[uid] = r
                 if str(r["sha256"]) in existing_dst_hashes:
+                    blocked_uids.add(uid)
+                if r["idempotency_key"] and str(r["idempotency_key"]) in existing_dst_idemp:
                     blocked_uids.add(uid)
                 for rel in (r["supersedes_uid"], r["superseded_by_uid"]):
                     if rel:

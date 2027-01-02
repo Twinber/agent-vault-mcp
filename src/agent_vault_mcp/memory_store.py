@@ -88,7 +88,7 @@ CREATE TRIGGER IF NOT EXISTS memory_ad AFTER DELETE ON memory BEGIN
     INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
 END;
 
-CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE ON memory BEGIN
+CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE OF title, body ON memory BEGIN
     INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
     INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
 END;
@@ -402,7 +402,7 @@ class MemoryStore:
                 )
                 con.execute(
                     """
-                    CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE ON memory BEGIN
+                    CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE OF title, body ON memory BEGIN
                         INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES('delete', old.id, old.title, old.body);
                         INSERT INTO memory_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
                     END
@@ -437,8 +437,12 @@ class MemoryStore:
         is_admin: bool = False,
         alias: str = "m",
     ) -> tuple[str, list[Any]]:
-        if is_admin or not principal_id:
+        if is_admin:
             return "", []
+        if principal_id is None:
+            return "", []
+        if not str(principal_id).strip():
+            return " AND 1 = 0", []
         prefix = f"{alias}." if alias else ""
         sql = (
             f" AND ({prefix}owner_id = ? OR {prefix}visibility = 'public'"
@@ -1245,19 +1249,29 @@ class MemoryStore:
             raise ValueError("title and body must not be empty")
 
         now_utc = datetime.now(UTC)
-        entry_ts = normalize_ts_utc(ts if ts is not None else str(target["ts"]))
+        entry_ts = normalize_ts_utc(ts if (ts is not None and ts.strip()) else str(target["ts"]))
         created_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         with self._connect() as con:
             if scope is None:
                 clean_scope = str(target["scope"])
             else:
-                clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                try:
+                    clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid scope for target memory owner") from None
+                    raise
             if tags is None:
                 final_tags = list(inherited_tags)
                 tags_truncated = False
             else:
-                final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                try:
+                    final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid tags for target memory owner") from None
+                    raise
 
         digest_hex = hashlib.sha256(
             f"{clean_scope}\n{new_title}\n{new_body}".encode()
@@ -1268,9 +1282,19 @@ class MemoryStore:
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             if scope is not None:
-                clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                try:
+                    clean_scope = self._validate_scope_in_con(con, target_owner, scope)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid scope for target memory owner") from None
+                    raise
             if tags is not None:
-                final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                try:
+                    final_tags, tags_truncated = self._validate_tags_in_con(con, target_owner, tags)
+                except ValueError:
+                    if principal_id is not None and not is_admin and principal_id != target_owner:
+                        raise ValueError("Invalid tags for target memory owner") from None
+                    raise
 
             cur_target = con.execute(
                 "SELECT id, uid, status, superseded_by_uid, owner_id, visibility FROM memory WHERE id = ?",
@@ -1278,6 +1302,14 @@ class MemoryStore:
             ).fetchone()
             if cur_target is None:
                 raise ValueError(f"Memory not found for uid '{target['uid']}'")
+            self._ensure_write_access(con, cur_target, principal_id, is_admin)
+            if (
+                new_visibility != str(cur_target["visibility"] or "private")
+                and principal_id
+                and not is_admin
+                and str(cur_target["owner_id"]) != principal_id
+            ):
+                raise PermissionError("Only the owner or an admin can change memory visibility.")
             if cur_target["status"] == "superseded":
                 raise ValueError(
                     f"Memory '{cur_target['uid']}' is already superseded by '{cur_target['superseded_by_uid']}'"
@@ -1601,16 +1633,24 @@ class MemoryStore:
 
     def pending_embeddings(self) -> int:
         """Count memories lacking a vector for the currently configured embedding model."""
-        model = self.embedder.model_name if self.embedder is not None else ""
         with self._connect() as con:
-            row = con.execute(
-                """
-                SELECT COUNT(*) FROM memory m
-                LEFT JOIN memory_vec v ON v.memory_id = m.id AND v.model = ?
-                WHERE v.memory_id IS NULL
-                """,
-                (model,),
-            ).fetchone()
+            if self.embedder is None:
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) FROM memory m
+                    LEFT JOIN memory_vec v ON v.memory_id = m.id
+                    WHERE m.status = 'active' AND v.memory_id IS NULL
+                    """
+                ).fetchone()
+            else:
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) FROM memory m
+                    LEFT JOIN memory_vec v ON v.memory_id = m.id AND v.model = ?
+                    WHERE v.memory_id IS NULL
+                    """,
+                    (self.embedder.model_name,),
+                ).fetchone()
         return int(row[0])
 
     def reindex(
@@ -2111,13 +2151,19 @@ class MemoryStore:
                     (eff_owner,),
                 ).fetchall()
             else:
-                tag_rows = con.execute(
-                    """
-                    SELECT tag, MAX(description) AS description, MIN(created_at) AS created_at
-                    FROM user_tag
-                    GROUP BY tag
-                    """
-                ).fetchall()
+                if principal_id is not None and not is_admin:
+                    tag_rows = con.execute(
+                        "SELECT tag, description, created_at FROM user_tag WHERE owner_id = ?",
+                        (principal_id,),
+                    ).fetchall()
+                else:
+                    tag_rows = con.execute(
+                        """
+                        SELECT tag, MAX(description) AS description, MIN(created_at) AS created_at
+                        FROM user_tag
+                        GROUP BY tag
+                        """
+                    ).fetchall()
                 vis_sql, vis_params = self._visibility_sql_clause(principal_id, is_admin, alias="m")
                 mem_rows = con.execute(
                     f"""
@@ -2259,17 +2305,6 @@ class MemoryStore:
                 ).fetchone()[0]
             )
             if affected_count > 0:
-                con.execute(
-                    """
-                    DELETE FROM memory_vec
-                    WHERE memory_id IN (
-                        SELECT m.id FROM memory m
-                        JOIN memory_tag mt ON mt.memory_uid = m.uid
-                        WHERE mt.tag = ? AND m.owner_id = ?
-                    )
-                    """,
-                    (old, clean_owner),
-                )
                 con.execute(
                     """
                     INSERT OR IGNORE INTO memory_tag (memory_uid, tag)
@@ -2743,10 +2778,11 @@ class MemoryStore:
         if not src or not dst:
             raise ValueError("from_owner_id and to_owner_id must not be empty")
         with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
+            if not dry_run and src != dst:
+                con.execute("BEGIN IMMEDIATE")
             rows = con.execute(
                 """
-                SELECT id, uid, sha256, supersedes_uid, superseded_by_uid
+                SELECT id, uid, sha256, idempotency_key, supersedes_uid, superseded_by_uid
                 FROM memory
                 WHERE owner_id = ?
                 ORDER BY id ASC
@@ -2768,6 +2804,17 @@ class MemoryStore:
                 ).fetchall():
                     existing_dst_hashes.add(str(dr["sha256"]))
 
+            src_idemp = list({str(r["idempotency_key"]) for r in rows if r["idempotency_key"]})
+            existing_dst_idemp: set[str] = set()
+            for start in range(0, len(src_idemp), 500):
+                chunk = src_idemp[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for dr in con.execute(
+                    f"SELECT idempotency_key FROM memory WHERE owner_id = ? AND idempotency_key IN ({ph})",
+                    [dst, *chunk],
+                ).fetchall():
+                    existing_dst_idemp.add(str(dr["idempotency_key"]))
+
             # Expand conflict set transitively across supersede chains so chains never split owners.
             neighbors: dict[str, set[str]] = {}
             by_uid: dict[str, sqlite3.Row] = {}
@@ -2776,6 +2823,8 @@ class MemoryStore:
                 uid = str(r["uid"])
                 by_uid[uid] = r
                 if str(r["sha256"]) in existing_dst_hashes:
+                    blocked_uids.add(uid)
+                if r["idempotency_key"] and str(r["idempotency_key"]) in existing_dst_idemp:
                     blocked_uids.add(uid)
                 for rel in (r["supersedes_uid"], r["superseded_by_uid"]):
                     if rel:
