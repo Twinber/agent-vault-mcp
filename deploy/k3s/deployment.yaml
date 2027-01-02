@@ -234,6 +234,7 @@ spec:
                 secretKeyRef:
                   name: agent-vault-secrets
                   key: AGENT_VAULT_TOKEN
+                  optional: true
             - name: AGENT_VAULT_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:
@@ -267,7 +268,7 @@ spec:
             timeoutSeconds: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8765
             initialDelaySeconds: 15
             periodSeconds: 30
@@ -337,6 +338,15 @@ spec:
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
+          affinity:
+            podAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    topologyKey: kubernetes.io/hostname
+                    labelSelector:
+                      matchLabels:
+                        app: agent-vault-mcp
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -357,8 +367,10 @@ spec:
                 - /bin/sh
                 - -c
                 - >-
-                  agent-vault backup --out /data/backups --include-assets &&
-                  find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +
+                  agent-vault backup --out /data/backups --include-assets;
+                  rc=$?;
+                  find /data/backups -maxdepth 1 -mindepth 1 -type d -mtime +14 -exec rm -rf {} +;
+                  exit $rc
               env:
                 - name: AGENT_VAULT_DATA_DIR
                   value: "/data"

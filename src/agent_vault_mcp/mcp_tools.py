@@ -1,4 +1,4 @@
-"""MCPServer tool definitions, scope enforcement middleware, and origin-memory helpers."""
+"""MCPServer tool definitions and scope enforcement middleware."""
 
 from __future__ import annotations
 

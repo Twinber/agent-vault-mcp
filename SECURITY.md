@@ -30,7 +30,7 @@ We aim to acknowledge reports within 72 hours and coordinate a fix before public
   - Refresh-token rotation with reuse detection revokes the entire token family, including issued access tokens.
   - Google OIDC verifies `id_token` signatures against Google JWKS (`iss`, `aud`, `exp`, `nonce`), enforces the Workspace `hd` claim for allowed domains, refuses silent email takeover of accounts bound to another provider or local password, and reconciles admin demotions.
   - Public authentication endpoints enforce rate limiting, RFC 8628 `slow_down` polling backoff, and `scrypt` hashing for configured admin passwords.
-  - Web sessions support server-side revocation on `/logout`, CSRF protection, `HttpOnly`/`SameSite=Lax`/`Secure` cookies, and `PathAwareTrustedHostMiddleware` host validation across all HTTP routes except `GET /healthz` (exempt for Kubernetes `kubelet` pod-IP probes).
+  - Web sessions support server-side revocation on `/logout`, CSRF protection, `HttpOnly`/`SameSite=Lax`/`Secure` cookies, and `PathAwareTrustedHostMiddleware` host validation across all HTTP routes except `GET /healthz` and `GET /livez` (exempt for Kubernetes `kubelet` pod-IP probes).
   - Non-upload auth and OAuth form/JSON endpoints enforce bounded request body reads (`parse_request_params`, HTTP `413`), and authenticated/session HTML routes are excluded from HTTP GZip compression (`SelectiveGZipMiddleware`) to mitigate BREACH side-channels.
 - **Asset isolation & safe signed delivery:**
   - Uploads are physically isolated per tenant under `assets_root/<owner_id>/` (legacy nested paths remain readable). `asset_register` verifies ownership and recomputes `sha256` and `size_bytes` from disk.

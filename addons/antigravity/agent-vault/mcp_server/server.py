@@ -302,10 +302,6 @@ def _try_refresh_token(profile_id: str | None, failed_token: str) -> bool:
         return True
 
 
-def _try_refresh_active_token(failed_token: str) -> bool:
-    return _try_refresh_token(None, failed_token)
-
-
 def _vault_call(
     tool_name: str,
     arguments: dict[str, Any] | None = None,
@@ -532,7 +528,7 @@ def memory_list(
     tag: str = "",
 ) -> dict[str, Any]:
     scope_arg = scope.strip() if (scope and scope != "all") else None
-    tag_arg = _normalize_tag_filter(tag)
+    tag_arg = normalize_tag_filter(tag)
     req_limit = max(1, min(int(limit or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
     req_offset = max(0, int(offset or 0))
 
@@ -1488,10 +1484,6 @@ def asset_upload_proxy(args: dict[str, Any], *, profile: str | None = None) -> d
         "upload": up,
         "registered": reg,
     }
-
-
-def _normalize_tag_filter(raw: str | None) -> str | None:
-    return normalize_tag_filter(raw)
 
 
 # ============================================================================

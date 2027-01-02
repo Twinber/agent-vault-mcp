@@ -36,7 +36,7 @@ DEVICES_STATUS_MESSAGES: dict[str, str] = {
 }
 
 _PUBLIC_EXACT_PATHS = frozenset(
-    {"/healthz", "/auth/pair", "/login", "/logout", "/device", "/devices", "/devices/token", "/devices/revoke"}
+    {"/healthz", "/livez", "/auth/pair", "/login", "/logout", "/device", "/devices", "/devices/token", "/devices/revoke"}
 )
 _PUBLIC_PREFIXES = ("/assets/signed/", "/.well-known/", "/oauth/")
 _HTML_SECURITY_PREFIXES = ("/login", "/logout", "/device", "/devices", "/oauth/")
@@ -499,7 +499,7 @@ class SecurityHeadersMiddleware:
 
 
 class PathAwareTrustedHostMiddleware:
-    """Apply TrustedHostMiddleware to all routes except GET /healthz probes."""
+    """Apply TrustedHostMiddleware to all routes except GET /healthz and GET /livez probes."""
 
     def __init__(self, app: ASGIApp, allowed_hosts: list[str] | None = None) -> None:
         self.app = app
@@ -509,7 +509,7 @@ class PathAwareTrustedHostMiddleware:
         if (
             scope["type"] == "http"
             and scope.get("method") == "GET"
-            and scope.get("path") == "/healthz"
+            and scope.get("path") in ("/healthz", "/livez")
         ):
             await self.app(scope, receive, send)
             return

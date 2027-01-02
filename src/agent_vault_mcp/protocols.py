@@ -174,13 +174,6 @@ class AuthStoreProtocol(Protocol):
         resource: str | None = None,
         ttl_seconds: int = 120,
     ) -> str: ...
-    def redeem_authorization_code(
-        self,
-        code: str,
-        client_id: str,
-        redirect_uri: str,
-        code_verifier: str,
-    ) -> dict[str, Any]: ...
     def exchange_authorization_code(
         self,
         code: str,

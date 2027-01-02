@@ -27,7 +27,6 @@ ASSET_KINDS: tuple[str, ...] = (
     "other",
 )
 MEMORY_ASSET_ROLES: tuple[str, ...] = ("origin", "attachment", "reference")
-MEMORY_STATUSES: tuple[str, ...] = ("active", "superseded")
 
 ACTIVE_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -51,24 +50,6 @@ ACTIVE_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
         ".rss",
         ".mathml",
         ".pdf",
-    }
-)
-ACTIVE_DOWNLOAD_MIMES: frozenset[str] = frozenset(
-    {
-        "text/html",
-        "image/svg+xml",
-        "application/javascript",
-        "text/javascript",
-        "application/xml",
-        "text/xml",
-        "application/xhtml+xml",
-        "application/mathml+xml",
-        "application/rdf+xml",
-        "application/atom+xml",
-        "application/rss+xml",
-        "text/xsl",
-        "application/xslt+xml",
-        "application/pdf",
     }
 )
 SAFE_INLINE_RASTER_MIMES: frozenset[str] = frozenset(

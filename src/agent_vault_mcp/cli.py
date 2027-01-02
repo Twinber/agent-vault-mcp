@@ -193,26 +193,23 @@ def _cmd_serve(_args: argparse.Namespace) -> int:
 
 
 def _pg_subprocess_env_and_target(database_url: str) -> tuple[dict[str, str], str | None]:
-    """Pass PostgreSQL password via environment instead of argv when using a URI DSN."""
+    """Pass PostgreSQL password via PGPASSWORD while preserving all other DSN parameters."""
     import urllib.parse
 
     env = dict(os.environ)
     parsed = urllib.parse.urlsplit(database_url)
     if parsed.scheme in ("postgres", "postgresql") and parsed.password is not None:
         env["PGPASSWORD"] = urllib.parse.unquote(parsed.password)
-        if parsed.hostname:
-            env["PGHOST"] = parsed.hostname
-        if parsed.port:
-            env["PGPORT"] = str(parsed.port)
-        if parsed.username:
-            env["PGUSER"] = urllib.parse.unquote(parsed.username)
-        dbname = parsed.path.lstrip("/")
-        if dbname:
-            env["PGDATABASE"] = urllib.parse.unquote(dbname)
-        qs = urllib.parse.parse_qs(parsed.query)
-        if "sslmode" in qs and qs["sslmode"]:
-            env["PGSSLMODE"] = qs["sslmode"][0]
-        return env, None
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        if parsed.username is not None:
+            netloc = f"{urllib.parse.quote(urllib.parse.unquote(parsed.username), safe='')}@{netloc}"
+        scrubbed_dsn = urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+        )
+        return env, scrubbed_dsn
     return env, database_url
 
 

@@ -46,8 +46,6 @@ from .http_security import (
     verify_login_csrf,
 )
 from .mcp_tools import (
-    _caller_context,
-    _ScopeEnforcementMiddleware,
     create_mcp_server,
 )
 from .memory_store import MemoryStore
@@ -88,8 +86,6 @@ _SIGNED_HEAD_BYTES = 64
 
 __all__ = [
     "BearerAuthMiddleware",
-    "_ScopeEnforcementMiddleware",
-    "_caller_context",
     "build_app",
     "build_auth_store",
     "build_stores",
@@ -1415,7 +1411,11 @@ def build_app(settings: Settings) -> Starlette:
                 except Exception as exc:
                     logger.debug("PostgreSQL pool close error: %s", exc)
 
+    async def livez(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"}, status_code=200)
+
     routes: list[BaseRoute] = [
+        Route("/livez", livez, methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
         Route("/auth/pair", pair_device, methods=["POST"]),
         Route("/assets/upload", upload_asset, methods=["POST"]),

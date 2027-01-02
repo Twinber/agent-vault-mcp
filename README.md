@@ -128,7 +128,8 @@ uv run agent-vault serve
 | `GET /oauth/google/start`, `GET /oauth/google/callback` | Auth (HTTP) | Google OIDC login with `id_token`/JWKS/`nonce`/`hd` verification. |
 | `POST /oauth/device/code`, `GET/POST /device`, `POST /auth/pair` | Auth (HTTP) | RFC 8628 Device Flow (with `slow_down` backoff) and single-use pairing code redemption. |
 | `GET /devices`, `POST /devices/token`, `POST /devices/revoke` | Auth (HTTP) | Self-service device/token console (list active tokens/sessions, create API token, revoke device). |
-| `GET /healthz` | Read (HTTP) | Lightweight unauthenticated DB + auth-store health probe (`{"status": "ok"}` or `503`). |
+| `GET /livez` | Read (HTTP) | Lightweight unauthenticated process liveness probe (`{"status": "ok"}`, no DB check). |
+| `GET /healthz` | Read (HTTP) | Lightweight unauthenticated DB + auth-store readiness probe (`{"status": "ok"}` or `503`). |
 
 ---
 

@@ -35,7 +35,7 @@ jobs:
         run: uv run ruff check src tests addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
 
       - name: Run mypy
-        run: uv run mypy src
+        run: uv run mypy src addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
 
       - name: Run pip-audit
         run: |
@@ -99,6 +99,21 @@ jobs:
                   assert f":v{version}" in content, (
                       f"{rel} does not reference image tag ':v{version}'"
                   )
+
+              security_md = Path("SECURITY.md").read_text(encoding="utf-8")
+              assert f"(v{version})" in security_md, (
+                  f"SECURITY.md does not reference '(v{version})'"
+              )
+
+          import json
+          ui_pkg = json.loads(Path("addons/antigravity/agent-vault/ui/package.json").read_text(encoding="utf-8"))
+          ui_lock = json.loads(Path("addons/antigravity/agent-vault/ui/package-lock.json").read_text(encoding="utf-8"))
+          assert ui_pkg["version"] == ui_lock.get("version"), (
+              f"ui/package-lock.json version {ui_lock.get('version')!r} != ui/package.json {ui_pkg['version']!r}"
+          )
+          agents_md = Path("AGENTS.md").read_text(encoding="utf-8")
+          for obsolete in ("AGENT_VAULT_ALLOWED_SCOPES", "Token-Zero"):
+              assert obsolete not in agents_md, f"AGENTS.md contains obsolete invariant {obsolete!r}"
 
           print(f"Release version, docs, ROADMAP, and manifests are in sync for v{version}.")
           PY

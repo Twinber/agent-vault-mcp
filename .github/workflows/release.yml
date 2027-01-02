@@ -7,8 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   gate-sqlite:
@@ -32,10 +31,26 @@ jobs:
           path: ${{ runner.temp }}/avm-model-cache
           key: avm-model-cache-${{ runner.os }}-potion-multilingual-128M-v1
 
-      - name: Run ruff and mypy
+      - name: Verify release tag matches pyproject.toml
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          tag = os.environ["TAG"].lstrip("v")
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert tag == version, f"Tag {tag!r} does not match pyproject.toml version {version!r}"
+          PY
+
+      - name: Run ruff, mypy, and pip-audit
+        run: |
+          set -euo pipefail
           uv run ruff check src tests addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
-          uv run mypy src
+          uv run mypy src addons/antigravity/agent-vault/mcp_server addons/antigravity/package_addon.py
+          uv export --frozen --no-emit-project --format requirements-txt \
+            | uv run pip-audit --strict -r /dev/stdin --no-deps --disable-pip
 
       - name: Run pytest (SQLite)
         env:
@@ -86,6 +101,9 @@ jobs:
   publish:
     name: Build, Push & Release
     needs: [gate-sqlite, gate-postgres]
+    permissions:
+      contents: write
+      packages: write
     runs-on: ubuntu-latest
     outputs:
       image_name: ${{ steps.meta.outputs.image_name }}

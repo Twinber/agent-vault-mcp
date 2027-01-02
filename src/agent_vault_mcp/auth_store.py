@@ -1120,60 +1120,6 @@ class AuthStore:
         )
         return code
 
-    def redeem_authorization_code(
-        self,
-        code: str,
-        client_id: str,
-        redirect_uri: str,
-        code_verifier: str,
-    ) -> dict[str, Any]:
-        if not code:
-            raise ValueError("Missing authorization code")
-        if not client_id:
-            raise ValueError("Missing client_id")
-        code_hash = hash_token(code)
-        now = utc_now_iso()
-        with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            row = con.execute(
-                """
-                SELECT c.*, p.slug AS principal_slug, p.role AS principal_role, p.disabled_at AS principal_disabled_at
-                FROM oauth_codes c
-                JOIN principals p ON p.id = c.principal_id
-                WHERE c.code_hash = ?
-                """,
-                (code_hash,),
-            ).fetchone()
-            if row is None:
-                raise ValueError("Invalid authorization code")
-            if row["used_at"] is not None:
-                raise ValueError("Authorization code already used")
-            if row["client_id"] != client_id:
-                raise ValueError("Authorization code client mismatch")
-            if row["redirect_uri"] != redirect_uri:
-                raise ValueError("Authorization code redirect_uri mismatch")
-            if row["principal_disabled_at"] is not None:
-                raise PermissionError("Principal is disabled")
-            if is_expired(row["expires_at"]):
-                raise ValueError("Authorization code expired")
-            if not verify_pkce_s256(code_verifier, str(row["code_challenge"])):
-                raise ValueError("Invalid PKCE code_verifier")
-            cur = con.execute(
-                "UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
-                (now, code_hash),
-            )
-            if cur.rowcount != 1:
-                raise ValueError("Authorization code already used")
-            result: dict[str, Any] = {
-                "principal_id": str(row["principal_id"]),
-                "principal_slug": str(row["principal_slug"]),
-                "role": str(row["principal_role"]),
-                "scopes": _decode_scopes(str(row["scopes"])),
-                "client_id": str(row["client_id"]),
-            }
-        audit_event("oauth.code_redeemed", actor=result["principal_slug"], detail={"client_id": client_id})
-        return result
-
     def exchange_authorization_code(
         self,
         code: str,
@@ -2691,60 +2637,6 @@ class PostgresAuthStore:
             detail={"client_id": client_id, "scopes": norm_scopes},
         )
         return code
-
-    def redeem_authorization_code(
-        self,
-        code: str,
-        client_id: str,
-        redirect_uri: str,
-        code_verifier: str,
-    ) -> dict[str, Any]:
-        if not code:
-            raise ValueError("Missing authorization code")
-        if not client_id:
-            raise ValueError("Missing client_id")
-        code_hash = hash_token(code)
-        now = utc_now_iso()
-        with self._connect() as con:
-            row = con.execute(
-                """
-                SELECT c.*, p.slug AS principal_slug, p.role AS principal_role, p.disabled_at AS principal_disabled_at
-                FROM oauth_codes c
-                JOIN principals p ON p.id = c.principal_id
-                WHERE c.code_hash = %s
-                FOR UPDATE OF c
-                """,
-                (code_hash,),
-            ).fetchone()
-            if row is None:
-                raise ValueError("Invalid authorization code")
-            if row["used_at"] is not None:
-                raise ValueError("Authorization code already used")
-            if row["client_id"] != client_id:
-                raise ValueError("Authorization code client mismatch")
-            if row["redirect_uri"] != redirect_uri:
-                raise ValueError("Authorization code redirect_uri mismatch")
-            if row["principal_disabled_at"] is not None:
-                raise PermissionError("Principal is disabled")
-            if is_expired(row["expires_at"]):
-                raise ValueError("Authorization code expired")
-            if not verify_pkce_s256(code_verifier, str(row["code_challenge"])):
-                raise ValueError("Invalid PKCE code_verifier")
-            cur = con.execute(
-                "UPDATE oauth_codes SET used_at = %s WHERE code_hash = %s AND used_at IS NULL",
-                (now, code_hash),
-            )
-            if cur.rowcount != 1:
-                raise ValueError("Authorization code already used")
-            result: dict[str, Any] = {
-                "principal_id": str(row["principal_id"]),
-                "principal_slug": str(row["principal_slug"]),
-                "role": str(row["principal_role"]),
-                "scopes": _decode_scopes(str(row["scopes"])),
-                "client_id": str(row["client_id"]),
-            }
-        audit_event("oauth.code_redeemed", actor=result["principal_slug"], detail={"client_id": client_id})
-        return result
 
     def exchange_authorization_code(
         self,

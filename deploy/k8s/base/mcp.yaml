@@ -67,6 +67,7 @@ spec:
                 secretKeyRef:
                   name: agent-vault-secrets
                   key: AGENT_VAULT_TOKEN
+                  optional: true
             - name: AGENT_VAULT_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:
@@ -100,7 +101,7 @@ spec:
             timeoutSeconds: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8765
             initialDelaySeconds: 15
             periodSeconds: 30

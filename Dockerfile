@@ -15,9 +15,10 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
 COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --no-dev --frozen --no-install-project
 COPY src ./src
-
-RUN uv sync --no-dev --no-editable --frozen
+RUN uv sync --no-dev --no-editable --frozen \
+    && chmod -R a+rX /app/.venv /app/pyproject.toml /app/README.md /app/LICENSE
 
 FROM ${PYTHON_IMAGE} AS runtime
 
@@ -33,7 +34,6 @@ WORKDIR /app
 
 COPY --from=builder --chown=vault:vault /app/.venv /app/.venv
 COPY --from=builder --chown=vault:vault /app/pyproject.toml /app/README.md /app/LICENSE ./
-RUN chmod -R a+rX /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -47,6 +47,6 @@ VOLUME ["/data"]
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"
+    CMD python -c "import os, urllib.request; p=os.environ.get('AGENT_VAULT_PORT','8765'); urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=3)"
 
 CMD ["agent-vault", "serve"]

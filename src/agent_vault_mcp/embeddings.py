@@ -13,7 +13,7 @@ import threading
 import urllib.request
 from array import array
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -40,23 +40,6 @@ def normalize_vector(vec: Sequence[float]) -> list[float]:
 def pack_vector(vec: Sequence[float]) -> bytes:
     """Serialize a float vector into a compact float32 BLOB."""
     return array("f", vec).tobytes()
-
-
-def unpack_vector(blob: bytes) -> array:
-    """Deserialize a float32 BLOB back into an array('f')."""
-    out = array("f")
-    out.frombytes(blob)
-    return out
-
-
-def dot_product(a: Iterable[float], b: Iterable[float]) -> float:
-    """Compute dot product of two equal-length vectors; raises ValueError on mismatch."""
-    if hasattr(a, "__len__") and hasattr(b, "__len__") and len(a) != len(b):  # type: ignore[arg-type]
-        raise ValueError(f"vector dimension mismatch: {len(a)} != {len(b)}")  # type: ignore[arg-type]
-    total = 0.0
-    for x, y in zip(a, b, strict=True):
-        total += x * y
-    return float(total)
 
 
 class EmbeddingProvider(Protocol):

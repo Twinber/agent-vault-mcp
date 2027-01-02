@@ -42,11 +42,17 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     depends_on:
       postgres:
         condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       AGENT_VAULT_DATA_DIR: /data
       AGENT_VAULT_DATABASE_URL: postgresql://${POSTGRES_USER:-vault}:${POSTGRES_PASSWORD:-change-me-db-pass}@postgres:5432/${POSTGRES_DB:-agent_vault}
@@ -69,7 +75,7 @@ services:
         reservations:
           memory: 256M
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; p=os.environ.get('AGENT_VAULT_PORT','8765'); urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3

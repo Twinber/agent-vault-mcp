@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Container image tag to deploy (for example: v0.6.3)"
+        description: "Container image tag to deploy (for example: v0.6.5)"
         required: true
         type: string
   workflow_run:
@@ -249,7 +249,7 @@ jobs:
 
           echo "Updating image and waiting for rollout..."
           if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "kubectl -n $(printf '%q' "$K8S_NAMESPACE") set image deployment/$(printf '%q' "$K8S_DEPLOYMENT") $(printf '%q' "${K8S_CONTAINER}=${IMAGE}") && kubectl -n $(printf '%q' "$K8S_NAMESPACE") rollout status deployment/$(printf '%q' "$K8S_DEPLOYMENT") --timeout=180s"; then
+            "kubectl -n $(printf '%q' "$K8S_NAMESPACE") set image deployment/$(printf '%q' "$K8S_DEPLOYMENT") $(printf '%q' "${K8S_CONTAINER}=${IMAGE}") && kubectl -n $(printf '%q' "$K8S_NAMESPACE") rollout status deployment/$(printf '%q' "$K8S_DEPLOYMENT") --timeout=180s && (kubectl -n $(printf '%q' "$K8S_NAMESPACE") set image cronjob/agent-vault-backup backup=$(printf '%q' "$IMAGE") || true)"; then
             rollback
             exit 1
           fi
@@ -306,7 +306,8 @@ jobs:
 
           echo "Updating image and waiting for rollout..."
           if ! (kubectl -n "$K8S_NAMESPACE" set image "deployment/${K8S_DEPLOYMENT}" "${K8S_CONTAINER}=${IMAGE}" \
-            && kubectl -n "$K8S_NAMESPACE" rollout status "deployment/${K8S_DEPLOYMENT}" --timeout=180s); then
+            && kubectl -n "$K8S_NAMESPACE" rollout status "deployment/${K8S_DEPLOYMENT}" --timeout=180s \
+            && (kubectl -n "$K8S_NAMESPACE" set image cronjob/agent-vault-backup "backup=${IMAGE}" || true)); then
             rollback
             exit 1
           fi
@@ -354,7 +355,7 @@ jobs:
             if [ -n "$PREV_IMAGE" ] && [ "$PREV_IMAGE" != "$IMAGE" ]; then
               echo "::warning::Docker Compose rollout failed; rolling back to ${PREV_IMAGE}..."
               ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-                "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$PREV_IMAGE") docker compose up -d" || true
+                "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$PREV_IMAGE") docker compose up -d --no-deps agent-vault-mcp" || true
             else
               echo "::warning::No distinct previous image available for Docker Compose rollback."
             fi
@@ -368,7 +369,7 @@ jobs:
 
           echo "Pulling image and recreating containers..."
           if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose pull && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose up -d"; then
+            "cd $(printf '%q' "$DEPLOY_PATH") && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose pull agent-vault-mcp && AGENT_VAULT_IMAGE=$(printf '%q' "$IMAGE") docker compose up -d --no-deps agent-vault-mcp"; then
             rollback_compose
             exit 1
           fi

@@ -342,7 +342,7 @@ class FakeMemoryStore:
                 },
             )
         )
-        return {"uid": uid, "count": 0, "results": []}
+        return {"uid": uid, "count": 0, "related": []}
 
     def link_asset(
         self,
@@ -380,7 +380,8 @@ class FakeMemoryStore:
         self.calls.append(("unlink_asset", {"memory_uid": memory_uid, "asset_uid": asset_uid}))
         before = len(self.links)
         self.links = [lk for lk in self.links if not (lk["memory_uid"] == memory_uid and lk["asset_uid"] == asset_uid)]
-        return {"removed": before - len(self.links), "memory_uid": memory_uid, "asset_uid": asset_uid}
+        removed = before - len(self.links)
+        return {"unlinked": removed > 0, "memory_uid": memory_uid, "asset_uid": asset_uid}
 
     def get_memory_links_for_asset(
         self,
@@ -991,7 +992,7 @@ def test_mcp_tools_per_user_scopes_tags_and_no_synthetic_assets(tmp_path: Path, 
                 "memory_unlink_asset",
                 {"memory_uid": sup_payload["uid"], "asset_uid": up_payload["uid"]},
             )
-            assert json.loads(unlink["content"][0]["text"])["removed"] == 1
+            assert json.loads(unlink["content"][0]["text"])["unlinked"] is True
 
             # vault_scopes & vault_tags (includes asset_count!)
             vs = _mcp_call(client, mcp_headers, 28, "vault_scopes", {})

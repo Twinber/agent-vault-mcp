@@ -6,9 +6,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
+
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_IGNORED_SUFFIXES = (".bak", ".tmp", ".swp", "~")
+_IGNORED_NAMES = frozenset({"Thumbs.db", ".DS_Store"})
 
 REQUIRED_FILES = (
     "plugin.json",
@@ -26,12 +31,30 @@ REGULAR_FILE_ATTR = 0o100644 << 16
 
 def _collect_runtime_files(addon_dir: Path) -> list[str]:
     """Return sorted, deduplicated POSIX relative paths for runtime addon files."""
-    if not addon_dir.is_dir():
-        raise FileNotFoundError(f"Addon directory does not exist: {addon_dir}")
+    addon_root = addon_dir.resolve()
+    if not addon_root.is_dir():
+        raise FileNotFoundError(f"Addon directory does not exist: {addon_root}")
+
+    def _safe_add(entry: Path, dest: set[str]) -> None:
+        if entry.is_symlink():
+            raise ValueError(f"Refusing to package symlink inside addon: {entry}")
+        if not entry.is_file():
+            return
+        resolved = entry.resolve()
+        if not resolved.is_relative_to(addon_root):
+            raise ValueError(f"File escapes addon root: {entry}")
+        if entry.name in _IGNORED_NAMES or entry.name.endswith(_IGNORED_SUFFIXES):
+            return
+        rel_path = entry.relative_to(addon_dir)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_path.parts):
+            return
+        dest.add(rel_path.as_posix())
 
     files: set[str] = set()
     for rel in REQUIRED_FILES:
         path = addon_dir / rel
+        if path.is_symlink():
+            raise ValueError(f"Refusing to package symlink required file: {path}")
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(f"Required runtime file missing or empty: {path}")
         files.add(rel)
@@ -39,28 +62,17 @@ def _collect_runtime_files(addon_dir: Path) -> list[str]:
     assets_dir = addon_dir / "assets"
     if assets_dir.is_dir():
         for entry in assets_dir.rglob("*"):
-            if not entry.is_file():
-                continue
-            rel_path = entry.relative_to(addon_dir)
-            if any(part.startswith(".") for part in rel_path.parts):
-                continue
-            files.add(rel_path.as_posix())
+            _safe_add(entry, files)
 
     mcp_server_dir = addon_dir / "mcp_server"
     if mcp_server_dir.is_dir():
-        for entry in mcp_server_dir.glob("*.py"):
-            if entry.is_file() and not entry.name.startswith("."):
-                files.add(entry.relative_to(addon_dir).as_posix())
+        for entry in mcp_server_dir.rglob("*.py"):
+            _safe_add(entry, files)
 
     skills_dir = addon_dir / "skills"
     if skills_dir.is_dir():
         for entry in skills_dir.rglob("*"):
-            if not entry.is_file():
-                continue
-            rel_path = entry.relative_to(addon_dir)
-            if any(part.startswith(".") for part in rel_path.parts):
-                continue
-            files.add(rel_path.as_posix())
+            _safe_add(entry, files)
 
     return sorted(files)
 
@@ -87,6 +99,17 @@ def package_addon(
         raise ValueError("plugin.json 'version' must be a non-empty string")
     name = name.strip()
     version = version.strip()
+    if not _SLUG_RE.match(name):
+        raise ValueError(f"Invalid addon name slug: {name!r}")
+
+    ui_pkg_path = addon_dir / "ui" / "package.json"
+    if ui_pkg_path.is_file():
+        ui_pkg = json.loads(ui_pkg_path.read_text(encoding="utf-8"))
+        ui_ver = str(ui_pkg.get("version") or "").strip()
+        if ui_ver and ui_ver != version:
+            raise ValueError(
+                f"ui/package.json version {ui_ver!r} does not match plugin.json version {version!r}"
+            )
 
     if expected_version is not None and version != expected_version.strip():
         raise ValueError(
